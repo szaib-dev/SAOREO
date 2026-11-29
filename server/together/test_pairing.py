@@ -9,6 +9,7 @@ from unittest.mock import patch
 from aiohttp import WSServerHandshakeError
 from aiohttp.test_utils import TestClient, TestServer
 
+from fcm import PushResult, PushStatus
 from service import Together
 
 
@@ -126,6 +127,36 @@ class PairingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.service.pairing.db.execute('SELECT envelope FROM chat_delivery').fetchone()[0])
         await self.post('unpair', self.a)
         self.assertEqual(403, (await self.post('chat-sync', self.a, conversation=room))[0])
+
+    async def test_chat_arrival_during_firebase_request_gets_a_follow_up_wake(self):
+        await self.pair()
+        _, state = await self.post('state', self.a)
+        conversation = state['conversation']
+        token = secrets.token_urlsafe(32)
+        async with self.client.post('/together/api/pair/push', headers=self.auth(self.b),
+                                    json=dict(token=token, enabled=False, chat=True)) as registration:
+            self.assertEqual(200, registration.status)
+        first, second = secrets.token_hex(16), secrets.token_hex(16)
+        envelope = 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..AAAAAAAAAAAAAAAA.AAAA.AAAAAAAAAAAAAAAAAAAAAA'
+        wakes = []
+        delivered = asyncio.Event()
+
+        async def send(registered_token, ring, ttl):
+            self.assertEqual((token, None, 86400), (registered_token, ring, ttl))
+            _, sync = await self.post('chat-sync', self.b, conversation=conversation)
+            wakes.append([message['id'] for message in sync['inbox']])
+            if len(wakes) == 1:
+                await self.post('chat-sync', self.b, conversation=conversation, delivered=[first])
+                await self.post('chat-send', self.a, conversation=conversation, id=second, envelope=envelope)
+            else:
+                delivered.set()
+            return PushResult(PushStatus.SENT)
+
+        with patch.object(self.service.pairing.fcm, 'send', side_effect=send):
+            self.assertEqual(200, (await self.post('chat-send', self.a, conversation=conversation,
+                                                   id=first, envelope=envelope))[0])
+            await asyncio.wait_for(delivered.wait(), timeout=4)
+        self.assertEqual([[first], [second]], wakes)
 
     async def test_rejected_ciphertext_does_not_block_inbox_and_can_be_retried(self):
         await self.pair()

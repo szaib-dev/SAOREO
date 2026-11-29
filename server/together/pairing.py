@@ -73,6 +73,8 @@ class Pairing:
         self.push_tasks = set()
         self.chat_wakes = {}
         self.pending_chat_wakes = {}
+        self.chat_wakes_sending = set()
+        self.chat_wakes_follow_up = set()
         self.missed_call_wakes = set()
         self.chat_pending_limit = min(1024, max(1, int(os.environ.get('TOGETHER_CHAT_PER_DEVICE', '256'))))
         self.chat_attachment_device_bytes = max(100000, int(os.environ.get('TOGETHER_ATTACHMENT_PER_DEVICE_BYTES', '67108864')))
@@ -310,6 +312,8 @@ class Pairing:
         if missed_call:
             self.missed_call_wakes.add(device)
         if device in self.pending_chat_wakes:
+            if device in self.chat_wakes_sending:
+                self.chat_wakes_follow_up.add(device)
             return
         if not self.db.execute('SELECT 1 FROM chat_push_token WHERE device=?', (device,)).fetchone():
             self.missed_call_wakes.discard(device)
@@ -333,7 +337,9 @@ class Pairing:
                 token = self.db.execute('SELECT token FROM chat_push_token WHERE device=?', (device,)).fetchone()
                 if token:
                     self.chat_wakes[device] = timestamp()
+                    self.chat_wakes_sending.add(device)
                     for attempt in range(3):
+                        self.chat_wakes_follow_up.discard(device)
                         result = await self.fcm.send(token[0], None, 86400)
                         if result is None:
                             break
@@ -348,8 +354,11 @@ class Pairing:
                         await asyncio.sleep(delay)
             finally:
                 self.pending_chat_wakes.pop(device, None)
-                if device in self.missed_call_wakes and not asyncio.current_task().cancelling():
-                    self.schedule_chat_wake(device, missed_call=True)
+                self.chat_wakes_sending.discard(device)
+                follow_up = device in self.chat_wakes_follow_up or device in self.missed_call_wakes
+                self.chat_wakes_follow_up.discard(device)
+                if follow_up and not asyncio.current_task().cancelling():
+                    self.schedule_chat_wake(device)
 
         task = asyncio.create_task(send_later())
         self.pending_chat_wakes[device] = task
