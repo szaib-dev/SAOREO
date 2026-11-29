@@ -4,7 +4,7 @@ import android.app.Application
 import android.content.ContentResolver
 import android.net.Uri
 import android.os.SystemClock
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.common.util.UnstableApi
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -52,6 +52,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
     val state = mutable.asStateFlow()
     val preferences = application.getSharedPreferences("together", 0)
     private val http = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS)
+        .followRedirects(false).followSslRedirects(false)
         .pingInterval(20, TimeUnit.SECONDS).build()
     private var socket: WebSocket? = null
     private var token = ""
@@ -84,15 +85,16 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
         .appendQueryParameter("server", endpoint).appendQueryParameter("invite", state.value.invite)
         .fragment(roomCallSecret).build().toString()
 
-    fun uploadUrl(id: String): String = "$endpoint/together/media/${state.value.room}/$id"
+    fun uploadUrl(id: String): String = "$endpoint/together/media/${state.value.room}/${requireMediaId(id)}"
 
     @androidx.annotation.OptIn(UnstableApi::class)
-    fun uploadDataSource(): DefaultHttpDataSource.Factory = DefaultHttpDataSource.Factory()
+    fun uploadDataSource(): OkHttpDataSource.Factory = OkHttpDataSource.Factory(http)
         .setDefaultRequestProperties(mapOf("Authorization" to "Bearer $token"))
 
     private val sharedFiles by lazy { TogetherSharedFiles(this, getApplication<Application>().contentResolver, viewModelScope) }
     fun localSharedSource(id: String): String? = sharedFiles.local(id)
-    fun sharedFileUrl(id: String): String = "$endpoint/together/share/${state.value.room}/$id"
+    fun sharedFileUrl(id: String): String = "$endpoint/together/share/${state.value.room}/${requireMediaId(id)}"
+    private fun requireMediaId(id: String): String = id.also { require(it.matches(Regex("[a-f0-9]{32}"))) }
     fun fullCall(enabled: Boolean) = send("callView", JSONObject().put("enabled", enabled))
 
     suspend fun shareLocalVideo(resolver: ContentResolver, uri: Uri): TogetherMedia {
@@ -105,7 +107,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()
         val id = withContext(Dispatchers.IO) {
             http.newCall(request).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
+                val raw = response.body?.readTogetherText().orEmpty()
                 if (response.code == 404) throw java.io.IOException("The Together server needs the 2.9.2 streaming update.")
                 val payload = runCatching { JSONObject(raw) }.getOrNull()
                 check(response.isSuccessful) { payload?.optString("error") ?: "Could not share this source (HTTP ${response.code})." }
@@ -138,7 +140,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                     val req = Request.Builder().url("$base/together/api/$route")
                         .post(body.toString().toRequestBody("application/json".toMediaType())).build()
                     http.newCall(req).execute().use { response ->
-                        val json = JSONObject(response.body?.string().orEmpty())
+                        val json = JSONObject(response.body?.readTogetherText().orEmpty())
                         check(response.isSuccessful) { json.optString("error", "Unable to join room") }
                         json
                     }
@@ -207,6 +209,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                 }
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (text.length > 512 * 1024) { webSocket.close(1009, "Message too large"); return }
                 viewModelScope.launch { if (run == generation && !leaving) receive(text) }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -250,10 +253,22 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
         reconnect = viewModelScope.launch { delay(delayMs); connect() }
     }
 
-    private fun media(json: JSONObject) = TogetherMedia(json.getString("id"), json.getString("kind"), json.getString("source"),
-        json.optString("title", "Watch together"), json.optLong("duration"), json.optBoolean("live"))
+    private fun media(json: JSONObject): TogetherMedia {
+        val kind = json.getString("kind")
+        val source = json.getString("source")
+        require(when (kind) {
+            "upload", "relay" -> source.matches(Regex("[a-f0-9]{32}"))
+            "youtube" -> source.matches(Regex("[A-Za-z0-9_-]{11}"))
+            "local" -> source.matches(Regex("[a-f0-9]{64}"))
+            "stream" -> TogetherSources.publicStream(source) != null
+            else -> false
+        })
+        return TogetherMedia(json.getString("id"), kind, source, json.optString("title", "Watch together").take(150),
+            json.optLong("duration"), json.optBoolean("live"))
+    }
     private fun chat(json: JSONObject) = TogetherChat(json.getString("id"), json.getString("sender"), json.optString("name"), json.getString("text"), json.optLong("time"))
     private fun receive(text: String) {
+        if (text.length > 512 * 1024) return
         runCatching {
             val json = JSONObject(text)
             when (json.getString("type")) {

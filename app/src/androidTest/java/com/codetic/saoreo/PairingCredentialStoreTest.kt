@@ -9,6 +9,15 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class PairingCredentialStoreTest {
+    @Test fun gameTicketCanBeProtectedAndRestored() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = PairingCredentialStore(context.getSharedPreferences("credential-migration-test", 0))
+        val ticket = "test-room-ticket"
+        val protected = store.protectGameTicket(ticket)
+        assertNotEquals(ticket, protected)
+        assertEquals(ticket, store.openGameTicket(protected))
+    }
+
     @Test fun existingCredentialSurvivesMigrationAndReload() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val preferences = context.getSharedPreferences("credential-migration-test", 0)

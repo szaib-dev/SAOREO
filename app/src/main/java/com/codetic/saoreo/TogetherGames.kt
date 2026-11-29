@@ -60,7 +60,7 @@ internal class TogetherGames(private val context: Context, private val send: (St
         failure.value = null
         roomTicket = null
         endpoint = null
-        prefs(context).edit().remove(RESTORE).apply()
+        clearRestore(context)
     }
 
     fun receive(type: String, event: JSONObject, member: String) {
@@ -77,7 +77,7 @@ internal class TogetherGames(private val context: Context, private val send: (St
             "gameClosed" -> if (event.optString("id") == mutable.value.optString("id")) {
                 mutable.value = JSONObject()
                 preview.value = null
-                prefs(context).edit().remove(RESTORE).apply()
+                clearRestore(context)
             }
             "gameState" -> {
                 val current = mutable.value
@@ -92,9 +92,9 @@ internal class TogetherGames(private val context: Context, private val send: (St
                     val ticket = roomTicket
                     val base = endpoint
                     if (phase in setOf("inviting", "lobby", "active", "resolving", "paused") && ticket != null && base != null) {
-                        prefs(context).edit().putString(RESTORE, JSONObject().put("server", base)
-                            .put("ticket", ticket).put("saved", System.currentTimeMillis()).toString()).apply()
-                    } else prefs(context).edit().remove(RESTORE).apply()
+                        val value = JSONObject().put("server", base).put("ticket", ticket).put("saved", System.currentTimeMillis()).toString()
+                        runCatching { saveRestore(context, value) }.onFailure { clearRestore(context) }
+                    } else clearRestore(context)
                 }
             }
         }
@@ -112,10 +112,26 @@ internal class TogetherGames(private val context: Context, private val send: (St
 
     companion object {
         private const val RESTORE = "active-room"
+        private const val PROTECTED_RESTORE = "protected-active-room"
         private fun prefs(context: Context) = context.getSharedPreferences("together-games", Context.MODE_PRIVATE)
+        private fun clearRestore(context: Context) = prefs(context).edit().remove(RESTORE).remove(PROTECTED_RESTORE).apply()
+        private fun saveRestore(context: Context, value: String) {
+            val preferences = prefs(context)
+            val protected = PairingCredentialStore(preferences).protectGameTicket(value)
+            check(preferences.edit().putString(PROTECTED_RESTORE, protected).remove(RESTORE).commit())
+        }
         fun restore(context: Context): JSONObject? = runCatching {
-            val stored = prefs(context).getString(RESTORE, null)?.let(::JSONObject) ?: return null
-            stored.takeIf { System.currentTimeMillis() - it.optLong("saved") in 0..(30 * 60_000) }
+            val preferences = prefs(context)
+            val protected = preferences.getString(PROTECTED_RESTORE, null)
+            val raw = if (protected != null) PairingCredentialStore(preferences).openGameTicket(protected)
+                else preferences.getString(RESTORE, null) ?: return null
+            val stored = JSONObject(raw)
+            if (System.currentTimeMillis() - stored.optLong("saved") !in 0..(30 * 60_000)) {
+                clearRestore(context)
+                return null
+            }
+            if (protected == null) saveRestore(context, raw)
+            stored
         }.getOrNull()
 
         fun roomIntent(context: Context): Intent = Intent(context, TogetherActivity::class.java).apply {

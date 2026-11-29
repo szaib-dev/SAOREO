@@ -33,4 +33,11 @@ class TogetherProtocolTest {
         assertEquals(code, TogetherSources.invite("saoreo://together/join?invite=$code"))
         assertNull(TogetherSources.invite("0123456789ab.short"))
     }
+
+    @Test fun publicStreamRequiresHttpsAndStandardPort() {
+        assertEquals("https://example.com/video.m3u8", TogetherSources.publicStream("https://example.com/video.m3u8"))
+        assertNull(TogetherSources.publicStream("http://example.com/video"))
+        assertNull(TogetherSources.publicStream("https://example.com:8765/video"))
+        assertNull(TogetherSources.publicStream("https://user@example.com/video"))
+    }
 }

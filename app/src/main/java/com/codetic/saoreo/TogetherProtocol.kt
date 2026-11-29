@@ -40,6 +40,14 @@ internal object TogetherSources {
         else text.lineSequence().map(String::trim).firstOrNull { it.matches(Regex("[a-f0-9]{12}\\.[A-Za-z0-9_-]{32}")) }
         return code?.takeIf { it.matches(Regex("[a-f0-9]{12}\\.[A-Za-z0-9_-]{32}")) }
     }
+
+    fun publicStream(input: String): String? = runCatching {
+        if (input.length !in 1..4096) return null
+        val uri = URI(input)
+        if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null ||
+            uri.fragment != null || uri.port !in setOf(-1, 443)) null
+        else uri.toASCIIString()
+    }.getOrNull()
 }
 
 /** Pausing an iframe while it buffers can prevent the iframe from ever becoming ready again. */

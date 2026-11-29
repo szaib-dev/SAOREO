@@ -15,6 +15,22 @@ import javax.crypto.spec.GCMParameterSpec
 internal class PairingCredentialStore(private val preferences: SharedPreferences) {
     private val alias = "saoreo-pairing-credentials-v1"
 
+    fun protectGameTicket(value: String): String = synchronized(PairingCredentialStore::class.java) {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key(create = true))
+        cipher.updateAAD("game-ticket-v1".toByteArray(Charsets.UTF_8))
+        encode(cipher.iv) + ":" + encode(cipher.doFinal(value.toByteArray(Charsets.UTF_8)))
+    }
+
+    fun openGameTicket(value: String): String = synchronized(PairingCredentialStore::class.java) {
+        val parts = value.split(':')
+        require(parts.size == 2)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key(create = false), GCMParameterSpec(128, decode(parts[0])))
+        cipher.updateAAD("game-ticket-v1".toByteArray(Charsets.UTF_8))
+        String(cipher.doFinal(decode(parts[1])), Charsets.UTF_8)
+    }
+
     fun token(server: String): String = synchronized(PairingCredentialStore::class.java) {
         val legacy = "credential:$server"
         val encrypted = "protected:$legacy"

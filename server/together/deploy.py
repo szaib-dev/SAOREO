@@ -17,11 +17,13 @@ tar -xf "$DEPLOY_DIR/source.tar" -C /opt/saoreo-together
 python3 -m venv /opt/saoreo-together/venv
 /opt/saoreo-together/venv/bin/pip install --quiet -r /opt/saoreo-together/requirements.txt
 python3 - <<'PY'
-import pathlib, secrets
+import os, pathlib, secrets
+old_umask=os.umask(0o077)
 p=pathlib.Path('/etc/saoreo-together.env')
 if not p.exists():
-    p.write_text('TOGETHER_ACCESS_KEY='+secrets.token_urlsafe(24)+'\nTOGETHER_TURN_SECRET='+secrets.token_hex(32)+'\nTOGETHER_TURN_HOST=193.181.223.127\n')
-    p.chmod(0o600)
+    with p.open('x') as f:
+        f.write('TOGETHER_ACCESS_KEY='+secrets.token_urlsafe(24)+'\nTOGETHER_TURN_SECRET='+secrets.token_hex(32)+'\nTOGETHER_TURN_HOST=193.181.223.127\n')
+p.chmod(0o600)
 env=dict(x.split('=',1) for x in p.read_text().splitlines())
 turn=pathlib.Path('/etc/saoreo-together-turn.conf')
 turn.write_text('''listening-port=3478
@@ -63,6 +65,7 @@ simple-log
 turn.chmod(0o640)
 import shutil
 shutil.chown(turn, user='root', group='turnserver')
+os.umask(old_umask)
 # Preserve the entire existing Caddy configuration, adding one distinct path handler.
 caddy=pathlib.Path('/etc/caddy/Caddyfile')
 s=caddy.read_text()
@@ -141,7 +144,6 @@ def main():
     parser.add_argument('--host', required=True)
     parser.add_argument('--user', required=True)
     parser.add_argument('--known-hosts', required=True)
-    parser.add_argument('--access-file', required=True)
     parser.add_argument('--password-stdin', action='store_true')
     args = parser.parse_args()
     password = sys.stdin.readline().strip() if args.password_stdin else getpass.getpass('SSH password: ')
@@ -165,12 +167,7 @@ def main():
         print(stderr.read().decode('utf-8', 'replace'))
         status = stdout.channel.recv_exit_status()
         if status: raise RuntimeError(f'Deployment exited {status}')
-        stdin, stdout, stderr = client.exec_command("sudo -S -p '' cat /etc/saoreo-together.env")
-        stdin.write(password + '\n'); stdin.flush()
-        env = dict(x.split('=', 1) for x in stdout.read().decode().splitlines())
-        access = pathlib.Path(args.access_file)
-        access.write_text('SAOREO Together private server\nServer: https://szaibdev.duckdns.org:8765\nRoom creator access key: ' + env['TOGETHER_ACCESS_KEY'] + '\n\nKeep this key private. Your partner only needs your invitation.\n', encoding='utf-8')
-        print('Deployment checked. Private creator access key saved to the requested local access file.')
+        print('Deployment checked. Existing server credentials retained on the server.')
     finally:
         client.close()
 

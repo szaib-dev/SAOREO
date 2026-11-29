@@ -135,6 +135,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val random = SecureRandom()
     private val http = OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false).followSslRedirects(false)
         .pingInterval(20, TimeUnit.SECONDS).build()
     private val mutable = MutableStateFlow(PairState(partner = preferences.getString("partner", null)))
     val state = mutable.asStateFlow()
@@ -371,7 +372,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             http.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw ChatHttpError(response.code)
                 if (part.method == "HEAD") response.header("X-Parts-Stored").orEmpty()
-                else response.body?.string().orEmpty()
+                else response.body?.readTogetherText().orEmpty()
             }
         }
     }
@@ -492,7 +493,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()
         return withContext(Dispatchers.IO) {
             http.newCall(request).execute().use { response ->
-                val reply = runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+                val reply = runCatching { JSONObject(response.body?.readTogetherText().orEmpty()) }.getOrNull()
                 if (!response.isSuccessful) {
                     if (route.startsWith("chat-")) throw ChatHttpError(response.code)
                     val error = reply?.optString("error").orEmpty()
@@ -581,6 +582,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             .header("Authorization", "Bearer ${token(endpoint)}").build()
         socket = http.newWebSocket(request, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (text.length.toLong() > TOGETHER_JSON_LIMIT) { webSocket.close(1009, "Message too large"); return }
                 scope.launch { if (generation == run) runCatching { receive(endpoint, JSONObject(text)) } }
             }
 

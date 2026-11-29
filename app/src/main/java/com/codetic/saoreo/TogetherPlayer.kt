@@ -197,7 +197,7 @@ internal fun TogetherVideo(context: Context, room: TogetherState, session: Toget
             val source = localSource ?: (if (media.kind == "relay") session.localSharedSource(media.source) else null) ?: when (media.kind) {
                 "relay" -> session.sharedFileUrl(media.source)
                 "upload" -> session.uploadUrl(media.source)
-                "stream" -> media.source
+                "stream" -> TogetherSources.publicStream(media.source)
                 else -> null
             }
             if (source != null) {
@@ -211,6 +211,10 @@ internal fun TogetherVideo(context: Context, room: TogetherState, session: Toget
                                 setLoadControl(DefaultLoadControl.Builder()
                                     .setBufferDurationsMsForStreaming(10_000, 30_000, 500, 1_500).build())
                             }
+                        } else if (media.kind == "stream") {
+                            setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+                                androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(mediaHttp)
+                            ))
                         }
                     }.build().apply {
                         setAudioAttributes(androidx.media3.common.AudioAttributes.DEFAULT, false)
