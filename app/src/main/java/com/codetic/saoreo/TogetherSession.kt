@@ -46,6 +46,13 @@ internal val TogetherState.canStartPlayback: Boolean
 
 internal class TogetherSession(application: Application) : AndroidViewModel(application) {
     private val ownedCall = lazy { TogetherCall(application, this) }
+    private var watchBudgetActive = false
+    private fun updateWatchBudget(active: Boolean) {
+        if (watchBudgetActive != active) {
+            watchBudgetActive = active
+            BulkTransferBudget.watchChanged(active)
+        }
+    }
     val callController get() = ownedCall.value
     internal var attachTime = 0L; private set
     internal var socketOpenTime = 0L; private set
@@ -241,6 +248,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                         heartbeat?.cancel()
                         if (ownedCall.isInitialized()) ownedCall.value.stop() else onConnectionLost?.invoke()
                         mutable.value = TogetherState(error = "Room ended or invitation expired. Join a new room.")
+                        updateWatchBudget(false)
                         games.closed()
                         token = ""
                     } else lost()
@@ -328,6 +336,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                             (entry.opt("slowConnection") as? Boolean)?.let { entry.getString("id") to it }
                         }.toMap())
                     if (ownedCall.isInitialized()) ownedCall.value.members(mutable.value)
+                    updateWatchBudget(mutable.value.media != null && mutable.value.wanted)
                 }
                 "network" -> mutable.value = mutable.value.copy(memberConnections = mutable.value.memberConnections +
                     (json.getString("member") to json.getBoolean("slow")))
@@ -368,6 +377,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
     }
     fun setMedia(item: TogetherMedia, queue: Boolean = false) = send(if (queue) "queueAdd" else "media", JSONObject().put("media", item.json()))
     fun leave() {
+        updateWatchBudget(false)
         enterRequest?.cancel()
         send("leave")
         sharedFiles.clear()
@@ -386,6 +396,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
         runCatching { attach(base, ticket, null) }.onFailure { games.closed() }
     }
     override fun onCleared() {
+        updateWatchBudget(false)
         if (ownedCall.isInitialized()) ownedCall.value.close()
         if (games.state.value.liveGame()) {
             leaving = true

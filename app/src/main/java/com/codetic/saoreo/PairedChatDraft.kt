@@ -82,10 +82,12 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
     interactive: Boolean, modifier: Modifier = Modifier, metadata: (@Composable () -> Unit)? = null) {
     val stats by pairing.chat.transferProgress.collectAsStateWithLifecycle()
     val attachments = items.mapNotNull { message -> message.attachment?.let { it to message } }
-    val pending = attachments.filter { (_, message) -> message.outgoing && message.status == 0 }
-    val failed = attachments.filter { (_, message) -> message.outgoing && message.status == -1 }
+    val pending = attachments.filter { (_, message) -> message.outgoing && message.status in setOf(0, -2) }
+    val failed = attachments.filter { (_, message) -> message.outgoing && message.status in setOf(-1, -3) }
     val transferring = attachments.filter { (item, message) -> item.id in stats && (!message.outgoing || message.status == 0) }
-    val showProgress = pending.isNotEmpty() || transferring.isNotEmpty()
+    val receiving = attachments.any { (_, message) -> !message.outgoing && pairing.cachedAttachment(message) == null }
+    val remoteStopped = receiving && attachments.any { (_, message) -> !message.outgoing && message.remoteTransferState in setOf("cancelled", "failed") }
+    val showProgress = pending.isNotEmpty() || transferring.isNotEmpty() || receiving
     val showRetry = !showProgress && failed.isNotEmpty()
     if (!showProgress && !showRetry) {
         if (metadata != null) Box(modifier, contentAlignment = Alignment.CenterEnd) {
@@ -121,8 +123,10 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
                     else if (cancellable) Icon(Icons.Outlined.Close, "Cancel upload", Modifier.size(17.dp), Color.White)
                 }
                 val text = when {
-                    showRetry -> "Retry upload"
-                    transferring.isEmpty() -> "Waiting…"
+                    remoteStopped -> if (attachments.any { it.second.remoteTransferState == "failed" }) "Transfer failed" else "Cancelled"
+                    showRetry -> if (failed.any { it.second.status == -3 }) "Cancelled · retry" else "Retry upload"
+                    pending.any { it.second.status == -2 } -> "Preparing…"
+                    transferring.isEmpty() -> if (receiving) "Queued" else "Waiting…"
                     estimate != null -> "${(fraction * 100).toInt()}% (${estimate}s left)"
                     else -> "${(fraction * 100).toInt()}%"
                 }
@@ -137,7 +141,7 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
 
 @Composable
 internal fun ChatRetryUploads(pairing: TogetherPairing, messages: List<PairedMessage>, modifier: Modifier = Modifier) {
-    val failed = messages.filter { it.outgoing && it.status == -1 }
+    val failed = messages.filter { it.outgoing && it.status in setOf(-1, -3) }
     if (failed.isNotEmpty()) FilledTonalButton(
         onClick = { failed.forEach { pairing.retryMessage(it.id) } }, modifier = modifier,
     ) {
@@ -477,9 +481,11 @@ internal fun ChatTilePreview(pairing: TogetherPairing, message: PairedMessage, m
     loadOriginal: Boolean = true, description: String? = message.attachment?.name, scale: ContentScale = ContentScale.Crop) {
     val item = message.attachment ?: return
     val video = item.mime.startsWith("video/")
-    val local by produceState<File?>(null, message.id, supplied) {
-        value = supplied ?: pairing.cachedAttachment(message)
-        if (value == null && loadOriginal && message.outgoing && item.isVisualMedia) {
+    val transfers by pairing.chat.transferProgress.collectAsStateWithLifecycle()
+    val cached = remember(item.id, item.hash, transfers[item.id]) { pairing.cachedAttachment(message) }
+    val local by produceState<File?>(null, message.id, supplied, item.hash, cached) {
+        value = supplied ?: cached
+        if (value == null && loadOriginal && message.outgoing && item.isVisualMedia && item.hash != "0".repeat(64)) {
             try { value = pairing.openAttachment(message) }
             catch (cancel: CancellationException) { throw cancel }
             catch (_: Exception) { }

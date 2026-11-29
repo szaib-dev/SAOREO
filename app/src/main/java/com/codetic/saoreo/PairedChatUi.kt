@@ -361,7 +361,13 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
             attachmentError = null
             scope.launch {
                 try {
-                    for (part in chosen) {
+                    if (chosen.size > 1 && album != null) {
+                        if (pairing.sendAlbum(chosen, reply, attachmentCaption, album, callSession)) {
+                            attachmentDraft = arrayListOf()
+                            attachmentCaption = ""
+                            reply = null
+                        } else attachmentError = "Secure chat is unavailable. Try again."
+                    } else for (part in chosen) {
                         if (!pairing.sendAttachment(part, reply = reply, caption = attachmentCaption, album = album, callSession = callSession)) {
                             attachmentError = "Secure chat is unavailable. Try again."
                             break
@@ -400,6 +406,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
     val albums = remember(shown) {
         shown.filter { !it.deleted && it.attachment?.isVisualMedia == true && it.attachment.album != null }
             .groupBy { it.outgoing to it.attachment?.album }
+            .mapValues { (_, group) -> group.sortedWith(compareBy({ it.attachment?.albumIndex ?: Int.MAX_VALUE }, { it.time })) }
     }
     var lastId by remember { mutableStateOf<String?>(null) }
     var anchored by remember { mutableStateOf(false) }
@@ -528,7 +535,8 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
             itemsIndexed(shown, key = { _, item -> item.chatKey() }) { index, item ->
                 val albumItems = albums[item.outgoing to item.attachment?.album].orEmpty()
                 val itemKey = item.chatKey()
-                if (albumItems.size > 1 && itemKey != albumItems.first().chatKey()) return@itemsIndexed
+                val grouped = albumItems.size > 1 || item.attachment?.albumCount?.let { it > 1 } == true
+                if (grouped && albumItems.isNotEmpty() && itemKey != albumItems.minBy { it.time }.chatKey()) return@itemsIndexed
                 val date = chatDate(Instant.ofEpochMilli(item.time))
                 if (index == 0 || chatDate(Instant.ofEpochMilli(shown[index - 1].time)) != date) {
                     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
@@ -543,7 +551,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                         HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))
                     }
                 }
-                if (albumItems.size > 1) {
+                if (grouped && albumItems.isNotEmpty()) {
                     val marked = albumItems.any { it.chatKey() in selection }
                     ChatSelectionRow(item.outgoing, marked, highlighted == itemKey) {
                         ChatAlbum(pairing, albumItems, item.outgoing, selection,
@@ -593,7 +601,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                         .combinedClickable(onClick = {
                             when {
                                 selection.isNotEmpty() -> toggleSelection(item)
-                                item.status == -1 -> pairing.retryMessage(item.id)
+                                item.status in setOf(-1, -3) -> pairing.retryMessage(item.id)
                             }
                         }, onDoubleClick = {
                             if (selection.isEmpty() && !item.deleted)
@@ -952,6 +960,8 @@ private fun chatReadColor(background: Color): Color =
 @Composable
 private fun ChatReceipt(status: Int, background: Color, foreground: Color) {
     val (icon, label) = when (status) {
+        -3 -> R.drawable.ic_chat_retry to "Cancelled, tap to retry"
+        -2 -> R.drawable.ic_chat_clock to "Preparing"
         -1 -> R.drawable.ic_chat_retry to "Failed, tap to retry"
         0 -> R.drawable.ic_chat_clock to "Pending"
         1 -> R.drawable.ic_chat_tick to "Sent"
@@ -1027,6 +1037,7 @@ private fun DefaultChatBackdrop(modifier: Modifier) {
 private fun ChatAlbum(pairing: TogetherPairing, items: List<PairedMessage>, outgoing: Boolean,
     selection: Set<String>, select: (PairedMessage) -> Unit, quote: @Composable () -> Unit) {
     var current by remember { mutableIntStateOf(-1) }
+    val expectedCount = maxOf(items.size, items.maxOfOrNull { it.attachment?.albumCount ?: 0 } ?: 0)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start) {
         Column(Modifier.width(220.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceVariant)
             .combinedClickable(onClick = {
@@ -1038,7 +1049,8 @@ private fun ChatAlbum(pairing: TogetherPairing, items: List<PairedMessage>, outg
             for (row in 0..1) Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 for (column in 0..1) {
                     val index = row * 2 + column
-                    val item = items.getOrNull(index)
+                    val item = if (items.any { it.attachment?.albumIndex != null })
+                        items.firstOrNull { it.attachment?.albumIndex == index } else items.getOrNull(index)
                     if (item != null) Box(Modifier.weight(1f).aspectRatio(1f).combinedClickable(
                         onClick = { if (selection.isEmpty()) current = index else select(item) },
                         onLongClick = { select(item) }),
@@ -1049,18 +1061,21 @@ private fun ChatAlbum(pairing: TogetherPairing, items: List<PairedMessage>, outg
                         item.attachment?.takeIf { it.mime.startsWith("video/") && it.duration > 0 }?.let {
                             VideoDurationChip(it.duration, Modifier.align(Alignment.TopEnd).padding(4.dp))
                         }
-                        if (index == 3 && items.size > 4) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)),
-                            contentAlignment = Alignment.Center) { Text("+${items.size - 4}", color = Color.White) }
+                        if (index == 3 && expectedCount > 4) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)),
+                            contentAlignment = Alignment.Center) { Text("+${expectedCount - 4}", color = Color.White) }
                         if (item.chatKey() in selection) {
                             Box(Modifier.matchParentSize().background(Color.Gray.copy(alpha = .24f)))
                             ChatSelectionCheck(Modifier.align(Alignment.TopEnd).padding(4.dp))
                         }
-                    } else Spacer(Modifier.weight(1f))
+                        ChatThumbnailTransferFooter(pairing, listOf(item), selection.isEmpty(),
+                            Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(3.dp))
+                    } else if (index < expectedCount) Box(Modifier.weight(1f).aspectRatio(1f).background(Color(0xff292929)),
+                        contentAlignment = Alignment.Center) { Text("Queued", color = Color.White, style = MaterialTheme.typography.labelSmall) }
+                    else Spacer(Modifier.weight(1f))
                 }
             }
             }
-            ChatThumbnailTransferFooter(pairing, items, selection.isEmpty(),
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(5.dp)) {
+            Box(Modifier.align(Alignment.BottomEnd).padding(5.dp)) {
                 ChatMessageMetadata(items.last(), Color(0xff17171a), Color.White)
             }
             }

@@ -206,6 +206,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         if (chatPeer != peer || server != endpoint) return@withLock
         chat.sync(peer, { route, body -> post(endpoint, route, body) },
             { request -> transferAttachment(endpoint, peer, request) }, mediaOnly = true)
+        if (chat.pendingMediaEvents(peer)) requestChatSync()
     }
 
     private fun requestMediaSync(endpoint: String, peer: ChatPeer) {
@@ -263,14 +264,22 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         val peer = readChatPeer(endpoint, state) ?: return@withContext
         if (chatPeer != peer) setChatPeer(peer)
         chat.activate(peer)
+        for (id in chat.pendingPreparation(peer)) prepareAlbumItem(peer, endpoint, id)
         syncChat(endpoint, peer)
         notifyUnread(peer, state.optString("partner", "Your partner"))
-        syncMedia(endpoint, peer)
         val download = mediaDownload()
         val network = application.getSystemService(android.net.ConnectivityManager::class.java)
-        if (chatPeer == peer && (download == MediaAutoDownload.Always ||
-                download == MediaAutoDownload.Unmetered && !network.isActiveNetworkMetered)) {
-            chat.autoDownload(peer) { request -> transferAttachment(endpoint, peer, request) }
+        supervisorScope {
+            val upload = async { syncMedia(endpoint, peer) }
+            val receive = async {
+                if (chatPeer == peer && (download == MediaAutoDownload.Always ||
+                        download == MediaAutoDownload.Unmetered && !network.isActiveNetworkMetered)) {
+                    chat.autoDownload(peer) { request -> transferAttachment(endpoint, peer, request) }
+                }
+            }
+            val uploadFailure = try { upload.await(); null } catch (error: IOException) { error }
+            val receiveFailure = try { receive.await(); null } catch (error: IOException) { error }
+            (uploadFailure ?: receiveFailure)?.let { throw it }
         }
     }
 
@@ -354,6 +363,27 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         }
     }
 
+    suspend fun sendAlbum(uris: List<Uri>, reply: ChatReference?, caption: String, album: String, callSession: String?): Boolean {
+        val peer = chatPeer ?: return false
+        val endpoint = server ?: return false
+        val ids = chat.reserveAlbum(peer, uris, album, reply, caption,
+            callSession ?: TogetherActiveCallService.activeChatSession())
+        if (ids.size != uris.size) return false
+        ids.forEach { prepareAlbumItem(peer, endpoint, it) }
+        TogetherMessagingService.scheduleChatSync(application)
+        return true
+    }
+
+    private fun prepareAlbumItem(peer: ChatPeer, endpoint: String, id: String) {
+        scope.launch {
+            if (chatPeer != peer || server != endpoint) return@launch
+            if (chat.prepareReserved(peer, id)) {
+                requestMediaSync(endpoint, peer)
+                TogetherMessagingService.scheduleChatSync(application)
+            }
+        }
+    }
+
     fun cachedAttachment(message: PairedMessage): java.io.File? = chatPeer?.let { chat.cachedAttachment(it, message) }
 
     suspend fun openAttachment(message: PairedMessage): java.io.File {
@@ -364,6 +394,8 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
 
     private suspend fun transferAttachment(endpoint: String, peer: ChatPeer, part: AttachmentRequest): String {
         if (peer != chatPeer || endpoint != server) throw IOException("Pairing changed")
+        // Bulk parts are deliberately paced while the real-time call service is active.
+        if (part.method in setOf("PUT", "GET")) BulkTransferBudget.beforePart()
         val request = Request.Builder()
             .url("$endpoint/together/api/pair/attachment/${peer.conversation}/${part.id}/${part.part}")
             .header("Authorization", "Bearer ${token(endpoint)}")
@@ -414,13 +446,20 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             requestChatSync()
             val peer = chatPeer
             val endpoint = server
-            if (peer != null && endpoint != null) requestMediaSync(endpoint, peer)
+            if (peer != null && endpoint != null) {
+                if (id in chat.pendingPreparation(peer)) prepareAlbumItem(peer, endpoint, id)
+                requestMediaSync(endpoint, peer)
+            }
         }
     }
 
     fun cancelUpload(id: String) {
         val peer = chatPeer ?: return
-        scope.launch { chat.cancelUpload(peer, id) }
+        scope.launch {
+            chat.cancelUpload(peer, id)
+            requestChatSync()
+            TogetherMessagingService.scheduleChatSync(application)
+        }
     }
 
     init {

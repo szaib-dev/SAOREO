@@ -54,13 +54,15 @@ internal fun ChatMediaViewer(pairing: TogetherPairing, message: PairedMessage,
     onLoaded: (File) -> Unit = {}, album: List<PairedMessage> = emptyList(), initialIndex: Int = 0,
     close: () -> Unit) {
     val initial = album.getOrNull(initialIndex) ?: message
+    val live by pairing.chat.messages.collectAsState()
+    val liveById = remember(live) { live.associateBy { it.outgoing to it.id } }
     var pages by remember(initial.id, initial.outgoing) { mutableStateOf<List<PairedMessage>>(emptyList()) }
     var moreOlder by remember(initial.id, initial.outgoing) { mutableStateOf(true) }
     var moreNewer by remember(initial.id, initial.outgoing) { mutableStateOf(true) }
     LaunchedEffect(initial.id, initial.outgoing) {
         val older = pairing.chat.mediaAround(initial, false)
         val newer = pairing.chat.mediaAround(initial, true)
-        pages = (older + initial + newer).distinctBy { it.outgoing to it.id }
+        pages = progressiveMediaOrder(older + initial + newer)
         moreOlder = older.size == 40
         moreNewer = newer.size == 40
     }
@@ -73,20 +75,27 @@ internal fun ChatMediaViewer(pairing: TogetherPairing, message: PairedMessage,
     LaunchedEffect(pager.settledPage, pages.size, pager.isScrollInProgress) {
         if (pager.isScrollInProgress) return@LaunchedEffect
         if (moreOlder && pager.settledPage < 5) {
-            val older = pairing.chat.mediaAround(pages.first(), false)
+            val older = pairing.chat.mediaAround(pages.minBy { it.time }, false)
             moreOlder = older.size == 40
-            pages = (older + pages).distinctBy { it.outgoing to it.id }
+            pages = progressiveMediaOrder(older + pages)
         } else if (moreNewer && pager.settledPage >= pages.lastIndex - 5) {
-            val newer = pairing.chat.mediaAround(pages.last(), true)
+            val newer = pairing.chat.mediaAround(pages.maxBy { it.time }, true)
             moreNewer = newer.size == 40
-            pages = (pages + newer).distinctBy { it.outgoing to it.id }
+            pages = progressiveMediaOrder(pages + newer)
         }
+    }
+    LaunchedEffect(live, initial.attachment?.album) {
+        val albumId = initial.attachment?.album ?: return@LaunchedEffect
+        val additions = live.filter { it.outgoing == initial.outgoing && it.attachment?.album == albumId }
+        if (pages.isNotEmpty() && additions.any { entry -> pages.none { it.id == entry.id && it.outgoing == entry.outgoing } })
+            pages = progressiveMediaOrder(pages + additions)
     }
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
         decorFitsSystemWindows = false, dismissOnClickOutside = false)) {
         HorizontalPager(pager, Modifier.fillMaxSize().background(Color.Black), beyondViewportPageCount = 1,
             key = { pages[it].outgoing to pages[it].id }) { index ->
-            ChatMediaPage(pairing, pages[index], pager.settledPage == index, pager.isScrollInProgress,
+            val page = pages[index]
+            ChatMediaPage(pairing, liveById[page.outgoing to page.id] ?: page, pager.settledPage == index, pager.isScrollInProgress,
                 onLoaded, close)
         }
     }
@@ -96,6 +105,7 @@ internal fun ChatMediaViewer(pairing: TogetherPairing, message: PairedMessage,
 internal fun ChatGroupedMediaViewer(pairing: TogetherPairing, group: List<PairedMessage>, close: () -> Unit) {
     val state = rememberLazyListState()
     var opened by remember { mutableStateOf<PairedMessage?>(null) }
+    val count = maxOf(group.size, group.maxOfOrNull { it.attachment?.albumCount ?: 0 } ?: 0)
     if (opened != null) {
         ChatMediaViewer(pairing, requireNotNull(opened)) { opened = null }
     } else Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
@@ -103,10 +113,18 @@ internal fun ChatGroupedMediaViewer(pairing: TogetherPairing, group: List<Paired
         Column(Modifier.fillMaxSize().background(Color.Black).systemBarsPadding()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(close) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", tint = Color.White) }
-                Text("${group.size} media", color = Color.White)
+                Text("$count media", color = Color.White)
             }
             LazyColumn(state = state, contentPadding = PaddingValues(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(group, key = { "${it.outgoing}:${it.id}" }) { entry ->
+                items(count, key = { "album-slot-$it" }) { index ->
+                    val entry = if (group.any { it.attachment?.albumIndex != null })
+                        group.firstOrNull { it.attachment?.albumIndex == index } else group.getOrNull(index)
+                    if (entry == null) {
+                        Box(Modifier.fillMaxWidth().height(120.dp).background(Color(0xff202020)), contentAlignment = Alignment.Center) {
+                            Text("Waiting for media…", color = Color.White)
+                        }
+                        return@items
+                    }
                     val item = entry.attachment ?: return@items
                     val preview = remember(item) { item.previewBitmap() }
                     val aspect = preview?.let { it.width.toFloat() / it.height } ?: 1f
@@ -115,6 +133,8 @@ internal fun ChatGroupedMediaViewer(pairing: TogetherPairing, group: List<Paired
                         ChatTilePreview(pairing, entry, Modifier.fillMaxSize(), scale = ContentScale.Fit)
                         if (item.mime.startsWith("video/")) Icon(painterResource(R.drawable.ic_media_play), "Play video",
                             Modifier.size(36.dp), Color.White)
+                        ChatThumbnailTransferFooter(pairing, listOf(entry), true,
+                            Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(8.dp))
                     }
                 }
             }
@@ -142,14 +162,25 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
     var interaction by remember(item.id) { mutableIntStateOf(0) }
     fun showControls() { controls = true; interaction++ }
     fun toggleControls() { if (controls) controls = false else showControls() }
-    LaunchedEffect(item.id, attempt, active) {
-        if (active && file == null) try {
-            error = null
-            file = pairing.openAttachment(activeMessage)
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (failure: Exception) {
-            error = attachmentFailure(failure)
+    LaunchedEffect(item.id, item.hash, attempt, active, activeMessage.remoteTransferState) {
+        if (!activeMessage.outgoing && activeMessage.remoteTransferState in setOf("cancelled", "failed") && file == null) {
+            error = "Sender paused this transfer"
+        } else if (active && file == null && item.hash != "0".repeat(64)) {
+            var wait = 1500L
+            while (file == null) try {
+                error = null
+                file = pairing.openAttachment(activeMessage)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: ChatHttpError) {
+                if (!activeMessage.outgoing && failure.code == 404) {
+                    delay(wait)
+                    wait = (wait * 2).coerceAtMost(10_000)
+                } else { error = attachmentFailure(failure); break }
+            } catch (failure: Exception) {
+                error = attachmentFailure(failure)
+                break
+            }
         }
     }
     LaunchedEffect(file, active) { if (active) file?.let(onLoaded) }

@@ -14,8 +14,16 @@ import com.nimbusds.jose.Payload
 import com.nimbusds.jose.crypto.DirectDecrypter
 import com.nimbusds.jose.crypto.DirectEncrypter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -32,7 +40,7 @@ internal data class PairedMessage(
     val attachment: ChatAttachment? = null,
     val reply: ChatReference? = null, val edited: Boolean = false, val deleted: Boolean = false,
     val reactions: List<String> = emptyList(), val ownReaction: String? = null, val seen: Boolean = true, val call: PairedCallEntry? = null, val played: Boolean = false,
-    val callSession: String? = null,
+    val callSession: String? = null, val remoteTransferState: String? = null,
 )
 
 internal data class PairedPhotoChoices(val conversation: String, val partnerPhoto: String?, val myPhoto: String?)
@@ -58,7 +66,7 @@ internal class PairedChat(private val context: Context, private val databaseName
     private val attachments = PairedAttachments(context)
     private val activeUploads = java.util.concurrent.ConcurrentHashMap<Pair<String, String>, java.util.concurrent.atomic.AtomicBoolean>()
     val transferProgress get() = attachments.progress
-    private val database = object : SQLiteOpenHelper(context, databaseName, null, 7) {
+    private val database = object : SQLiteOpenHelper(context, databaseName, null, 8) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("""CREATE TABLE message (
                 conversation TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
@@ -71,6 +79,7 @@ internal class PairedChat(private val context: Context, private val databaseName
             addCalls(db)
             addSyncState(db)
             addCallSession(db)
+            addPreparationSource(db)
         }
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
             if (oldVersion < 2) db.execSQL("ALTER TABLE message ADD COLUMN attachment TEXT")
@@ -82,6 +91,10 @@ internal class PairedChat(private val context: Context, private val databaseName
             }
             if (oldVersion < 6) addSyncState(db)
             if (oldVersion < 7) addCallSession(db)
+            if (oldVersion < 8) addPreparationSource(db)
+        }
+        private fun addPreparationSource(db: SQLiteDatabase) {
+            db.execSQL("ALTER TABLE message ADD COLUMN source_uri TEXT")
         }
         private fun addCallSession(db: SQLiteDatabase) {
             db.execSQL("ALTER TABLE message ADD COLUMN call_session TEXT")
@@ -114,6 +127,8 @@ internal class PairedChat(private val context: Context, private val databaseName
         }
     }
     private val lock = Mutex()
+    private val preparationSlots = Semaphore(2)
+    private val preparing = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val mutable = MutableStateFlow(emptyList<PairedMessage>())
     val messages = mutable.asStateFlow()
     private val mutablePhotos = MutableStateFlow<PairedPhotoChoices?>(null)
@@ -252,14 +267,14 @@ internal class PairedChat(private val context: Context, private val databaseName
         insertOutgoing(peer, newId(), text, key(peer, peer.self), null, reply, callSession = callSession)
     }
 
-    suspend fun enqueueAttachment(peer: ChatPeer, uri: Uri, duration: Long, waveform: List<Int>, reply: ChatReference? = null, caption: String = "", album: String? = null, callSession: String? = null): Boolean {
+    suspend fun enqueueAttachment(peer: ChatPeer, uri: Uri, duration: Long, waveform: List<Int>, reply: ChatReference? = null, caption: String = "", album: String? = null, callSession: String? = null, albumIndex: Int? = null): Boolean {
         if (!onDatabase { peer == active }) return false
         val id = newId()
         val localKey = withContext(Dispatchers.IO) { key(peer, peer.self) }
         var committed = false
         try {
             val attachment = attachments.stage(peer, withContext(Dispatchers.IO) { key(peer, peer.self, "attachment") },
-                id, uri, duration > 0, duration, waveform).copy(album = album)
+                id, uri, duration > 0, duration, waveform).copy(album = album, albumIndex = albumIndex)
             return onDatabase {
                 if (peer != active) return@onDatabase false
                 val descriptor = if (caption.encodeToByteArray().size > 2700) attachment.copy(thumbnail = null) else attachment
@@ -269,6 +284,95 @@ internal class PairedChat(private val context: Context, private val databaseName
         } finally {
             if (!committed) withContext(kotlinx.coroutines.NonCancellable) { attachments.discardOutgoing(peer, id) }
         }
+    }
+
+    /** Reserve the full group in one transaction before doing any expensive encryption. */
+    suspend fun reserveAlbum(peer: ChatPeer, uris: List<Uri>, album: String, reply: ChatReference?, caption: String, session: String?): List<String> {
+        if (uris.isEmpty() || uris.size > 20) return emptyList()
+        val drafts = withContext(Dispatchers.IO) {
+            uris.mapIndexed { index, uri -> uri to attachments.placeholder(newId(), uri, album, index, uris.size) }
+        }
+        return onDatabase {
+            if (peer != active) return@onDatabase emptyList()
+            val db = database.writableDatabase
+            db.beginTransaction()
+            try {
+                val now = System.currentTimeMillis()
+                drafts.forEachIndexed { index, (uri, item) ->
+                    val text = if (index == 0 && caption.isNotBlank()) caption else item.name
+                    db.insertOrThrow("message", null, ContentValues().apply {
+                        put("conversation", peer.conversation); put("id", item.id); put("body", text)
+                        put("outgoing", 1); put("time", now + index); put("status", -2)
+                        put("attachment", item.json().toString()); put("source_uri", uri.toString())
+                        put("call_session", session?.takeIf(::validCallChatSession))
+                        if (index == 0) reply?.let { put("reply", JSONObject().put("id", it.id)
+                            .put("own", it.outgoing).put("preview", it.preview.take(120)).toString()) }
+                    })
+                }
+                db.setTransactionSuccessful()
+            } finally { db.endTransaction() }
+            publish()
+            drafts.map { it.second.id }
+        }
+    }
+
+    suspend fun prepareReserved(peer: ChatPeer, id: String): Boolean = preparationSlots.withPermit {
+        if (!preparing.add(id)) return@withPermit false
+        val preparationKey = peer.conversation to id
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        var committed = false
+        var started = false
+        try {
+            val row = onDatabase {
+                if (peer != active) null else database.readableDatabase.rawQuery(
+                    "SELECT source_uri,attachment,body,reply,call_session FROM message WHERE conversation=? AND id=? AND outgoing=1 AND status=-2",
+                    arrayOf(peer.conversation, id)).use { cursor ->
+                    if (cursor.moveToFirst()) List(5) { cursor.getString(it) } else null
+                }
+            } ?: return@withPermit false
+            val draft = ChatAttachment.parse(JSONObject(row[1])) ?: return@withPermit false
+            if (activeUploads.putIfAbsent(preparationKey, cancelled) != null) return@withPermit false
+            started = true
+            attachments.discardOutgoing(peer, id)
+            val item = attachments.stage(peer, withContext(Dispatchers.IO) { key(peer, peer.self, "attachment") },
+                id, Uri.parse(row[0]), false, 0, emptyList()) { !cancelled.get() }
+                .copy(album = draft.album, albumIndex = draft.albumIndex, albumCount = draft.albumCount)
+            val descriptor = if (row[2].encodeToByteArray().size > 2700) item.copy(thumbnail = null) else item
+            committed = onDatabase {
+                if (peer != active) return@onDatabase false
+                val text = if (row[2] == draft.name) item.name else row[2]
+                val clear = JSONObject().put("id", id).put("text", text).put("attachment", descriptor.json())
+                row[3]?.let { clear.put("reply", JSONObject(it)) }
+                row[4]?.let { clear.put("callSession", it) }
+                val changed = database.writableDatabase.update("message", ContentValues().apply {
+                    put("body", text); put("attachment", descriptor.json().toString())
+                    put("envelope", encryptChatEnvelope(key(peer, peer.self), clear.toString()))
+                    put("status", 0); putNull("source_uri")
+                }, "conversation=? AND id=? AND outgoing=1 AND status=-2", arrayOf(peer.conversation, id)) > 0
+                publish()
+                changed
+            }
+            committed
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) {
+            onDatabase {
+                database.writableDatabase.execSQL("UPDATE message SET status=-1 WHERE conversation=? AND id=? AND outgoing=1 AND status=-2",
+                    arrayOf(peer.conversation, id))
+                publish()
+            }
+            false
+        } finally {
+            if (started && !committed) withContext(kotlinx.coroutines.NonCancellable) { attachments.discardOutgoing(peer, id) }
+            preparing.remove(id)
+            activeUploads.remove(preparationKey, cancelled)
+        }
+    }
+
+    suspend fun pendingPreparation(peer: ChatPeer): List<String> = onDatabase {
+        ids(peer, "outgoing=1 AND status=-2 AND source_uri IS NOT NULL")
+    }
+    suspend fun pendingMediaEvents(peer: ChatPeer): Boolean = onDatabase {
+        ids(peer, "outgoing=1 AND status=0 AND event='media_state'").isNotEmpty()
     }
 
     suspend fun hide(peer: ChatPeer, items: List<PairedMessage>) = onDatabase {
@@ -328,14 +432,22 @@ internal class PairedChat(private val context: Context, private val databaseName
         val recent = onDatabase {
             if (active != peer) emptyList() else readMessages(peer, 32).takeLast(24).asReversed()
         }
-        var stored = 0
-        for (message in recent) {
-            val item = message.attachment ?: continue
-            if (message.outgoing || attachments.contains(peer, peer.partner, item)) continue
-            try { openAttachment(peer, message, transfer) }
-            catch (failure: ChatHttpError) { if (failure.code !in listOf(404, 410)) throw failure }
-            if (++stored >= 6) break
+        val candidates = recent.filter { message ->
+            val item = message.attachment
+            !message.outgoing && item != null && message.remoteTransferState !in setOf("cancelled", "failed") && !attachments.contains(peer, peer.partner, item)
+        }.sortedBy { it.attachment?.size }.take(20)
+        val slots = Semaphore(if (BulkTransferBudget.realtime()) 1 else 2)
+        val deferred = coroutineScope {
+            candidates.map { message -> async {
+                slots.withPermit {
+                    try { openAttachment(peer, message, transfer); false }
+                    catch (cancel: CancellationException) { throw cancel }
+                    catch (error: ChatHttpError) { error.code != 410 }
+                    catch (_: java.io.IOException) { true }
+                }
+            } }.awaitAll()
         }
+        if (deferred.any { it }) throw java.io.IOException("Some attachments are still transferring")
     }
 
     suspend fun exportBackup(peer: ChatPeer, uri: Uri, password: CharArray) = onDatabase {
@@ -435,7 +547,7 @@ internal class PairedChat(private val context: Context, private val databaseName
                                     put("time", time)
                                     put("outgoing", outgoing)
                                     put("body", body)
-                                    put("status", if (event.isNotEmpty() && originalStatus < 0) -1 else storedStatus)
+                                    put("status", if (item?.hash == "0".repeat(64) || event.isNotEmpty() && originalStatus < 0) -1 else storedStatus)
                                     put("attachment", item?.json()?.toString())
                                     put("reply", reference)
                                     put("call_session", row.optString("call_session").takeIf(::validCallChatSession))
@@ -532,6 +644,7 @@ internal class PairedChat(private val context: Context, private val databaseName
 
     suspend fun openAttachment(peer: ChatPeer, message: PairedMessage, transfer: suspend (AttachmentRequest) -> String): File {
         val item = requireNotNull(message.attachment)
+        if (item.hash == "0".repeat(64)) throw java.io.IOException("Attachment is still preparing")
         check(onDatabase { peer == active })
         val author = if (message.outgoing) peer.self else peer.partner
         val decryptionKey = withContext(Dispatchers.IO) { key(peer, author, "attachment") }
@@ -569,8 +682,11 @@ internal class PairedChat(private val context: Context, private val databaseName
 
     suspend fun retry(id: String) = onDatabase {
         val peer = active ?: return@onDatabase
-        database.writableDatabase.execSQL("UPDATE message SET status=0, time=? WHERE conversation=? AND id=? AND outgoing=1 AND status=-1 AND envelope IS NOT NULL",
-            arrayOf<Any>(System.currentTimeMillis(), peer.conversation, id))
+        val notify = database.readableDatabase.rawQuery("SELECT 1 FROM message WHERE conversation=? AND id=? AND outgoing=1 AND status IN (-1,-3) AND attachment IS NOT NULL AND envelope IS NOT NULL",
+            arrayOf(peer.conversation, id)).use { it.moveToFirst() }
+        database.writableDatabase.execSQL("UPDATE message SET status=CASE WHEN envelope IS NULL THEN -2 ELSE 0 END WHERE conversation=? AND id=? AND outgoing=1 AND status IN (-1,-3) AND (envelope IS NOT NULL OR source_uri IS NOT NULL)",
+            arrayOf<Any>(peer.conversation, id))
+        if (notify) enqueueEvent(peer, "media_state", id, true, "resumed")
         publish()
     }
 
@@ -579,8 +695,11 @@ internal class PairedChat(private val context: Context, private val databaseName
         onDatabase {
             // Catch an upload registered while cancellation was waiting for the database lock.
             activeUploads[peer.conversation to id]?.set(true)
-            database.writableDatabase.execSQL("UPDATE message SET status=-1 WHERE conversation=? AND id=? AND outgoing=1 AND status=0 AND attachment IS NOT NULL",
+            val notify = database.readableDatabase.rawQuery("SELECT 1 FROM message WHERE conversation=? AND id=? AND outgoing=1 AND status=0 AND attachment IS NOT NULL AND envelope IS NOT NULL",
+                arrayOf(peer.conversation, id)).use { it.moveToFirst() }
+            database.writableDatabase.execSQL("UPDATE message SET status=-3 WHERE conversation=? AND id=? AND outgoing=1 AND status IN (0,-2) AND attachment IS NOT NULL",
                 arrayOf(peer.conversation, id))
+            if (notify && peer == active) enqueueEvent(peer, "media_state", id, true, "cancelled")
             publish()
         }
     }
@@ -619,16 +738,19 @@ internal class PairedChat(private val context: Context, private val databaseName
         var reject = emptyList<String>()
         while (true) {
             var deferred: ChatHttpError? = null
-            val pending = onDatabase {
+            suspend fun loadPending() = onDatabase {
                 database.readableDatabase.rawQuery(
-                    "SELECT id,envelope,attachment FROM message WHERE conversation=? AND outgoing=1 AND status=0 $pendingFilter ORDER BY rowid LIMIT 12",
+                    "SELECT id,envelope,attachment FROM message WHERE conversation=? AND outgoing=1 AND status=0 AND envelope IS NOT NULL $pendingFilter ORDER BY " +
+                        (if (mediaOnly == true) "json_extract(attachment,'$.size'),rowid LIMIT 50" else "rowid LIMIT 12"),
                     arrayOf(peer.conversation)
                 ).use { cursor -> buildList { while (cursor.moveToNext()) add(Triple(cursor.getString(0), cursor.getString(1), cursor.getString(2))) } }
             }
-            for ((id, envelope, descriptor) in pending) {
+            val pending = loadPending()
+            suspend fun sendOne(row: Triple<String, String, String?>): ChatHttpError? {
+                val (id, envelope, descriptor) = row
                 val uploadKey = peer.conversation to id
                 val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
-                if (descriptor != null && activeUploads.putIfAbsent(uploadKey, cancelled) != null) continue
+                if (descriptor != null && activeUploads.putIfAbsent(uploadKey, cancelled) != null) return null
                 try {
                     if (descriptor != null) {
                         val item = ChatAttachment.parse(JSONObject(descriptor)) ?: error("Invalid stored attachment")
@@ -636,26 +758,90 @@ internal class PairedChat(private val context: Context, private val databaseName
                             database.readableDatabase.rawQuery("SELECT status FROM message WHERE conversation=? AND id=? AND outgoing=1",
                                 arrayOf(peer.conversation, id)).use { it.moveToFirst() && it.getInt(0) == 0 }
                         }
-                        if (!stillPending || cancelled.get() || !attachments.upload(peer, item, transfer) { !cancelled.get() }) continue
+                        if (!stillPending || cancelled.get() || !attachments.upload(peer, item, transfer, onAvailable = {
+                            // Send immutable, authenticated metadata early on updated servers.
+                            // Older servers return 409; preserve compatibility by publishing on completion.
+                            try {
+                                post("chat-send", JSONObject().put("conversation", peer.conversation).put("id", id)
+                                    .put("envelope", envelope).put("attachment", true).put("progressive", true))
+                            } catch (error: ChatHttpError) {
+                                if (error.code != 409) throw error
+                            }
+                        }) { !cancelled.get() }) return null
                     }
-                    if (cancelled.get()) continue
+                    if (cancelled.get()) return null
                     val ack = post("chat-send", JSONObject().put("conversation", peer.conversation).put("id", id)
                         .put("envelope", envelope).put("attachment", descriptor != null))
                     updateStatus(peer, id, ack)
                 } catch (error: java.io.FileNotFoundException) {
                     failPending(peer, id)
                 } catch (error: ChatHttpError) {
-                    if (descriptor == null && error.code in listOf(403, 404)) return false
-                    if (error.code == 429) {
-                        deferred = error
-                        break
-                    }
+                    if (descriptor == null && error.code in listOf(403, 404)) return error
+                    if (error.code == 429) return error
                     val permanent = error.code in listOf(400, 409, 413, 410) ||
                         descriptor != null && error.code in listOf(401, 403, 404, 405, 415, 422)
                     if (!permanent) throw error
                     failPending(peer, id)
                 } finally {
                     if (descriptor != null) activeUploads.remove(uploadKey, cancelled)
+                }
+                return null
+            }
+            if (mediaOnly == true) {
+                val laneCount = if (BulkTransferBudget.realtime()) 1 else 2
+                val claim = Mutex()
+                val attempted = mutableSetOf<String>()
+                var activeCount = 0
+                var largeInFlight = false
+                fun large(row: Triple<String, String, String?>): Boolean =
+                    (row.third?.let { ChatAttachment.parse(JSONObject(it))?.size } ?: 0L) > 8L * 1024 * 1024
+                val failures = coroutineScope {
+                    List(laneCount) {
+                        async {
+                            val errors = mutableListOf<java.io.IOException>()
+                            while (true) {
+                                val snapshot = mutable.value
+                                val (row, shouldWait) = claim.withLock {
+                                    val next = loadPending().firstOrNull {
+                                        it.first !in attempted && !activeUploads.containsKey(peer.conversation to it.first) &&
+                                            (!large(it) || !largeInFlight)
+                                    }
+                                    if (next != null) {
+                                        attempted.add(next.first)
+                                        activeCount++
+                                        if (large(next)) largeInFlight = true
+                                    }
+                                    next to (activeCount > 0 || preparing.isNotEmpty())
+                                }
+                                if (row == null) {
+                                    if (!shouldWait) break
+                                    // Wake when a new attachment is prepared, when a lane
+                                    // completes, or on a bounded timeout for a cancellation.
+                                    withTimeoutOrNull(3000) { mutable.first { it !== snapshot } }
+                                    continue
+                                }
+                                try {
+                                    sendOne(row)?.let { errors.add(it) }
+                                } catch (cancel: CancellationException) { throw cancel }
+                                catch (error: java.io.IOException) { errors.add(error) }
+                                finally {
+                                    claim.withLock {
+                                        activeCount--
+                                        if (large(row)) largeInFlight = false
+                                    }
+                                }
+                            }
+                            errors
+                        }
+                    }.awaitAll().flatten()
+                }
+                failures.firstOrNull()?.let { throw it }
+            } else for (row in pending) {
+                val failure = sendOne(row)
+                if (failure != null) {
+                    if (row.third == null && failure.code in listOf(403, 404)) return false
+                    deferred = failure
+                    break
                 }
             }
 
@@ -755,7 +941,7 @@ internal class PairedChat(private val context: Context, private val databaseName
         val photoEvent = event?.optString("type") == "profile_photo"
         if (clear == null || !photoEvent && body.length > 2000 || event == null && body.isBlank() ||
             clear.has("event") && !validEvent(event, body, peer.conversation) ||
-            clear.has("attachment") && (attachment?.id != id || event != null)) return -1
+            clear.has("attachment") && (attachment?.id != id || attachment?.hash == "0".repeat(64) || event != null)) return -1
         val reference = clear.optJSONObject("reply")?.takeIf {
             idPattern.matches(it.optString("id")) && it.opt("own") is Boolean &&
                 it.optString("preview").length <= 120
@@ -779,17 +965,21 @@ internal class PairedChat(private val context: Context, private val databaseName
     }
 
     private suspend fun failPending(peer: ChatPeer, id: String) = onDatabase {
+        val notify = peer == active && database.readableDatabase.rawQuery(
+            "SELECT 1 FROM message WHERE conversation=? AND id=? AND outgoing=1 AND status=0 AND attachment IS NOT NULL AND envelope IS NOT NULL",
+            arrayOf(peer.conversation, id)).use { it.moveToFirst() }
         database.writableDatabase.execSQL("UPDATE message SET status=-1 WHERE conversation=? AND id=? AND outgoing=1 AND status=0",
             arrayOf(peer.conversation, id))
+        if (notify) enqueueEvent(peer, "media_state", id, true, "failed")
         publish()
     }
 
     private suspend fun updateStatus(peer: ChatPeer, id: String, ack: JSONObject) = onDatabase {
-        writeStatus(peer, id, ack)
+        writeStatus(peer, id, ack, uploadComplete = true)
         publish()
     }
 
-    private fun writeStatus(peer: ChatPeer, id: String, ack: JSONObject) {
+    private fun writeStatus(peer: ChatPeer, id: String, ack: JSONObject, uploadComplete: Boolean = false) {
         if (!ack.isNull("rejected")) {
             database.writableDatabase.execSQL("""UPDATE message SET status=-1
                 WHERE conversation=? AND outgoing=1 AND id=? AND status<2""", arrayOf(peer.conversation, id))
@@ -801,7 +991,8 @@ internal class PairedChat(private val context: Context, private val databaseName
             else -> 1
         }
         database.writableDatabase.execSQL(
-            "UPDATE message SET status=max(status, ?), time=coalesce(?,time) WHERE conversation=? AND outgoing=1 AND id=?",
+            "UPDATE message SET status=max(status, ?), time=CASE WHEN json_extract(attachment,'$.albumIndex') IS NOT NULL THEN time ELSE coalesce(?,time) END WHERE conversation=? AND outgoing=1 AND id=?" +
+                if (uploadComplete) " AND status=0" else " AND (attachment IS NULL OR status>0)",
             arrayOf<Any?>(status, ack.optLong("queued").takeIf { it > 0 }, peer.conversation, id))
     }
 
@@ -818,6 +1009,7 @@ internal class PairedChat(private val context: Context, private val databaseName
             "delete" -> event.optBoolean("own") && body.isEmpty()
             "react" -> body.isEmpty() || body in chatReactions
             "played" -> !event.optBoolean("own") && body.isEmpty()
+            "media_state" -> event.optBoolean("own") && body in setOf("cancelled", "resumed", "failed")
             "profile_photo" -> !event.optBoolean("own") && event.optString("target") == conversation && validPhotoChoice(body)
             else -> false
         }
@@ -855,6 +1047,7 @@ internal class PairedChat(private val context: Context, private val databaseName
         val selfReaction = "($actions AND e.event='react' AND e.outgoing=1 ORDER BY e.revision DESC LIMIT 1)"
         val peerReaction = "($actions AND e.event='react' AND e.outgoing=0 ORDER BY e.revision DESC LIMIT 1)"
         val played = "EXISTS ($actions AND e.event='played' AND e.outgoing<>m.outgoing)"
+        val mediaState = "($actions AND e.event='media_state' AND e.outgoing=m.outgoing ORDER BY e.revision DESC LIMIT 1)"
         val search = if (query == null) "" else "AND NOT ($deleted) AND instr(lower(coalesce($edit, m.body)), lower(?))>0"
         val category = when (shared) {
             SharedChatTab.Media -> "m.attachment IS NOT NULL AND (json_extract(m.attachment,'$.mime') LIKE 'image/%' OR json_extract(m.attachment,'$.mime') LIKE 'video/%')"
@@ -884,7 +1077,7 @@ internal class PairedChat(private val context: Context, private val databaseName
             add(limit.toString())
         }.toTypedArray()
         return database.readableDatabase.rawQuery("""SELECT m.id,m.body,m.outgoing,m.time,m.status,m.attachment,m.reply,
-            $edit,$deleted,$selfReaction,$peerReaction,m.seen,$played,m.call_session FROM message m WHERE m.conversation=? AND m.hidden=0
+            $edit,$deleted,$selfReaction,$peerReaction,m.seen,$played,m.call_session,$mediaState FROM message m WHERE m.conversation=? AND m.hidden=0
             AND m.event IS NULL $search $category $target $sessionFilter $mediaFilter ORDER BY m.time $order,m.rowid $order LIMIT ?""", args).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
@@ -900,7 +1093,8 @@ internal class PairedChat(private val context: Context, private val databaseName
                         outgoing, cursor.getLong(3), cursor.getInt(4),
                         if (deletedMessage) null else cursor.getString(5)?.let { ChatAttachment.parse(JSONObject(it)) },
                         reply.takeUnless { deletedMessage }, revised != null && !deletedMessage, deletedMessage,
-                        if (deletedMessage) emptyList() else listOfNotNull(own, partner), own, cursor.getInt(11) == 1, played = cursor.getInt(12) == 1, callSession = cursor.getString(13)))
+                        if (deletedMessage) emptyList() else listOfNotNull(own, partner), own, cursor.getInt(11) == 1, played = cursor.getInt(12) == 1, callSession = cursor.getString(13),
+                        remoteTransferState = cursor.getString(14)))
                 }
             }.let { if (newer) it else it.asReversed() }
         }

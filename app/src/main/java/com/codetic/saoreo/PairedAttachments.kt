@@ -11,6 +11,8 @@ import com.nimbusds.jose.crypto.DirectDecrypter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -34,6 +36,7 @@ private val mimeType = Regex("[a-z0-9.+-]+/[a-z0-9.+-]+")
 internal data class ChatAttachment(
     val id: String, val name: String, val mime: String, val size: Long, val hash: String,
     val voice: Boolean, val duration: Long, val waveform: List<Int>, val thumbnail: String? = null, val album: String? = null,
+    val albumIndex: Int? = null, val albumCount: Int? = null,
 ) {
     val parts get() = ((size + PART_BYTES - 1) / PART_BYTES).toInt()
     private val extension get() = name.substringAfterLast('.', "bin").takeIf { it.matches(Regex("[A-Za-z0-9]{1,12}")) } ?: "bin"
@@ -41,7 +44,7 @@ internal data class ChatAttachment(
 
     fun json() = JSONObject().put("id", id).put("name", name).put("mime", mime).put("size", size)
         .put("hash", hash).put("voice", voice).put("duration", duration).put("waveform", org.json.JSONArray(waveform))
-        .putOpt("thumbnail", thumbnail).putOpt("album", album)
+        .putOpt("thumbnail", thumbnail).putOpt("album", album).putOpt("albumIndex", albumIndex).putOpt("albumCount", albumCount)
 
     fun previewBitmap(): Bitmap? = thumbnail?.let {
         val bytes = runCatching { Base64.getDecoder().decode(it) }.getOrNull() ?: return null
@@ -67,8 +70,11 @@ internal data class ChatAttachment(
             val thumbnail = data.optString("thumbnail").takeIf { it.length in 4..6800 && it.all { char ->
                 char in 'A'..'Z' || char in 'a'..'z' || char in '0'..'9' || char in "+/="
             } }
-            return ChatAttachment(id, name, mime, size, hash, voice, duration, waveform, thumbnail,
-                data.optString("album").takeIf(attachmentId::matches))
+            val album = data.optString("album").takeIf(attachmentId::matches)
+            val index = data.optInt("albumIndex", -1).takeIf { it in 0..19 }
+            val count = data.optInt("albumCount", 0).takeIf { it in 2..20 }
+            if (count != null && (album == null || index == null || index >= count)) return null
+            return ChatAttachment(id, name, mime, size, hash, voice, duration, waveform, thumbnail, album, index, count)
         }
     }
 }
@@ -91,7 +97,9 @@ internal data class ChatTransferProgress(val bytes: Long, val initialBytes: Long
 
 internal class PairedAttachments(private val context: Context) {
     private val root = File(context.filesDir, "paired-media")
-    private val downloads = Mutex()
+    private val downloads = Semaphore(2)
+    private val cacheClear = Mutex()
+    private val downloadLocks = Array(16) { Mutex() }
     private val mutableProgress = kotlinx.coroutines.flow.MutableStateFlow<Map<String, ChatTransferProgress>>(emptyMap())
     val progress: kotlinx.coroutines.flow.StateFlow<Map<String, ChatTransferProgress>> = mutableProgress
     private fun report(id: String, bytes: Long?) {
@@ -108,9 +116,22 @@ internal class PairedAttachments(private val context: Context) {
         require(attachmentId.matches(peer.conversation) && digestId.matches(author) && attachmentId.matches(id))
         return File(File(File(root, peer.conversation), author), id)
     }
+    fun placeholder(id: String, uri: Uri, album: String, index: Int, count: Int): ChatAttachment {
+        val resolver = context.contentResolver
+        val mime = runCatching { resolver.getType(uri) }.getOrNull()?.lowercase(java.util.Locale.ROOT)
+            ?.takeIf { it.length <= 100 && mimeType.matches(it) } ?: "application/octet-stream"
+        val metadata = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) to it.getLong(1) else null
+            }
+        }.getOrNull()
+        return ChatAttachment(id, safeAttachmentName(metadata?.first ?: "Attachment"), mime,
+            (metadata?.second ?: 1L).coerceIn(1, MAX_BYTES), "0".repeat(64), false, 0, emptyList(),
+            album = album, albumIndex = index, albumCount = count)
+    }
 
     suspend fun stage(peer: ChatPeer, key: ByteArray, id: String, uri: Uri, voice: Boolean,
-        duration: Long, waveform: List<Int>): ChatAttachment = withContext(Dispatchers.IO) {
+        duration: Long, waveform: List<Int>, keepPreparing: () -> Boolean = { true }): ChatAttachment = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         require(uri.scheme in setOf("content", "file"))
         val name = if (voice) "Voice note.m4a" else resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME),
@@ -128,6 +149,7 @@ internal class PairedAttachments(private val context: Context) {
                 var part = 0
                 while (true) {
                     coroutineContext.ensureActive()
+                    if (!keepPreparing()) throw IOException("Attachment preparation cancelled")
                     val count = input.readNBytes(buffer, 0, buffer.size)
                     if (count == 0) break
                     bytes += count
@@ -186,24 +208,27 @@ internal class PairedAttachments(private val context: Context) {
     }
 
     suspend fun upload(peer: ChatPeer, item: ChatAttachment, transfer: suspend (AttachmentRequest) -> String,
-        keepUploading: () -> Boolean): Boolean {
+        onAvailable: suspend () -> Unit = {}, keepUploading: () -> Boolean): Boolean {
         val dir = folder(peer, peer.self, item.id)
         val stored = transfer(AttachmentRequest("HEAD", item.id)).toIntOrNull()
             ?.takeIf { it in 0..item.parts } ?: throw IOException("Invalid attachment upload status")
         report(item.id, minOf(item.size, stored.toLong() * PART_BYTES))
         try {
+            if (stored > 0 && keepUploading()) onAvailable()
             for (part in stored until item.parts) {
                 if (!keepUploading()) return false
                 val envelope = withContext(Dispatchers.IO) { File(dir, part.toString()).readText(Charsets.US_ASCII) }
                 if (!keepUploading()) return false
                 transfer(AttachmentRequest("PUT", item.id, part, item.parts, envelope))
                 report(item.id, minOf(item.size, (part + 1L) * PART_BYTES))
+                if (stored == 0 && part == 0 && keepUploading()) onAvailable()
             }
             return keepUploading()
         } finally { report(item.id, null) }
     }
 
     fun contains(peer: ChatPeer, author: String, item: ChatAttachment): Boolean {
+        if (item.hash == "0".repeat(64)) return false
         val dir = folder(peer, author, item.id)
         return (author == peer.self || File(dir, "verified").isFile) &&
             (0 until item.parts).all { File(dir, it.toString()).isFile }
@@ -240,7 +265,7 @@ internal class PairedAttachments(private val context: Context) {
 
     fun size(peer: ChatPeer): Pair<Long, Long> = directorySize(File(root, peer.conversation)) to directorySize(cache)
 
-    suspend fun clearCache() = downloads.withLock { withContext(Dispatchers.IO) { cache.deleteRecursively() } }
+    suspend fun clearCache() = cacheClear.withLock { downloads.withPermit { downloads.withPermit { withContext(Dispatchers.IO) { cache.deleteRecursively() } } } }
 
     fun cached(peer: ChatPeer, author: String, item: ChatAttachment): File =
         File(File(cache, folder(peer, author, item.id).relativeTo(root).path), item.storedName)
@@ -250,7 +275,8 @@ internal class PairedAttachments(private val context: Context) {
     }
 
     suspend fun open(peer: ChatPeer, author: String, item: ChatAttachment, key: ByteArray,
-        transfer: suspend (AttachmentRequest) -> String): File = downloads.withLock {
+        transfer: suspend (AttachmentRequest) -> String): File = downloadLocks[(item.id.hashCode() and Int.MAX_VALUE) % downloadLocks.size].withLock {
+        downloads.withPermit {
         withContext(Dispatchers.IO) {
             val dir = folder(peer, author, item.id).apply { mkdirs() }
             val viewDir = File(cache, dir.relativeTo(root).path).apply { mkdirs() }
@@ -305,6 +331,7 @@ internal class PairedAttachments(private val context: Context) {
             }
             if (author != peer.self && File(dir, "ack-pending").isFile) acknowledge(item.id, dir, transfer)
             final
+        }
         }
     }
 

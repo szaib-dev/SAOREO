@@ -5,6 +5,10 @@ import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.async
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -65,18 +69,78 @@ class PairedChatPersistenceTest {
             }, mediaOnly = true)
             assertEquals(listOf(0), parts)
             assertTrue(sent.isEmpty())
-            assertEquals(-1, chat.messages.value.single().status)
+            assertEquals(-3, chat.messages.value.single().status)
             assertTrue(chat.transferProgress.value.isEmpty())
             chat.retry(id)
             chat.sync(peer, post, { request ->
                 if (request.method == "HEAD") "1" else { parts += request.part; "" }
             }, mediaOnly = true)
             assertEquals(listOf(0, 1), parts)
-            assertEquals(listOf(id), sent)
+            assertEquals(listOf(id, id), sent)
             assertEquals(1, chat.messages.value.single().status)
         } finally {
             chat.activate(null)
             input.delete()
+            context.deleteDatabase(databaseName)
+        }
+        Unit
+    }
+
+    @Test fun entireAlbumIsReservedBeforePreparationAndCancellationIsIndependent() = runBlocking {
+        val large = File.createTempFile("album-large", ".mp4", context.cacheDir).apply { writeBytes(ByteArray(100_000)) }
+        val small = File.createTempFile("album-small", ".jpg", context.cacheDir).apply { writeBytes(ByteArray(1000)) }
+        val chat = newChat()
+        try {
+            chat.activate(peer)
+            val ids = chat.reserveAlbum(peer, listOf(Uri.fromFile(large), Uri.fromFile(small)), "a".repeat(32), null, "", null)
+            assertEquals(2, ids.size)
+            assertEquals(listOf(-2, -2), chat.messages.value.map { it.status })
+            assertEquals(listOf(0, 1), chat.messages.value.map { it.attachment?.albumIndex })
+            chat.cancelUpload(peer, ids[0])
+            assertTrue(chat.prepareReserved(peer, ids[1]))
+            assertEquals(-3, chat.messages.value.first { it.id == ids[0] }.status)
+            assertEquals(0, chat.messages.value.first { it.id == ids[1] }.status)
+            chat.retry(ids[0])
+            assertTrue(chat.prepareReserved(peer, ids[0]))
+            assertEquals(ids, chat.messages.value.map { it.id })
+        } finally {
+            chat.activate(null)
+            large.delete(); small.delete()
+            context.deleteDatabase(databaseName)
+        }
+        Unit
+    }
+
+    @Test fun newlyPreparedSmallMediaUsesIdleLaneWhileAnotherUploadIsWaiting() = runBlocking {
+        val video = File.createTempFile("slow-media", ".bin", context.cacheDir).apply { writeBytes(ByteArray(100_000)) }
+        val photo = File.createTempFile("fast-media", ".bin", context.cacheDir).apply { writeBytes(ByteArray(1000)) }
+        val chat = newChat()
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        try {
+            chat.activate(peer)
+            assertTrue(chat.enqueueAttachment(peer, Uri.fromFile(video), 0, emptyList()))
+            val slowId = chat.messages.value.single().id
+            val sync = async {
+                chat.sync(peer, { _, _ -> JSONObject() }, { part ->
+                    if (part.method == "HEAD") "0" else {
+                        if (part.id == slowId && part.part == 0) { started.complete(Unit); release.await() }
+                        ""
+                    }
+                }, mediaOnly = true)
+            }
+            withTimeout(8000) {
+                started.await()
+                assertTrue(chat.enqueueAttachment(peer, Uri.fromFile(photo), 0, emptyList()))
+                while (chat.messages.value.none { it.id != slowId && it.status == 1 }) delay(50)
+                assertEquals(0, chat.messages.value.first { it.id == slowId }.status)
+            }
+            release.complete(Unit)
+            assertTrue(sync.await())
+        } finally {
+            release.complete(Unit)
+            chat.activate(null)
+            video.delete(); photo.delete()
             context.deleteDatabase(databaseName)
         }
         Unit
@@ -126,7 +190,7 @@ class PairedChatPersistenceTest {
                 if (it.method == "HEAD") "1" else ""
             }
             assertTrue(resumed.sync(peer, route, transfer))
-            assertEquals(5, sent.size)
+            assertEquals(6, sent.size)
             assertEquals(listOf("HEAD", "PUT", "PUT"), parts.map { it.method })
             assertEquals(listOf(1, 2), parts.filter { it.method == "PUT" }.map { it.part })
             assertEquals(4, resumed.messages.value.size)
@@ -212,7 +276,7 @@ class PairedChatPersistenceTest {
             assertEquals(-1, chat.messages.value.first { it.id == rejected }.status)
             assertEquals(0, chat.messages.value.first { it.id == interrupted }.status)
             assertTrue(chat.transferProgress.value.isEmpty())
-            assertTrue(sent.isEmpty())
+            assertEquals(listOf(interrupted), sent)
 
             chat.retry(rejected)
             val uploads = mutableListOf<Pair<String, Int>>()
@@ -223,7 +287,7 @@ class PairedChatPersistenceTest {
                     ""
                 }
             }, mediaOnly = true))
-            assertEquals(listOf(rejected to 0, rejected to 1, interrupted to 1), uploads)
+            assertEquals(setOf(rejected to 0, rejected to 1, interrupted to 1), uploads.toSet())
             assertEquals(setOf(rejected, interrupted), sent.toSet())
             assertTrue(chat.messages.value.all { it.status == 1 })
         } finally {

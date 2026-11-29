@@ -266,7 +266,10 @@ class Pairing:
                 media = self.db.execute('''SELECT parts,stored FROM chat_attachment
                     WHERE conversation=? AND sender=? AND recipient=? AND id=?''',
                     (conversation, sender, recipient, message)).fetchone()
-                if not media or media[0] != media[1]:
+                # Opted-in clients can deliver authenticated metadata once the first
+                # encrypted part exists. Legacy clients retain complete-only delivery.
+                progressive = data.get('progressive') is True
+                if not media or (media[1] < 1 if progressive else media[0] != media[1]):
                     raise web.HTTPConflict(text='Attachment upload is incomplete')
             count = self.db.execute('SELECT count(*) FROM chat_delivery WHERE sender=? AND conversation=?',
                                     (sender, conversation)).fetchone()[0]
