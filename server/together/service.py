@@ -3,6 +3,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -11,7 +12,7 @@ import secrets
 import time
 import tempfile
 from pathlib import Path
-from collections import defaultdict, deque
+from collections import deque
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -88,6 +89,7 @@ class Room:
     call_fullscreen: bool = False
     revision: int = 0
     updated: int = field(default_factory=now)
+    paired_devices: tuple = ()
 
     def position_at(self, stamp):
         return max(0, self.position + (stamp - self.anchor if self.playing else 0))
@@ -124,7 +126,10 @@ class Together:
         self.turn_secret = turn_secret or os.environ.get('TOGETHER_TURN_SECRET', '')
         self.turn_host = turn_host or os.environ.get('TOGETHER_TURN_HOST', '')
         self.rooms = {}
-        self.rates = defaultdict(deque)
+        self.rates = {}
+        self.pending_room_sockets = 0
+        self.active_api = 0
+        self.trusted_proxy = os.environ.get('TOGETHER_TRUSTED_PROXY', '')
         self.uploads = {}
         self.upload_lock = asyncio.Lock()
         self.upload_dir = None
@@ -134,7 +139,8 @@ class Together:
 
     def authenticate_media(self, request):
         room = self.rooms.get(request.match_info['room'])
-        token = request.headers.get('Authorization', '').removeprefix('Bearer ')
+        token = request.headers.get('Authorization', '')
+        token = token[7:] if token.startswith('Bearer ') and token.isascii() else ''
         member = next((m for m in room.members.values() if hmac.compare_digest(m.token, token)), None) if room else None
         if member is None:
             raise web.HTTPUnauthorized(text='Join this room to access its video')
@@ -199,20 +205,45 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
 
     def limit(self, key, maximum, seconds):
         stamp = time.monotonic()
-        bucket = self.rates[key]
+        if key not in self.rates:
+            if len(self.rates) >= 4096:
+                self.rates = {k: v for k, v in self.rates.items() if v[1] > stamp}
+            if len(self.rates) >= 4096:
+                raise web.HTTPTooManyRequests(text='Please wait before trying again')
+            self.rates[key] = (deque(), stamp + seconds)
+        bucket, _ = self.rates[key]
         while bucket and bucket[0] < stamp - seconds:
             bucket.popleft()
         if len(bucket) >= maximum:
             raise web.HTTPTooManyRequests(text='Please wait before trying again')
         bucket.append(stamp)
-        if len(self.rates) > 2000:
-            for k in list(self.rates):
-                if not self.rates[k] or self.rates[k][-1] < stamp - 3600:
-                    del self.rates[k]
+        self.rates[key] = (bucket, stamp + seconds)
 
     def ip(self, request):
-        # Service is bound to loopback behind a controlled reverse proxy.
-        return request.headers.get('X-Forwarded-For', request.remote or '?').split(',')[0].strip()
+        peer = request.remote or '?'
+        if peer == self.trusted_proxy:
+            try:
+                return str(ipaddress.ip_address(request.headers.get('X-Real-IP', '')))
+            except ValueError:
+                pass
+        return peer
+
+    async def revoke_pair_rooms(self, identifier, peer):
+        revoked = []
+        for rid, room in list(self.rooms.items()):
+            if identifier in room.paired_devices and peer in room.paired_devices:
+                self.rooms.pop(rid)
+                revoked.append(room)
+        self.relay.cleanup()
+        for identifier, (rid, path, _) in list(self.uploads.items()):
+            if any(room.id == rid for room in revoked):
+                self.uploads.pop(identifier)
+                path.unlink(missing_ok=True)
+        for room in revoked:
+            for member in room.members.values():
+                self.relay.disconnected(member)
+                if member.ws is not None:
+                    await member.ws.close(code=4004, message=b'Pairing ended')
 
     def member(self, room, name):
         token = secrets.token_urlsafe(32)
@@ -249,7 +280,7 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
             raise ValueError('This watch room already has a partner slot in use')
         return room, host
 
-    def paired_room(self, caller, recipient, room_id=None, host_id=None):
+    def paired_room(self, caller, recipient, room_id=None, host_id=None, devices=()):
         if room_id:
             room = self.rooms.get(room_id)
             host = room.members.get(host_id) if room else None
@@ -258,12 +289,13 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
         else:
             room = self.new_room()
             host = self.member(room, caller)
+        room.paired_devices = devices
         return [self.ticket(room, host), self.ticket(room, self.member(room, recipient))]
 
     async def create(self, request):
         self.limit(('create', self.ip(request)), 10, 300)
         data = await request.json()
-        if not hmac.compare_digest(str(data.get('key', '')), self.key):
+        if not hmac.compare_digest(str(data.get('key', '')).encode(), self.key.encode()):
             raise web.HTTPUnauthorized(text='Incorrect server access key')
         room = self.new_room()
         return web.json_response(self.ticket(room, self.member(room, data.get('name', ''))))
@@ -273,7 +305,7 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
         data = await request.json()
         parts = str(data.get('invite', '')).split('.', 1)
         room = self.rooms.get(parts[0])
-        if len(parts) != 2 or not room or not hmac.compare_digest(room.invitation, parts[1]):
+        if len(parts) != 2 or not room or not hmac.compare_digest(room.invitation.encode(), parts[1].encode()):
             raise web.HTTPNotFound(text='Invitation is invalid or expired')
         # A disconnected partner retains their slot for reconnect. Host can explicitly free it.
         if len(room.members) >= 2:
@@ -466,14 +498,19 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
 
     async def socket(self, request):
         self.limit(('ws', self.ip(request)), 40, 300)
+        if self.pending_room_sockets >= 16:
+            raise web.HTTPServiceUnavailable(text='Connection capacity reached')
+        self.pending_room_sockets += 1
+        pending = True
         ws = web.WebSocketResponse(heartbeat=20, receive_timeout=90, max_msg_size=196608, compress=False)
-        await ws.prepare(request)
         room = member = None
         try:
+            await ws.prepare(request)
             hello = await asyncio.wait_for(ws.receive_json(), 10)
+            if not isinstance(hello, dict): raise ValueError('Invalid session')
             room = self.rooms.get(str(hello.get('room', '')))
             if not room: raise ValueError('Room expired')
-            member = next((m for m in room.members.values() if hmac.compare_digest(m.token, str(hello.get('token', '')))), None)
+            member = next((m for m in room.members.values() if hmac.compare_digest(m.token.encode(), str(hello.get('token', '')).encode())), None)
             if not member: raise ValueError('Invalid room session')
             member.protocol = int(number(hello.get('protocol', 1), low=1, high=3))
             if room.media and (member.protocol < 2 and room.media['kind'] == 'upload' or member.protocol < 3 and room.media['kind'] == 'relay'):
@@ -482,6 +519,8 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
                 return ws
             if member.ws is not None: await member.ws.close(code=4000, message=b'Reconnected')
             member.ws = ws; member.last_seq = 0; member.ready = False; member.buffering = False
+            self.pending_room_sockets -= 1
+            pending = False
             if hello.get('callActive') is False and member.call:
                 member.call = member.mic = member.camera = False
                 room.call_fullscreen = False
@@ -492,18 +531,20 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
             await self.broadcast(room, room.snapshot())
             await self.games.sync(room, member)
             async for msg in ws:
-                if msg.type != WSMsgType.TEXT: break
+                if msg.type != WSMsgType.TEXT or member.ws is not ws or self.rooms.get(room.id) is not room or room.members.get(member.id) is not member: break
                 try:
                     data = json.loads(msg.data)
                     if not isinstance(data, dict): raise ValueError('Invalid message')
                     if data.get('type') != 'game':
                         self.limit(('chunks' if data.get('type') == 'fileChunk' else 'member', room.id, member.id), 400 if data.get('type') == 'fileChunk' else 160, 10)
                     await self.command(room, member, data)
-                except (ValueError, TypeError, KeyError, web.HTTPException) as ex:
+                except (ValueError, TypeError, KeyError, RecursionError, OverflowError, web.HTTPException) as ex:
                     await ws.send_json(dict(type='error', message=str(ex)[:180]))
-        except (ValueError, asyncio.TimeoutError, TypeError):
+        except (ValueError, asyncio.TimeoutError, TypeError, RecursionError, OverflowError):
             await ws.close(code=4003, message=b'Invalid or expired room session')
         finally:
+            if pending:
+                self.pending_room_sockets -= 1
             if member is not None and member.ws is ws:
                 self.relay.disconnected(member)
                 # The authenticated member can resume after a transport failure.
@@ -559,10 +600,22 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
         @web.middleware
         async def errors(request, handler):
             try:
-                response = await handler(request)
+                if request.path.startswith('/together/api/'):
+                    if self.active_api >= 64:
+                        raise web.HTTPServiceUnavailable(text='Request capacity reached')
+                    self.active_api += 1
+                    try:
+                        async with asyncio.timeout(30):
+                            response = await handler(request)
+                    finally:
+                        self.active_api -= 1
+                else:
+                    response = await handler(request)
             except web.HTTPException as e:
                 response = web.json_response(dict(error=e.text), status=e.status)
-            except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+            except asyncio.TimeoutError:
+                response = web.json_response(dict(error='Request timed out'), status=408)
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
                 response = web.json_response(dict(error='Invalid request'), status=400)
             response.headers['Cache-Control'] = 'no-store'
             response.headers['X-Content-Type-Options'] = 'nosniff'

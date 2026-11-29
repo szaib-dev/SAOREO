@@ -337,3 +337,6 @@ class PairingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host, left['ticket'])
         self.assertEqual(host['room'], right['ticket']['room'])
         self.assertEqual(1, len(self.service.rooms))
+        self.assertEqual(200, (await self.post('unpair', self.b))[0])
+        self.assertNotIn(host['room'], self.service.rooms)
+        await room_socket.close()

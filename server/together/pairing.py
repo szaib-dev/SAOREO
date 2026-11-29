@@ -331,6 +331,9 @@ class Pairing:
 
     async def chat_request(self, request):
         sender = self.device_id(request)
+        device = self.device(sender)
+        if not device or not device[1]:
+            raise web.HTTPForbidden(text='Secure pairing required')
         self.service.limit(('chat', sender), 480, 60)
         data = await request.json()
         device = self.device(sender)
@@ -410,7 +413,8 @@ class Pairing:
         await asyncio.gather(*(ws.close(code=1001) for ws in sockets), return_exceptions=True)
 
     def device_id(self, request):
-        return credential_hash(request.headers.get('Authorization', '').removeprefix('Bearer '))
+        header = request.headers.get('Authorization', '')
+        return credential_hash(header[7:] if header.startswith('Bearer ') else '')
 
     def device(self, identifier):
         return self.db.execute('SELECT name, peer FROM device WHERE id=?', (identifier,)).fetchone()
@@ -490,6 +494,7 @@ class Pairing:
             self.db.execute('DELETE FROM invite WHERE owner IN (?, ?)', (identifier, peer))
         self.launches.pop(identifier, None)
         self.launches.pop(peer, None)
+        await self.service.revoke_pair_rooms(identifier, peer)
         ring = self.rings.get(identifier)
         if ring:
             await self.resolve(ring, 'cancelled')
@@ -734,10 +739,14 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
             await self.resolve(ring, 'cancelled')
         elif op == 'answer' and ring.recipient == identifier:
             if data.get('accepted') is True:
+                sender = self.device(ring.sender)
+                recipient = self.device(ring.recipient)
+                if not sender or not recipient or sender[1] != ring.recipient or recipient[1] != ring.sender:
+                    raise ValueError('Pairing changed')
                 if not self.online(ring.sender):
                     await self.resolve(ring, 'failed')
                     raise ValueError('Your partner disconnected')
-                tickets = self.service.paired_room(self.device(ring.sender)[0], self.device(ring.recipient)[0], ring.room, ring.host)
+                tickets = self.service.paired_room(self.device(ring.sender)[0], self.device(ring.recipient)[0], ring.room, ring.host, (ring.sender, ring.recipient))
                 await self.resolve(ring, 'accepted', tickets)
             else:
                 await self.resolve(ring, 'busy' if data.get('busy') is True else 'declined')
@@ -750,7 +759,7 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         current = self.device(identifier)
         if not current:
             raise web.HTTPUnauthorized(text='Create or accept a pairing link first')
-        ws = web.WebSocketResponse(heartbeat=20, receive_timeout=90, max_msg_size=32768)
+        ws = web.WebSocketResponse(heartbeat=20, receive_timeout=90, max_msg_size=32768, compress=False)
         await ws.prepare(request)
         previous = self.sockets.get(identifier)
         self.sockets[identifier] = ws
@@ -773,7 +782,7 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
                     if data.get('type') not in ('chat-send', 'chat-sync'):
                         self.service.limit(('pair-command', identifier), 40, 30)
                     await self.command(identifier, data)
-                except (ValueError, web.HTTPException) as error:
+                except (ValueError, TypeError, KeyError, RecursionError, OverflowError, web.HTTPException) as error:
                     await self.send(identifier, dict(type='error', message=error.text if isinstance(error, web.HTTPException) else str(error)))
         finally:
             if self.sockets.get(identifier) is ws:

@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 from aiohttp.test_utils import TestClient, TestServer
 from service import Together, Room, Member, media_item
 
@@ -11,6 +12,34 @@ KEY = 'test-private-access-key-at-least-16'
 VIDEO = dict(kind='youtube', source='aqz-KE-bpKQ', title='Reference video')
 
 class TimelineTests(unittest.TestCase):
+    def test_rate_state_expires_and_is_bounded(self):
+        svc = Together(KEY)
+        with patch('service.time.monotonic', return_value=100):
+            svc.limit(('test', 'member'), 2, 5)
+        with patch('service.time.monotonic', return_value=106):
+            svc.limit(('test', 'member'), 2, 5)
+        self.assertEqual(1, len(svc.rates[('test', 'member')][0]))
+        self.assertLessEqual(len(svc.rates), 4096)
+
+    def test_transport_identity_default(self):
+        svc = Together(KEY)
+        svc.trusted_proxy = ''
+        request = SimpleNamespace(remote='192.0.2.1', headers={})
+        self.assertEqual('192.0.2.1', svc.ip(request))
+
+    def test_rate_capacity_preserves_existing_windows(self):
+        svc = Together(KEY)
+        from collections import deque
+        from aiohttp import web
+        with patch('service.time.monotonic', return_value=100):
+            svc.rates = {('fixture', i): (deque([100]), 105) for i in range(4096)}
+            with self.assertRaises(web.HTTPTooManyRequests):
+                svc.limit(('new', 'member'), 2, 5)
+            self.assertEqual(4096, len(svc.rates))
+        with patch('service.time.monotonic', return_value=106):
+            svc.limit(('new', 'member'), 2, 5)
+            self.assertEqual(1, len(svc.rates))
+
     def test_pause_freezes_position_and_resume_waits_for_both(self):
         room = Room('room', 'invite', position=1000, anchor=1000, playing=True, wanted=True, media=VIDEO)
         room.members = {'a': Member('a', 'a', 'A', 0, ws=object(), ready=True),
@@ -80,6 +109,17 @@ class RoomTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(409, response.status)
         response = await self.client.post('/together/api/join', json=dict(invite=a['room'] + '.wrong'))
         self.assertEqual(404, response.status)
+
+    async def test_json_object_required(self):
+        response = await self.client.post('/together/api/rooms', json=[])
+        self.assertEqual(400, response.status)
+
+    async def test_pair_room_revocation(self):
+        left, right = self.service.paired_room('A', 'B', devices=('a', 'b'))
+        await self.attach(left)
+        await self.attach(right)
+        await self.service.revoke_pair_rooms('a', 'b')
+        self.assertNotIn(left['room'], self.service.rooms)
 
     async def test_mutual_play_pause_seek_and_duplicate_order(self):
         a,b,wa,wb = await self.pair()
