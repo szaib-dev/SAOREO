@@ -19,6 +19,7 @@ from fcm import FcmSender
 
 
 CHAT_RETENTION = 14 * 24 * 60 * 60 * 1000
+INVITE_LIFETIME = 10 * 60 * 1000
 
 
 def timestamp():
@@ -125,6 +126,7 @@ class Pairing:
             ''')
             # Existing pairs acquire a conversation ID without changing pairing credentials.
             with self.db:
+                self.db.execute('UPDATE invite SET expires=min(expires, ?) WHERE accepted IS NULL', (timestamp() + INVITE_LIFETIME,))
                 if 'rejected' not in {row[1] for row in self.db.execute('PRAGMA table_info(chat_delivery)')}:
                     self.db.execute('ALTER TABLE chat_delivery ADD COLUMN rejected INTEGER')
                 self.db.execute("UPDATE paired_call SET ended=?, outcome='unavailable' WHERE ended IS NULL", (self.next_call_end(),))
@@ -445,7 +447,7 @@ class Pairing:
             self.db.execute('INSERT INTO device (id, name) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET name=excluded.name',
                             (identifier, self.name(data)))
             self.db.execute('DELETE FROM invite WHERE owner=? OR expires<=?', (identifier, timestamp()))
-            self.db.execute('INSERT INTO invite VALUES (?, ?, ?, NULL)', (credential_hash(code), identifier, timestamp() + 86_400_000))
+            self.db.execute('INSERT INTO invite VALUES (?, ?, ?, NULL)', (credential_hash(code), identifier, timestamp() + INVITE_LIFETIME))
         return web.json_response(dict(code=code))
 
     async def preview(self, request):

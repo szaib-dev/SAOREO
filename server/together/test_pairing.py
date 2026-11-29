@@ -48,6 +48,13 @@ class PairingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((200, {'name': 'Alex'}), await self.post('accept', self.b, code=code, name='Sam'))
         return code
 
+    async def test_pair_invitation_lifetime(self):
+        with patch('pairing.timestamp', return_value=1000000):
+            code = await self.link()
+        with patch('pairing.timestamp', return_value=1000000 + 600001):
+            status, _ = await self.post('preview', self.b, code=code)
+        self.assertEqual(404, status)
+
     async def socket(self, token):
         return await self.client.ws_connect('/together/pair-ws', headers=self.auth(token))
 

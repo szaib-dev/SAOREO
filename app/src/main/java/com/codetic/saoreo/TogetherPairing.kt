@@ -5,7 +5,6 @@ import android.net.Uri
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.SystemClock
-import android.util.Base64
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
@@ -127,6 +126,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     val conversationId get() = chatPeer?.conversation
     private var chatDirty = false
     private val preferences = app.getSharedPreferences("together-pairing", 0)
+    private val credentialStore = PairingCredentialStore(preferences)
     init {
         if (!preferences.getBoolean("backgroundCallsV2", false)) {
             preferences.edit().putBoolean("backgroundCallsV2", true).putBoolean("backgroundCalls", true).apply()
@@ -484,11 +484,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     private var reconnectDelay = 1_000L
     private var requestGeneration = 0
 
-    private fun token(server: String): String {
-        val key = "credential:$server"
-        return preferences.getString(key, null) ?: Base64.encodeToString(ByteArray(32).also(random::nextBytes),
-            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING).also { preferences.edit().putString(key, it).apply() }
-    }
+    private fun token(server: String): String = credentialStore.token(server)
 
     private suspend fun post(server: String, route: String, body: JSONObject): JSONObject {
         val request = Request.Builder().url("$server/together/api/pair/$route")
