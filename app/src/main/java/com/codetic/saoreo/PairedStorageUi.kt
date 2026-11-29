@@ -27,19 +27,21 @@ internal fun PairedNotificationsPage(pairing: TogetherPairing, back: () -> Unit)
     val context = LocalContext.current
     val id = pairing.conversationId
     var muted by remember(id) { mutableStateOf(id?.let { PairedChatNotifications.muted(context, it) } == true) }
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        PairedPageHeader("Notifications", back)
-        ListItem(headlineContent = { Text("Mute messages") }, trailingContent = {
-            Switch(muted, { enabled ->
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).navigationBarsPadding()) {
+        TogetherDetailsHeader("Notifications", back)
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        TogetherSettingRow("Mute messages", R.drawable.ic_profile_bell, emphasized = muted, trailing = {
+            TogetherSettingToggle("Mute messages", muted, { enabled ->
                 id?.let { PairedChatNotifications.mute(context, it, enabled) }
                 if (enabled) PairedChatNotifications.clear(context)
                 muted = enabled
             }, enabled = id != null)
         })
-        TextButton({
+        TogetherSettingRow("Android notification settings", R.drawable.ic_ui_settings, action = {
             context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                 .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
-        }, Modifier.padding(horizontal = 12.dp)) { Text("Android notification settings") }
+        })
+        }
     }
 }
 
@@ -81,33 +83,31 @@ internal fun PairedStoragePage(pairing: TogetherPairing, back: () -> Unit) {
     val restore = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { backup(it, true) }
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).navigationBarsPadding()
         .verticalScroll(rememberScrollState())) {
-        PairedPageHeader("Storage and backup", back)
-        ListItem(headlineContent = { Text("Conversation database") }, trailingContent = { Text(Formatter.formatFileSize(context, sizes.third)) })
-        ListItem(headlineContent = { Text("Encrypted media") }, trailingContent = { Text(Formatter.formatFileSize(context, sizes.first)) })
-        ListItem(headlineContent = { Text("Media preview cache") }, trailingContent = { Text(Formatter.formatFileSize(context, sizes.second)) })
+        TogetherDetailsHeader("Storage and backup", back)
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        TogetherSettingRow("Conversation database", R.drawable.ic_together_storage, trailing = { Text(Formatter.formatFileSize(context, sizes.third), style = MaterialTheme.typography.bodySmall) })
+        TogetherSettingRow("Encrypted media", R.drawable.ic_chat_lock, trailing = { Text(Formatter.formatFileSize(context, sizes.first), style = MaterialTheme.typography.bodySmall) })
+        TogetherSettingRow("Media preview cache", R.drawable.ic_profile_image, trailing = { Text(Formatter.formatFileSize(context, sizes.second), style = MaterialTheme.typography.bodySmall) })
         TextButton({
             scope.launch {
                 pairing.chat.clearMediaCache()
                 updateSize()
                 instruction = "Preview cache cleared"
             }
-        }, Modifier.padding(start = 12.dp), enabled = !busy) { Text("Clear preview cache") }
-        HorizontalDivider(Modifier.padding(16.dp))
-        Column(Modifier.padding(horizontal = 16.dp)) {
-            Text("Auto-download media", style = MaterialTheme.typography.titleMedium)
+        }, enabled = !busy) { Text("Clear preview cache") }
+        TogetherSettingSection("Auto-download media") {
             for (policy in MediaAutoDownload.entries) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 RadioButton(auto == policy, { auto = policy; pairing.mediaDownload(policy) })
                 Text(policy.label)
             }
         }
-        HorizontalDivider(Modifier.padding(16.dp))
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Encrypted backup", style = MaterialTheme.typography.titleMedium)
+        TogetherSettingSection("Encrypted backup") {
             Text("Includes this conversation, call history and locally downloaded attachments.")
             Button({ operation = false }, enabled = !busy && pairing.conversationId != null) { Text("Create backup") }
             OutlinedButton({ operation = true }, enabled = !busy && pairing.conversationId != null) { Text("Restore backup") }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             instruction?.let { Text(it) }
+        }
         }
     }
     operation?.let { restoring ->

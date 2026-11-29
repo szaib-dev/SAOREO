@@ -37,7 +37,7 @@ internal fun shareTogetherLink(context: Context, link: String, title: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun PairedTogetherActions(pairing: TogetherPairing, state: PairState, showHeader: Boolean = true) {
+internal fun PairedTogetherActions(pairing: TogetherPairing, state: PairState, showHeader: Boolean = true, compactRows: Boolean = false) {
     val partner = state.partner ?: return
     var confirmUnpair by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -59,17 +59,23 @@ internal fun PairedTogetherActions(pairing: TogetherPairing, state: PairState, s
         else -> "Offline"
     }, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
     }
-    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+    val updateAvailability: (Boolean) -> Unit = { enabled ->
+        if (!enabled) { pairing.setAvailabilityPreference(false); context.stopService(availability) }
+        else if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) startAvailability()
+        else notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+    if (compactRows) TogetherSettingRow("Background calls and invites", R.drawable.ic_call,
+        "Ring when Together is closed", emphasized = state.availableInBackground, trailing = {
+            TogetherSettingToggle("Background calls and invites", state.availableInBackground, updateAvailability)
+        })
+    else Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Background calls and invites", style = MaterialTheme.typography.titleSmall)
             Text("Ring when Together is closed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(checked = state.availableInBackground, onCheckedChange = { enabled ->
-            if (!enabled) { pairing.setAvailabilityPreference(false); context.stopService(availability) }
-            else if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) startAvailability()
-            else notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }, modifier = Modifier.semantics { contentDescription = "Background calls and invites" })
+        Switch(checked = state.availableInBackground, onCheckedChange = updateAvailability,
+            modifier = Modifier.semantics { contentDescription = "Background calls and invites" })
     }
     val notificationsManager = context.getSystemService(android.app.NotificationManager::class.java)
     if (state.availableInBackground && android.os.Build.VERSION.SDK_INT >= 34 && !notificationsManager.canUseFullScreenIntent()) {
@@ -78,7 +84,10 @@ internal fun PairedTogetherActions(pairing: TogetherPairing, state: PairState, s
                 android.net.Uri.parse("package:${context.packageName}")))
         }) { Text("Allow fullscreen incoming calls") }
     }
-    TextButton({ confirmUnpair = true }) { Text("Unpair device") }
+    if (compactRows) {
+        Spacer(Modifier.height(5.dp))
+        TogetherSettingRow("Unpair device", R.drawable.ic_together_unpair, destructive = true, action = { confirmUnpair = true })
+    } else TextButton({ confirmUnpair = true }) { Text("Unpair device") }
     if (confirmUnpair) AlertDialog(onDismissRequest = { confirmUnpair = false }, title = { Text("Unpair $partner?") },
         text = { Text("You’ll need a new pairing link to call or watch together again.") },
         confirmButton = {
@@ -89,7 +98,7 @@ internal fun PairedTogetherActions(pairing: TogetherPairing, state: PairState, s
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (error: Exception) { pairing.error(error.message ?: "Couldn’t unpair these devices.") }
                 }
-            }) { Text("Unpair") }
+            }) { Text("Unpair", color = if (compactRows) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary) }
         }, dismissButton = { TextButton({ confirmUnpair = false }) { Text("Cancel") } })
 }
 

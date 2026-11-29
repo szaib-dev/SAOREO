@@ -96,7 +96,7 @@ internal fun ChatTrimTimeline(frames: List<Bitmap>, duration: Long, range: Draft
         latestFinish(next, edge)
         return true
     }
-    Box(modifier.testTag("chat-trim-timeline").fillMaxWidth().height(58.dp).clip(RoundedCornerShape(10.dp))
+    Box(modifier.testTag("chat-trim-timeline").fillMaxWidth().height(48.dp).clip(RoundedCornerShape(10.dp))
         .background(Color(0xff27292d))
         .semantics {
             contentDescription = "Video trim timeline, ${draftTrimTime(range.start)} to ${draftTrimTime(range.end)}"

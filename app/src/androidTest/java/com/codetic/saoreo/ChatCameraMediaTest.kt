@@ -9,12 +9,14 @@ import android.provider.MediaStore
 import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.util.concurrent.atomic.AtomicReference
@@ -86,6 +88,17 @@ class ChatCameraMediaTest {
                 it.setDataSource(compose.activity, clip)
                 it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             } >= 500)
+
+            compose.activityRule.scenario.onActivity { activity ->
+                activity.setContent { MaterialTheme {
+                    ChatAttachmentDraftView(listOf(clip), "", {}, false, null, {}, {}, { _, _ -> }, {}, {})
+                } }
+            }
+            compose.waitUntil(12_000) { compose.onAllNodes(androidx.compose.ui.test.hasTestTag("chat-trim-timeline")).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("chat-trim-timeline").assertIsDisplayed()
+            compose.onAllNodesWithContentDescription("Play video").assertCountEquals(1)
+            compose.onNodeWithContentDescription("Media options").performClick()
+            compose.onNodeWithText("Remove attachment").assertIsDisplayed()
 
             compose.activityRule.scenario.onActivity { activity ->
                 activity.setContent { MaterialTheme { ChatViewerVideo(clip, true, {}, {}) } }

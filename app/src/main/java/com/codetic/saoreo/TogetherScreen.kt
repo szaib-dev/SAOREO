@@ -662,14 +662,14 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                         audio = { pairing.ring(PairKind.AUDIO) }, video = { pairing.ring(PairKind.VIDEO) },
                         search = { openConversation(search = true) }, canCall = canCallPartner,
                         oneTime = if (room.room.isEmpty()) ({ pairedPage = null; manualRoom = true }) else null)
-                    PairedPage.Calls -> CallHistoryPage(pairing, partner, ::backPaired, canCallPartner)
+                    PairedPage.Calls -> PairedDetailsTheme { CallHistoryPage(pairing, partner, ::backPaired, canCallPartner) }
                     PairedPage.Shared -> SharedContentPage(pairing, ::backPaired)
                     PairedPage.Theme -> ChatThemePage(pairing.appearance, ::backPaired)
-                    PairedPage.Wallpaper -> ChatWallpaperPage(pairing.appearance, ::backPaired)
-                    PairedPage.Storage -> PairedStoragePage(pairing, ::backPaired)
-                    PairedPage.Notifications -> PairedNotificationsPage(pairing, ::backPaired)
-                    PairedPage.Settings -> TogetherSettingsPage(pairing, paired, ::backPaired,
-                        { navigatePaired(it, PairedPage.Settings) })
+                    PairedPage.Wallpaper -> PairedDetailsTheme { ChatWallpaperPage(pairing.appearance, ::backPaired) }
+                    PairedPage.Storage -> PairedDetailsTheme { PairedStoragePage(pairing, ::backPaired) }
+                    PairedPage.Notifications -> PairedDetailsTheme { PairedNotificationsPage(pairing, ::backPaired) }
+                    PairedPage.Settings -> PairedDetailsTheme { TogetherSettingsPage(pairing, paired, ::backPaired,
+                        { navigatePaired(it, PairedPage.Settings) }) }
                     null -> Unit
                 }
                 }

@@ -226,12 +226,13 @@ internal fun ChatThemePage(appearance: PairedAppearance, back: () -> Unit) {
     var custom by remember { mutableStateOf(false) }
     var hex by remember { mutableStateOf("") }
     PairedConversationTheme(theme) {
-        Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            PairedPageHeader("Chat theme", back)
+        PairedDetailsTheme {
+        Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).navigationBarsPadding().verticalScroll(rememberScrollState())) {
+            TogetherDetailsHeader("Chat theme", back)
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             ChatStylePreview(wallpaper, appearance.pictureSource, Modifier.fillMaxWidth())
-            Text("Message color", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TogetherSettingSection("Message color") {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 for (color in bubbleColors) ColorChoice(color, "Bubble color", theme.bubble == color.toArgb()) {
                     appearance.applyTheme(theme.copy(bubble = color.toArgb()))
                 }
@@ -240,15 +241,19 @@ internal fun ChatThemePage(appearance: PairedAppearance, back: () -> Unit) {
                 hex = "%06X".format(theme.bubble and 0xffffff)
                 custom = true
             }) { Text("Custom color") }
-            Text("Bubble style", style = MaterialTheme.typography.titleMedium)
+            }
+            TogetherSettingSection("Bubble style") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                 for (shape in BubbleStyle.entries) FilterChip(theme.shape == shape, { appearance.applyTheme(theme.copy(shape = shape)) }, { Text(shape.name) })
             }
-            Text("Appearance", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            }
+            TogetherSettingSection("Appearance") {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (mode in ChatMode.entries) FilterChip(theme.mode == mode, { appearance.applyTheme(theme.copy(mode = mode)) }, { Text(mode.name) })
             }
+            }
             TextButton({ appearance.applyTheme(ChatThemeOption()) }) { Text("Reset to default") }
+            }
         }
         if (custom) {
             val value = hex.removePrefix("#").takeIf { it.length == 6 }?.toIntOrNull(16)
@@ -259,6 +264,7 @@ internal fun ChatThemePage(appearance: PairedAppearance, back: () -> Unit) {
                     custom = false
                 }, enabled = value != null) { Text("Apply") } },
                 dismissButton = { TextButton({ custom = false }) { Text("Cancel") } })
+        }
         }
     }
 }
@@ -296,37 +302,42 @@ internal fun ChatWallpaperPage(appearance: PairedAppearance, back: () -> Unit) {
         }
         return
     }
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        PairedPageHeader("Chat wallpaper", back)
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).navigationBarsPadding().verticalScroll(rememberScrollState())) {
+        TogetherDetailsHeader("Chat wallpaper", back)
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
         ChatStylePreview(draft, source, Modifier.fillMaxWidth())
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton({ picker.launch(arrayOf("image/*")) }, enabled = !busy) { Text("Choose from gallery") }
             TextButton({ preview = true }) { Text("Preview") }
         }
-        Text("Presets", style = MaterialTheme.typography.titleMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        TogetherSettingSection("Presets") {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("Default" to 0, "Dots" to 12, "Pattern" to 13).forEach { (label, id) ->
                 FilterChip(draft.preset == id, { draft = draft.copy(preset = id) }, { Text(label) })
             }
         }
-        Text("Solid colors", style = MaterialTheme.typography.titleMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        }
+        TogetherSettingSection("Solid colors") {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             wallpaperColors.forEachIndexed { index, color ->
                 ColorChoice(color, "Wallpaper color ${index + 1}", draft.preset == index) { draft = draft.copy(preset = index) }
             }
         }
-        Text("Tint", style = MaterialTheme.typography.titleMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        }
+        TogetherSettingSection("Tint") {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             TextButton({ draft = draft.copy(tint = 0) }) { Text("None") }
             for (color in bubbleColors.take(4)) ColorChoice(color, "Wallpaper tint", draft.tint == color.toArgb()) {
                 draft = draft.copy(tint = color.toArgb())
             }
         }
-        Text("Brightness")
+        }
+        TogetherSettingSection("Brightness and blur") {
+        Text("Brightness", style = MaterialTheme.typography.bodySmall)
         Slider(draft.brightness, { draft = draft.copy(brightness = it) }, valueRange = 0.25f..1.35f)
-        Text("Blur")
+        Text("Blur", style = MaterialTheme.typography.bodySmall)
         Slider(draft.blur, { draft = draft.copy(blur = it) }, valueRange = 0f..28f)
+        }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button({
@@ -339,6 +350,7 @@ internal fun ChatWallpaperPage(appearance: PairedAppearance, back: () -> Unit) {
                 }
             }, enabled = !busy) { Text("Apply") }
             TextButton({ draft = ChatWallpaperOption() }, enabled = !busy) { Text("Reset") }
+        }
         }
     }
 }

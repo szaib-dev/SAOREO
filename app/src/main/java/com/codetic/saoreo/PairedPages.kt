@@ -9,6 +9,8 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.MediaStore
 import android.text.format.Formatter
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -21,6 +23,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -41,6 +46,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,6 +63,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 
 internal enum class PairedPage { Info, Calls, Shared, Theme, Wallpaper, Storage, Notifications, Settings }
 
@@ -67,9 +78,10 @@ internal fun PairedPageHeader(title: String, back: () -> Unit) {
 }
 
 @Composable
-internal fun PartnerAvatar(partner: String, size: Int, online: Boolean = false, picture: File? = null, revision: Int = 0) {
+internal fun PartnerAvatar(partner: String, size: Int, online: Boolean = false, picture: File? = null, revision: Int = 0, themeAccent: Color? = null) {
     Box(Modifier.size(size.dp), contentAlignment = Alignment.Center) {
-        Surface(Modifier.fillMaxSize(), color = Color(0xff293522), contentColor = Color(0xffc9ee65), shape = CircleShape) {
+        Surface(Modifier.fillMaxSize(), color = themeAccent?.copy(alpha = .17f)?.compositeOver(MaterialTheme.colorScheme.surface) ?: Color(0xff293522),
+            contentColor = themeAccent ?: Color(0xffc9ee65), shape = CircleShape) {
             Box(contentAlignment = Alignment.Center) {
                 if (picture?.isFile == true) AsyncImage(model = coil.request.ImageRequest.Builder(LocalContext.current)
                     .data(picture).memoryCacheKey(picture.path + revision).build(), contentDescription = null,
@@ -262,32 +274,31 @@ internal fun TogetherSettingsPage(pairing: TogetherPairing, state: PairState, ba
     var error by remember { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).navigationBarsPadding()
         .verticalScroll(rememberScrollState())) {
-        PairedPageHeader("Together settings", back)
-        ListItem(headlineContent = { Text("Fingerprint lock") },
-            supportingContent = { Text("Unlock Together with your device biometric") },
-            trailingContent = { Switch(enabled, onCheckedChange = { value ->
+        TogetherDetailsHeader("Together settings", back)
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        TogetherSettingRow("Fingerprint lock", R.drawable.ic_together_fingerprint, "Unlock Together with your device biometric", emphasized = enabled,
+            trailing = { TogetherSettingToggle("Fingerprint lock", enabled, onCheckedChange = { value ->
                 activity?.authenticateTogether({
                     prefs.edit().putBoolean("enabled", value).apply()
                     enabled = value
                     error = null
                 }, { error = it })
             }) })
-        error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
-        PageSettingsRow("Notifications") { go(PairedPage.Notifications) }
-        PageSettingsRow("Chat theme") { go(PairedPage.Theme) }
-        PageSettingsRow("Chat wallpaper") { go(PairedPage.Wallpaper) }
-        PageSettingsRow("Storage and backup") { go(PairedPage.Storage) }
-        Column(Modifier.padding(horizontal = 16.dp)) { PairedTogetherActions(pairing, state, showHeader = false) }
+        error?.let { Text(it, Modifier.padding(horizontal = 6.dp), color = MaterialTheme.colorScheme.error) }
+        Spacer(Modifier.height(3.dp))
+        TogetherSettingRow("Notifications", R.drawable.ic_profile_bell, action = { go(PairedPage.Notifications) })
+        TogetherSettingRow("Chat theme", R.drawable.ic_together_palette, action = { go(PairedPage.Theme) })
+        TogetherSettingRow("Chat wallpaper", R.drawable.ic_profile_image, action = { go(PairedPage.Wallpaper) })
+        TogetherSettingRow("Storage and backup", R.drawable.ic_together_storage, action = { go(PairedPage.Storage) })
+        Spacer(Modifier.height(3.dp))
+        PairedTogetherActions(pairing, state, showHeader = false, compactRows = true)
+        }
     }
-}
-
-@Composable
-private fun PageSettingsRow(label: String, open: () -> Unit) {
-    ListItem(headlineContent = { Text(label) }, modifier = Modifier.clickable(onClick = open))
 }
 
 private enum class CallFilter { All, Missed, Incoming, Outgoing }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 internal fun CallHistoryPage(pairing: TogetherPairing, name: String, back: () -> Unit, canCall: Boolean) {
     var filter by rememberSaveable { mutableStateOf(CallFilter.All) }
@@ -295,41 +306,39 @@ internal fun CallHistoryPage(pairing: TogetherPairing, name: String, back: () ->
     val scope = rememberCoroutineScope()
     val photo = pairing.appearance.partnerPhoto(pairing.conversationId)
     val photoRevision by pairing.appearance.photoRevision.collectAsStateWithLifecycle()
-    val visible = history.filter {
+    val visible = remember(history, filter) { history.filter {
         when (filter) {
             CallFilter.All -> true
             CallFilter.Missed -> it.outcome == "missed"
             CallFilter.Incoming -> it.incoming
             CallFilter.Outgoing -> !it.incoming
         }
-    }
+    } }
+    val zone = remember { ZoneId.systemDefault() }
+    val days = remember(visible, zone) { visible.map { Instant.ofEpochMilli(it.time).atZone(zone).toLocalDate() } }
+    val today = LocalDate.now(zone)
+    val listState = rememberLazyListState()
+    LaunchedEffect(filter) { if (visible.isNotEmpty()) listState.scrollToItem(0) }
     Column(Modifier.fillMaxSize().navigationBarsPadding().background(MaterialTheme.colorScheme.background)) {
-        PairedPageHeader("Calls", back)
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (entry in CallFilter.entries) FilterChip(filter == entry, { filter = entry }, { Text(entry.name) })
-        }
+        TogetherDetailsHeader("Calls", back)
+        CallHistoryFilters(filter.name) { selected -> filter = CallFilter.valueOf(selected) }
         if (visible.isEmpty()) Text("No calls", Modifier.padding(20.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        LazyColumn(Modifier.fillMaxWidth()) {
-            items(visible, key = { it.id }) { call ->
-                ListItem(leadingContent = { PartnerAvatar(name, 42, picture = photo, revision = photoRevision) }, headlineContent = { Text(name) },
-                    supportingContent = {
-                        val detail = when (call.outcome) {
-                            "completed" -> " · Completed"
-                            "accepted" -> " · Accepted"
-                            "connected" -> " · Connected"
-                            else -> ""
+        LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            itemsIndexed(visible, key = { _, call -> call.id }) { index, call ->
+                Column(Modifier.animateItem(fadeInSpec = tween(150), fadeOutSpec = tween(100), placementSpec = null)) {
+                    if (index == 0 || days[index] != days[index - 1]) {
+                        val day = days[index]
+                        val label = when (day) {
+                            today -> "Today"
+                            today.minusDays(1) -> "Yesterday"
+                            else -> day.format(java.time.format.DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM))
                         }
-                        Text(callSummary(call) + detail)
-                    }, trailingContent = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(callDate(call.time), style = MaterialTheme.typography.labelSmall)
-                            IconButton({ pairing.ring(call.kind) }, enabled = canCall) {
-                                Icon(painterResource(callIcon(call.kind)), "Call back", Modifier.size(23.dp))
-                            }
-                        }
-                    })
-                HorizontalDivider(Modifier.padding(start = 68.dp, end = 16.dp))
+                        Text(label, Modifier.padding(start = 5.dp, top = 4.dp, bottom = 7.dp),
+                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    CallHistoryRow(name, call, photo, photoRevision, canCall) { pairing.ring(call.kind) }
+                }
             }
             if (history.size >= 80) item {
                 TextButton({ scope.launch { pairing.chat.olderCalls() } }, Modifier.padding(8.dp)) { Text("Load older calls") }
@@ -338,13 +347,70 @@ internal fun CallHistoryPage(pairing: TogetherPairing, name: String, back: () ->
     }
 }
 
+@Composable
+internal fun CallHistoryFilters(selected: String, change: (String) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val haptic = LocalHapticFeedback.current
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (entry in CallFilter.entries) {
+            val active = selected == entry.name
+            val fill by animateColorAsState(if (active) colors.primary else Color.Transparent, tween(160), label = "call filter")
+            val foreground by animateColorAsState(if (active) colors.onPrimary else colors.onSurfaceVariant, tween(160), label = "call filter text")
+            Surface(Modifier.weight(1f).height(35.dp).clip(CircleShape).selectable(active, role = Role.Tab) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); change(entry.name)
+            }, shape = CircleShape, color = fill, border = BorderStroke(1.dp, if (active) Color.Transparent else colors.onSurface.copy(alpha = .20f))) {
+                Box(contentAlignment = Alignment.Center) { Text(entry.name, color = foreground, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            }
+        }
+    }
+}
+
+internal fun successfulHistoryCall(outcome: String): Boolean = when (outcome) {
+    "completed", "accepted", "connected" -> true
+    else -> false
+}
+
+internal fun historyCallStatus(call: PairedCallEntry): String {
+    val label = call.outcome.replaceFirstChar(Char::uppercaseChar)
+    return if (call.outcome == "completed" || call.duration > 0) "${chatMediaDuration(call.duration)} · $label" else label
+}
+
+@Composable
+private fun CallHistoryRow(name: String, call: PairedCallEntry, photo: File?, revision: Int, canCall: Boolean, callback: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val successful = successfulHistoryCall(call.outcome)
+    val indicator = if (successful) colors.onSurfaceVariant else colors.error
+    val directionTint = if (!successful) colors.error else if (LocalPairedDark.current) Color(0xff91d3a6) else Color(0xff286e43)
+    val time = remember(call.time) { pairedChatTime(call.time) }
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(17.dp),
+        color = colors.onSurface.copy(alpha = .035f).compositeOver(colors.background), contentColor = colors.onSurface,
+        border = BorderStroke(1.dp, colors.onSurface.copy(alpha = .055f))) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 11.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+            PartnerAvatar(name, 42, picture = photo, revision = revision, themeAccent = colors.primary)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(time, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(painterResource(if (call.incoming) R.drawable.ic_chat_incoming else R.drawable.ic_chat_outgoing),
+                        null, Modifier.size(14.dp), directionTint)
+                    Text("${if (call.incoming) "Incoming" else "Outgoing"} · ${call.kind.title}", style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Text(historyCallStatus(call), style = MaterialTheme.typography.bodySmall, color = indicator, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            FilledIconButton(callback, Modifier.size(40.dp), enabled = canCall, colors = IconButtonDefaults.filledIconButtonColors(
+                containerColor = colors.surfaceContainerHigh, contentColor = colors.onSurface)) {
+                Icon(painterResource(callIcon(call.kind)), "Call back", Modifier.size(20.dp))
+            }
+        }
+    }
+}
+
 private fun callIcon(kind: PairKind) = if (kind == PairKind.VIDEO) R.drawable.ic_camera else R.drawable.ic_call
 private fun callDate(time: Long) = "${DateFormat.getDateInstance(DateFormat.SHORT).format(Date(time))}, ${pairedChatTime(time)}"
-private fun callSummary(entry: PairedCallEntry): String {
-    val direction = if (entry.incoming) "Incoming" else "Outgoing"
-    val duration = if (entry.duration > 0) " · ${chatMediaDuration(entry.duration)}" else ""
-    return "$direction · ${entry.title}$duration"
-}
 
 @Composable
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
