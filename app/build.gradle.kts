@@ -10,6 +10,11 @@ val separateInstall = providers.gradleProperty("saoreoSeparateInstall").orNull =
 if (!separateInstall && file("google-services.json").isFile) {
     apply(plugin = "com.google.gms.google-services")
 }
+val sourceCommit = providers.environmentVariable("GITHUB_SHA").orElse(providers.exec {
+    commandLine("git", "rev-parse", "HEAD")
+    workingDir = rootDir
+    isIgnoreExitValue = true
+}.standardOutput.asText.map { it.trim() }).get().takeIf { it.matches(Regex("[a-f0-9]{40}")) } ?: "unknown"
 val selectedAbi = providers.gradleProperty("saoreoAbi").orNull
 val packagedAbis = selectedAbi?.let(::listOf) ?: listOf("arm64-v8a", "x86_64")
 require(selectedAbi == null || selectedAbi in setOf("arm64-v8a", "x86_64")) { "Unsupported SAOREO ABI" }
@@ -22,8 +27,9 @@ android {
         manifestPlaceholders["saoreoLabel"] = "SAOREO"
         minSdk = 33
         targetSdk = 36
-        versionCode = 25
-        versionName = "2.10.5"
+        versionCode = 26
+        versionName = "2.10.6"
+        buildConfigField("String", "SOURCE_COMMIT", "\"$sourceCommit\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += packagedAbis }
         javaCompileOptions {
@@ -37,7 +43,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
     packaging { jniLibs.useLegacyPackaging = true }
     sourceSets.getByName("androidTest").assets.srcDir("$projectDir/schemas")
 }

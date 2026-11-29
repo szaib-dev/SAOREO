@@ -15,7 +15,9 @@ from dataclasses import dataclass
 from urllib.parse import quote
 
 from aiohttp import WSMsgType, web
-from fcm import FcmSender
+from call_sessions import CallSessions
+from fcm import FcmSender, PushStatus
+from socket_output import SocketOutput
 
 
 CHAT_RETENTION = 14 * 24 * 60 * 60 * 1000
@@ -52,6 +54,7 @@ class Ring:
     expires: int
     room: str | None = None
     host: str | None = None
+    recoverable: bool = False
 
 
 class Pairing:
@@ -64,6 +67,7 @@ class Pairing:
         self.rings = {}
         self.timers = {}
         self.launches = {}
+        self.calls = CallSessions(self, timestamp)
         self.fcm = FcmSender()
         self.received = set()
         self.push_tasks = set()
@@ -120,6 +124,9 @@ class Pairing:
                 CREATE TABLE IF NOT EXISTS chat_push_token (
                     device TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS invalid_push_token (
+                    hash TEXT PRIMARY KEY, invalidated INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS push_token (
                     device TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL
                 );
@@ -129,12 +136,15 @@ class Pairing:
                 self.db.execute('UPDATE invite SET expires=min(expires, ?) WHERE accepted IS NULL', (timestamp() + INVITE_LIFETIME,))
                 if 'rejected' not in {row[1] for row in self.db.execute('PRAGMA table_info(chat_delivery)')}:
                     self.db.execute('ALTER TABLE chat_delivery ADD COLUMN rejected INTEGER')
-                self.db.execute("UPDATE paired_call SET ended=?, outcome='unavailable' WHERE ended IS NULL", (self.next_call_end(),))
                 for a, b in self.db.execute("""SELECT a.id, b.id FROM device a JOIN device b
                         ON a.peer=b.id AND b.peer=a.id WHERE a.id<b.id AND a.id NOT IN (SELECT device FROM conversation)""").fetchall():
                     self.create_conversation(a, b)
             cleanup = asyncio.create_task(self.clean_chat())
             try:
+                self.calls.load()
+                with self.db:
+                    self.db.execute("""UPDATE paired_call SET ended=?, outcome='unavailable'
+                        WHERE ended IS NULL AND id NOT IN (SELECT id FROM call_session)""", (self.next_call_end(),))
                 yield
             finally:
                 cleanup.cancel()
@@ -308,9 +318,9 @@ class Pairing:
         async def send_later():
             try:
                 now = timestamp()
-                self.chat_wakes = {item: last for item, last in self.chat_wakes.items() if now - last < 15000}
-                wait = 15000 - (now - self.chat_wakes.get(device, 0))
-                wait = max(wait, 3000 if self.online(device) else 0)
+                self.chat_wakes = {item: last for item, last in self.chat_wakes.items() if now - last < 1800}
+                wait = 1800 - (now - self.chat_wakes.get(device, 0))
+                wait = max(wait, 450 if self.online(device) else 0)
                 if wait > 0:
                     await asyncio.sleep(wait / 1000)
                 missed_call = device in self.missed_call_wakes
@@ -323,7 +333,19 @@ class Pairing:
                 token = self.db.execute('SELECT token FROM chat_push_token WHERE device=?', (device,)).fetchone()
                 if token:
                     self.chat_wakes[device] = timestamp()
-                    await self.fcm.send(token[0], None, 86400)
+                    for attempt in range(3):
+                        result = await self.fcm.send(token[0], None, 86400)
+                        if result is None:
+                            break
+                        if result.status is PushStatus.INVALID_TOKEN:
+                            self.invalidate_push_token(token[0])
+                            break
+                        if result.status is not PushStatus.RETRY or attempt == 2:
+                            break
+                        delay = max(result.retry_after, 1 + attempt * 2)
+                        if delay > 120:
+                            break
+                        await asyncio.sleep(delay)
             finally:
                 self.pending_chat_wakes.pop(device, None)
                 if device in self.missed_call_wakes and not asyncio.current_task().cancelling():
@@ -410,6 +432,7 @@ class Pairing:
                 outcome='missed' if o == 'unavailable' and s != device else o) for i,s,k,t,e,o in calls])
 
     async def shutdown(self, app):
+        await self.calls.close()
         tasks = list(self.timers.values()) + list(self.push_tasks)
         for task in tasks:
             task.cancel()
@@ -499,6 +522,9 @@ class Pairing:
             self.db.execute('DELETE FROM invite WHERE owner IN (?, ?)', (identifier, peer))
         self.launches.pop(identifier, None)
         self.launches.pop(peer, None)
+        for call in list(self.calls.active.values()):
+            if set(call['participants']) == {identifier, peer}:
+                await self.calls.finish(call, 'ended')
         await self.service.revoke_pair_rooms(identifier, peer)
         ring = self.rings.get(identifier)
         if ring:
@@ -558,12 +584,13 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         return ws is not None and not ws.closed
 
     async def send(self, identifier, data):
-        if self.online(identifier):
+        socket = self.sockets.get(identifier)
+        if socket and not socket.closed:
             try:
                 async with asyncio.timeout(3):
-                    await self.sockets[identifier].send_json(data)
+                    await socket.send_json(data)
             except (OSError, RuntimeError, asyncio.TimeoutError):
-                pass
+                await socket.close(code=1013)
 
     def status(self, identifier):
         current = self.device(identifier)
@@ -574,7 +601,8 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         ring = self.rings.get(identifier)
         if ring and ring.expires <= timestamp():
             ring = None
-        return dict(type='pairState', partner=partner[0] if partner else None,
+        call = self.calls.for_device(identifier)
+        return dict(type='pairState', recoverableCalls=True, call=self.calls.view(call, identifier) if call else None, partner=partner[0] if partner else None,
             online=self.online(peer), socketChat=True, conversation=self.conversation(identifier), peer=peer, ring=dict(id=ring.id, kind=ring.kind, incoming=ring.recipient == identifier,
                 delivered=ring.id in self.received, started=ring.expires - 30_000,
                 remaining=max(0, ring.expires - timestamp())) if ring else None)
@@ -591,7 +619,11 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         token = data.get('token')
         if not isinstance(token, str) or not 20 <= len(token) <= 4096 or not re.fullmatch(r'[A-Za-z0-9_:.-]+', token):
             raise web.HTTPBadRequest(text='Invalid push token')
+        fingerprint = hashlib.sha256(token.encode()).hexdigest()
         with self.db:
+            self.db.execute('DELETE FROM invalid_push_token WHERE invalidated<?', (timestamp() - 86400000,))
+            if self.db.execute('SELECT 1 FROM invalid_push_token WHERE hash=?', (fingerprint,)).fetchone():
+                return web.json_response({'registered': False, 'invalidToken': True})
             self.db.execute('DELETE FROM push_token WHERE device=? OR token=?', (identifier, token))
             if 'chat' in data:
                 self.db.execute('DELETE FROM chat_push_token WHERE device=? OR token=?', (identifier, token))
@@ -626,16 +658,115 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
             raise web.HTTPConflict(text=str(error)) from error
         return web.json_response({'ok': True})
 
+    async def call_control(self, request):
+        try:
+            return await self.process_call_control(request)
+        except ValueError as error:
+            raise web.HTTPConflict(text=str(error)) from error
+
+    async def process_call_control(self, request):
+        device = self.device_id(request)
+        self.service.limit(('call-control', device), 120, 60)
+        if not self.device(device) or not self.conversation(device):
+            raise web.HTTPForbidden(text='Secure pairing required')
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise web.HTTPBadRequest(text='Invalid call control request')
+        identifier = data.get('id')
+        if not isinstance(identifier, str) or not re.fullmatch('[a-f0-9]{16}', identifier):
+            raise web.HTTPBadRequest(text='Invalid call session')
+        op = data.get('type')
+        active = self.calls.for_device(device)
+        call = active if active and active['id'] == identifier else None
+        terminal = self.calls.terminal(device, identifier)
+        if terminal:
+            return web.json_response(dict(call=terminal))
+        if op == 'ring':
+            current = self.rings.get(device)
+            if current and (current.id != identifier or current.sender != device):
+                raise web.HTTPConflict(text='Another call is ringing')
+            await self.command(device, dict(data, id=identifier, recoverable=True))
+        elif op == 'answer' and not call:
+            await self.command(device, data)
+        elif op in ('end', 'cancel', 'fail'):
+            if call:
+                if op == 'cancel' and call['participants'][0] != device:
+                    raise web.HTTPForbidden(text='Only the caller can cancel setup')
+                await self.calls.finish(call, {'end': 'ended', 'cancel': 'cancelled', 'fail': 'failed'}[op])
+            else:
+                ring = self.rings.get(device)
+                if ring and ring.id == identifier:
+                    if op == 'cancel' and ring.sender != device:
+                        raise web.HTTPForbidden(text='Only the caller can cancel ringing')
+                    await self.resolve(ring, 'cancelled' if op == 'cancel' else 'declined' if op == 'end' else 'failed')
+                elif op == 'cancel' and data.get('kind') in ('audio', 'video'):
+                    # A cancellation may reach the server before the original ring request.
+                    with self.db:
+                        self.db.execute("INSERT OR IGNORE INTO paired_call VALUES(?,?,?,?,?,?,'cancelled')",
+                            (identifier, self.conversation(device), device, data['kind'], timestamp(), self.next_call_end()))
+        elif op == 'progress' and call:
+            index = call['participants'].index(device)
+            if data.get('stage') == 'attached':
+                if call['progress'][index] == 'waiting':
+                    raise web.HTTPConflict(text='Room membership has not been confirmed')
+            else:
+                await self.calls.advance(call, index, data.get('stage'))
+        elif op not in ('status', 'answer'):
+            raise web.HTTPConflict(text='Call session has expired')
+        call = self.calls.for_device(device)
+        if call and call['id'] == identifier:
+            if call['deadline'] and call['deadline'] <= timestamp():
+                await self.calls.finish(call, 'failed')
+            elif device == call['participants'][0] and not call['room']:
+                await self.prepare_call(call)
+        result = self.status(device)
+        if not result['call'] or result['call']['id'] != identifier:
+            result['call'] = self.calls.terminal(device, identifier)
+        return web.json_response(result)
+
+    async def prepare_call(self, call):
+        try:
+            self.calls.prepare(call)
+        except web.HTTPServiceUnavailable:
+            await self.calls.finish(call, 'failed')
+            return
+        await self.calls.publish(call)
+
+    def invalidate_push_token(self, token):
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO invalid_push_token VALUES (?,?)',
+                            (hashlib.sha256(token.encode()).hexdigest(), timestamp()))
+            self.db.execute('DELETE FROM push_token WHERE token=?', (token,))
+            self.db.execute('DELETE FROM chat_push_token WHERE token=?', (token,))
+
     async def wake_recipient(self, ring):
-        entry = self.db.execute('SELECT token FROM push_token WHERE device=?', (ring.recipient,)).fetchone()
-        if entry:
-            await self.fcm.send(entry[0], ring.id, (ring.expires - timestamp()) // 1000)
+        if self.online(ring.recipient):
+            await asyncio.sleep(.6)
+        for attempt in range(3):
+            remaining = (ring.expires - timestamp()) // 1000
+            if remaining <= 1 or self.rings.get(ring.recipient) != ring or ring.id in self.received:
+                return
+            entry = self.db.execute('SELECT token FROM push_token WHERE device=?', (ring.recipient,)).fetchone()
+            if not entry:
+                return
+            result = await self.fcm.send(entry[0], ring.id, remaining)
+            if result is None:
+                return
+            if result.status is PushStatus.INVALID_TOKEN:
+                self.invalidate_push_token(entry[0])
+                continue
+            if result.status is PushStatus.FAILED:
+                return
+            delay = max(result.retry_after, 2 + 3 * attempt)
+            if attempt == 2 or delay + 1 >= (ring.expires - timestamp()) // 1000:
+                return
+            await asyncio.sleep(delay)
 
     def next_call_end(self):
         latest = self.db.execute('SELECT max(ended) FROM paired_call').fetchone()[0]
         return max(timestamp(), (latest or 0) + 1)
 
-    async def resolve(self, ring, outcome, tickets=None):
+    async def resolve(self, ring, outcome, tickets=None, durable=False):
         alerted = ring.id in self.received
         self.received.discard(ring.id)
         if self.rings.get(ring.sender) != ring:
@@ -653,8 +784,9 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
                     type='pairLaunch', id=ring.id, kind=ring.kind.removesuffix('_silent'), ticket=ticket,
                     incoming=member == ring.recipient, started=ring.expires - 30_000))
         sender_outcome = 'unavailable' if outcome == 'missed' and not alerted else outcome
-        with self.db:
-            self.db.execute("UPDATE paired_call SET ended=?,outcome=? WHERE id=?", (self.next_call_end(), sender_outcome, ring.id))
+        if not durable:
+            with self.db:
+                self.db.execute("UPDATE paired_call SET ended=?,outcome=? WHERE id=?", (self.next_call_end(), sender_outcome, ring.id))
         await asyncio.gather(*(self.send(member, dict(type='ringResult', id=ring.id,
             outcome=sender_outcome if member == ring.sender else outcome)) for member in participants))
         await asyncio.gather(*(self.send_status(member) for member in participants))
@@ -713,9 +845,13 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
             kind = data.get('kind')
             if kind not in ('audio', 'video', 'watch', 'audio_silent', 'video_silent'):
                 raise ValueError('Unknown request type')
+            call_id = data.get('id')
+            current_ring = self.rings.get(identifier)
+            if current_ring and current_ring.id == call_id and current_ring.sender == identifier:
+                return
             started = timestamp()
             conversation = self.conversation(identifier)
-            if identifier in self.rings or partner in self.rings:
+            if identifier in self.rings or partner in self.rings or self.calls.for_device(identifier) or self.calls.for_device(partner):
                 if kind != 'watch':
                     with self.db:
                         self.db.execute("INSERT INTO paired_call VALUES (?,?,?,?,?,?,'busy')",
@@ -724,7 +860,6 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
             room = host = None
             if kind == 'watch' and data.get('room'):
                 room, host = self.service.paired_watch_host(data['room'], data.get('roomToken', ''))
-            call_id = data.get('id')
             if call_id is None:
                 call_id = secrets.token_hex(8)
             elif not isinstance(call_id, str) or not re.fullmatch(r'[a-f0-9]{16}', call_id):
@@ -732,7 +867,8 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
             if any(active.id == call_id for active in self.rings.values()) or self.db.execute('SELECT 1 FROM paired_call WHERE id=?', (call_id,)).fetchone():
                 raise ValueError('Call ID already used')
             ring = Ring(call_id, identifier, partner, kind, started + 30_000,
-                        room.id if room else None, host.id if host else None)
+                        room.id if room else None, host.id if host else None,
+                        kind != 'watch' and data.get('recoverable') is True)
             if kind != 'watch':
                 with self.db:
                     self.db.execute("INSERT INTO paired_call VALUES (?,?,?,?,?,NULL,NULL)",
@@ -755,6 +891,12 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
                 recipient = self.device(ring.recipient)
                 if not sender or not recipient or sender[1] != ring.recipient or recipient[1] != ring.sender:
                     raise ValueError('Pairing changed')
+                if ring.recoverable and data.get('recoverable') is True:
+                    call = self.calls.accept(ring, self.conversation(identifier))
+                    await self.resolve(ring, 'accepted', durable=True)
+                    if self.online(ring.sender) and self.calls.active.get(call['id']) is call:
+                        await self.prepare_call(call)
+                    return
                 if not self.online(ring.sender):
                     await self.resolve(ring, 'failed')
                     raise ValueError('Your partner disconnected')
@@ -774,18 +916,22 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         ws = web.WebSocketResponse(heartbeat=20, receive_timeout=90, max_msg_size=32768, compress=False)
         await ws.prepare(request)
         previous = self.sockets.get(identifier)
-        self.sockets[identifier] = ws
+        output = SocketOutput(ws)
+        self.sockets[identifier] = output
         self.socket_chat.discard(identifier)
         self.socket_inbox.discard(identifier)
         if previous:
             await previous.close(code=4000, message=b'Reconnected')
         try:
+            call = self.calls.for_device(identifier)
+            if call and identifier == call['participants'][0] and not call['room']:
+                await self.prepare_call(call)
             await self.send_status(identifier)
             if current[1]:
                 await self.send_status(current[1])
             await self.launch(identifier)
             async for item in ws:
-                if item.type != WSMsgType.TEXT or self.sockets.get(identifier) is not ws:
+                if item.type != WSMsgType.TEXT or self.sockets.get(identifier) is not output:
                     break
                 try:
                     data = item.json()
@@ -797,7 +943,8 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
                 except (ValueError, TypeError, KeyError, RecursionError, OverflowError, web.HTTPException) as error:
                     await self.send(identifier, dict(type='error', message=error.text if isinstance(error, web.HTTPException) else str(error)))
         finally:
-            if self.sockets.get(identifier) is ws:
+            await output.stop()
+            if self.sockets.get(identifier) is output:
                 self.sockets.pop(identifier, None)
                 self.socket_chat.discard(identifier)
                 self.socket_inbox.discard(identifier)
@@ -814,6 +961,7 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         app.router.add_post('/together/api/pair/state', self.current_state)
         app.router.add_post('/together/api/pair/received', self.received_call)
         app.router.add_post('/together/api/pair/answer', self.answer_call)
+        app.router.add_post('/together/api/pair/call', self.call_control)
         app.router.add_post('/together/api/pair/invite', self.invite)
         app.router.add_post('/together/api/pair/preview', self.preview)
         app.router.add_post('/together/api/pair/accept', self.accept)

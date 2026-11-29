@@ -17,7 +17,7 @@ class TogetherMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         if (message.data["type"] == "chat_wake") {
-            scheduleChatSync(applicationContext, expedite = message.priority == RemoteMessage.PRIORITY_HIGH)
+            scheduleInbox(applicationContext, expedite = message.priority == RemoteMessage.PRIORITY_HIGH)
             return
         }
         if (message.data["type"] != "call_wake") return
@@ -40,7 +40,25 @@ class TogetherMessagingService : FirebaseMessagingService() {
 
     companion object {
         internal fun scheduleChatSync(context: android.content.Context, expedite: Boolean = false) {
-            WorkManager.getInstance(context).enqueueUniqueWork("paired-chat-wake", ExistingWorkPolicy.APPEND_OR_REPLACE,
+            scheduleInbox(context, expedite)
+            scheduleMediaSync(context)
+        }
+
+        internal fun scheduleCallEnd(context: android.content.Context) {
+            WorkManager.getInstance(context).enqueueUniqueWork("paired-call-termination", ExistingWorkPolicy.KEEP,
+                OneTimeWorkRequestBuilder<CallEndWorker>()
+                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS).build())
+        }
+
+        internal fun scheduleMediaSync(context: android.content.Context) {
+            WorkManager.getInstance(context).enqueueUniqueWork("paired-chat-media", ExistingWorkPolicy.KEEP,
+                OneTimeWorkRequestBuilder<PairedMediaWorker>()
+                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build())
+        }
+
+        internal fun scheduleInbox(context: android.content.Context, expedite: Boolean = false) {
+            WorkManager.getInstance(context).enqueueUniqueWork("paired-chat-inbox", ExistingWorkPolicy.APPEND_OR_REPLACE,
                 OneTimeWorkRequestBuilder<PairedChatWakeWorker>()
                     .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                     .apply { if (expedite) setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST) }
@@ -65,7 +83,16 @@ class TogetherMessagingService : FirebaseMessagingService() {
 
 class CallPushRegistrationWorker(context: android.content.Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = try {
-        (applicationContext as SaoreoApp).pairing.registerPush()
+        val pairing = (applicationContext as SaoreoApp).pairing
+        if (pairing.registerPush()) {
+            val fresh = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val messaging = FirebaseMessaging.getInstance()
+                com.google.android.gms.tasks.Tasks.await(messaging.deleteToken(), 10, TimeUnit.SECONDS)
+                com.google.android.gms.tasks.Tasks.await(messaging.token, 10, TimeUnit.SECONDS)
+            }
+            applicationContext.getSharedPreferences("together-push", 0).edit().putString("token", fresh).apply()
+            if (pairing.registerPush()) throw java.io.IOException("FCM registration was rejected")
+        }
         Result.success()
     } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
     catch (_: Exception) { if (runAttemptCount < 5) Result.retry() else Result.failure() }
@@ -88,11 +115,32 @@ class PairedChatWakeWorker(context: android.content.Context, params: WorkerParam
         val app = applicationContext as SaoreoApp
         return try {
             app.pairing.refreshMessages()
+            TogetherMessagingService.scheduleMediaSync(applicationContext)
             Result.success()
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
         } catch (_: java.io.IOException) {
             if (runAttemptCount < 5) Result.retry() else Result.failure()
         }
+    }
+}
+
+
+class PairedMediaWorker(context: android.content.Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result = try {
+        (applicationContext as SaoreoApp).pairing.refreshMedia()
+        Result.success()
+    } catch (cancel: kotlinx.coroutines.CancellationException) {
+        throw cancel
+    } catch (_: java.io.IOException) {
+        if (runAttemptCount < 5) Result.retry() else Result.failure()
+    }
+}
+
+
+class CallEndWorker(context: android.content.Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        val pairing = (applicationContext as SaoreoApp).pairing
+        return if (pairing.syncCallEnds()) Result.success() else if (runAttemptCount < 6) Result.retry() else Result.failure()
     }
 }

@@ -860,6 +860,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         if (peer == null) record("IDENTITY_VERIFIED", "ms=${SystemClock.elapsedRealtime()-authenticationStarted}")
         val signalingRestored = !signalingOnline
         if (remoteId != other.id || peer == null) {
+            session.reportCallProgress("verified")
             createPeer(other.id, me?.ordinal == 0)
         }
         signalingOnline = true
@@ -1013,6 +1014,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         recovering = false
         recoveryAttempts = 0
         main.removeCallbacks(recover)
+        session.reportCallProgress("connected")
         mutable.value = mutable.value.copy(connection = "Connected", retryAvailable = false,
             connectedAtMs = firstMediaTick.takeIf { it > 0 } ?: SystemClock.elapsedRealtime())
     }
@@ -1028,6 +1030,7 @@ internal class TogetherCall(private val context: Context, private val session: T
     private fun scheduleRecovery(delayMs: Long = 2500) {
         if (!mutable.value.active || closed || peer == null) return
         val starting = !recovering
+        if (starting && wasConnected && !mediaConnected()) session.reportCallProgress("reconnecting")
         recovering = true
         mutable.value = mutable.value.copy(connection = "Reconnecting…", retryAvailable = false, mediaWarning = null)
         if (!main.hasCallbacks(recover) || starting || delayMs == 0L) {
@@ -1343,12 +1346,14 @@ internal class TogetherCall(private val context: Context, private val session: T
         mutable.value = mutable.value.copy(connection = "Partner ended the call")
     }
 
+    fun startupFailed(message: String) = session.failCallStartup(message)
+
     fun stop() = stopCall(notifyPartner = true)
 
     fun revokePairedSession() {
         if (session.state.value.pairKind != null) {
             stopCall(notifyPartner = false)
-            session.leave()
+            session.leave(notify = false)
         }
     }
 
@@ -1369,7 +1374,10 @@ internal class TogetherCall(private val context: Context, private val session: T
             monitoringNetwork = false
         }
         checkedNetwork = null
-        if (notifyPartner && mutable.value.active) sendAuthenticated(JSONObject().put("type", "hangup"))
+        if (notifyPartner && mutable.value.active) {
+            sendAuthenticated(JSONObject().put("type", "hangup"))
+            (context.applicationContext as? SaoreoApp)?.pairing?.finishCall(session.state.value.pairedCallId, "end")
+        }
         mutable.value = mutable.value.copy(active = false, videoUpgraded = false, chatSessionId = null)
         updateProximity()
         showAudioActivity(false)

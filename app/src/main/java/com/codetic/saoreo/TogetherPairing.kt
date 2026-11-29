@@ -1,6 +1,7 @@
 package com.codetic.saoreo
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import android.net.ConnectivityManager
 import android.net.Network
@@ -50,7 +51,7 @@ internal enum class PairKind(val wire: String, val title: String) {
 }
 
 internal data class PairRing(val id: String, val kind: PairKind, val incoming: Boolean, val until: Long, val silent: Boolean, val delivered: Boolean = false, val started: Long = 0L)
-internal data class PairLaunch(val id: String, val server: String, val kind: PairKind, val ticket: JSONObject)
+internal data class PairLaunch(val id: String, val server: String, val kind: PairKind, val ticket: JSONObject, val recoverable: Boolean = false)
 internal data class PairState(
     val partner: String? = null,
     val online: Boolean = false,
@@ -62,6 +63,7 @@ internal data class PairState(
     val requesting: PairKind? = null,
     val launch: PairLaunch? = null,
     val failedIncomingVideo: String? = null,
+    val call: PairedCallState? = null,
     val error: String? = null,
 )
 
@@ -70,6 +72,14 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     private val application = app
     private val callIdentity = CallIdentity(app)
     private val callConsent = PairCallConsent()
+    private var lifecycle = PairedCallLifecycle()
+    private var knownCallId: String? = null
+    private var knownCallKind: PairKind? = null
+    private var joinedCallId: String? = null
+    private var callMonitor: kotlinx.coroutines.Job? = null
+    private var recoverableCalls = false
+    private var localCallProgress: String? = null
+    private val pendingEnds = app.getSharedPreferences("together-call-ends", Context.MODE_PRIVATE)
     private var outgoingCallId: String? = null
     private var notificationGrant: Pair<String, String>? = null
 
@@ -112,6 +122,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         else chat.exportBackup(peer, uri, password)
     }
     private val chatSync = Mutex()
+    private val notificationDisplay = Mutex()
     private val mediaSync = Mutex()
     private val missedNotifications = Mutex()
     private var socketChat = false
@@ -161,6 +172,11 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             callConsent.clear()
             outgoingCallId = null
             notificationGrant = null
+            callMonitor?.cancel()
+            knownCallId = null
+            joinedCallId = null
+            lifecycle = PairedCallLifecycle()
+            mutable.value = mutable.value.copy(call = null, launch = null)
         }
         chatPeer = peer
         preferences.edit().putString("chatConversation", peer?.conversation)
@@ -200,7 +216,8 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         if (chatPeer != peer || server != endpoint) return@withLock
         chat.sync(peer, { route, body -> chatRequest(endpoint, route, body) },
             { request -> transferAttachment(endpoint, peer, request) }, mediaOnly = false,
-            reconcileReceipts = reconcile || !socketChat)
+            reconcileReceipts = reconcile || !socketChat,
+            onInboxPage = { updateChatNotification(peer, state.value.partner.orEmpty()) })
     }
 
     private suspend fun syncMedia(endpoint: String, peer: ChatPeer) = mediaSync.withLock {
@@ -265,9 +282,14 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         val peer = readChatPeer(endpoint, state) ?: return@withContext
         if (chatPeer != peer) setChatPeer(peer)
         chat.activate(peer)
-        for (id in chat.pendingPreparation(peer)) prepareAlbumItem(peer, endpoint, id)
         syncChat(endpoint, peer)
         notifyUnread(peer, state.optString("partner", "Your partner"))
+    }
+
+    suspend fun refreshMedia() = withContext(Dispatchers.Main.immediate) {
+        val endpoint = server ?: return@withContext
+        val peer = chatPeer ?: return@withContext
+        for (id in chat.pendingPreparation(peer)) prepareAlbumItem(peer, endpoint, id)
         val download = mediaDownload()
         val network = application.getSystemService(android.net.ConnectivityManager::class.java)
         supervisorScope {
@@ -298,10 +320,38 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 more = missed.size == 50 && chat.missedCalls(peer).firstOrNull()?.id != missed.first().id
             }
         }
-        if (chatViewers.isNotEmpty() || chatPeer != peer) return
-        val unread = chat.unread(peer)
-        if (chatViewers.isEmpty() && chatPeer == peer) PairedChatNotifications.show(application, peer,
-            nameToShow, unread)
+        updateChatNotification(peer, nameToShow)
+    }
+
+    suspend fun updateChatNotification() {
+        val peer = chatPeer ?: return
+        updateChatNotification(peer, state.value.partner.orEmpty())
+    }
+
+    private suspend fun updateChatNotification(peer: ChatPeer, name: String) = notificationDisplay.withLock {
+        if (chatViewers.isNotEmpty() || chatPeer != peer) return@withLock
+        val conversation = peer.conversation
+        var dismissed: Long
+        var snapshot: ChatNotificationSnapshot
+        do {
+            dismissed = PairedChatNotifications.dismissed(application, conversation)
+            snapshot = chat.notificationSnapshot(peer, dismissed,
+                PairedChatNotifications.announced(application, conversation))
+        } while (dismissed != PairedChatNotifications.dismissed(application, conversation))
+        if (chatViewers.isEmpty() && chatPeer == peer) {
+            PairedChatNotifications.show(application, peer, name.ifBlank { "Your partner" },
+                appearance.theme.value.bubble, snapshot)
+        }
+    }
+
+    suspend fun handleNotificationAction(conversation: String, after: Long, through: Long, text: String?) {
+        val peer = chatPeer?.takeIf { it.conversation == conversation } ?: return
+        if (text != null && !sendMessage(text)) return
+        if (chatPeer == peer && chat.seenNotification(peer, after, through)) {
+            TogetherMessagingService.scheduleChatSync(application)
+            requestChatSync()
+        }
+        updateChatNotification()
     }
 
     suspend fun sendMessage(text: String, reply: ChatReference? = null, callSession: String? = null): Boolean {
@@ -387,6 +437,15 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
 
     fun cachedAttachment(message: PairedMessage): java.io.File? = chatPeer?.let { chat.cachedAttachment(it, message) }
 
+    suspend fun openPreview(message: PairedMessage): java.io.File? {
+        val preview = message.attachment?.preview ?: return null
+        val peer = chatPeer ?: return null
+        val endpoint = server ?: return null
+        return chat.openAttachment(peer, message.copy(attachment = preview.attachment()), preview = true) { request ->
+            transferAttachment(endpoint, peer, request)
+        }
+    }
+
     suspend fun openAttachment(message: PairedMessage): java.io.File {
         val endpoint = server ?: throw IOException("Together is unavailable")
         val peer = chatPeer ?: throw IOException("Secure chat is unavailable")
@@ -396,7 +455,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     private suspend fun transferAttachment(endpoint: String, peer: ChatPeer, part: AttachmentRequest): String {
         if (peer != chatPeer || endpoint != server) throw IOException("Pairing changed")
         // Bulk parts are deliberately paced while the real-time call service is active.
-        if (part.method in setOf("PUT", "GET")) BulkTransferBudget.beforePart()
+        if (!part.interactive && part.method in setOf("PUT", "GET")) BulkTransferBudget.beforePart()
         val request = Request.Builder()
             .url("$endpoint/together/api/pair/attachment/${peer.conversation}/${part.id}/${part.part}")
             .header("Authorization", "Bearer ${token(endpoint)}")
@@ -505,11 +564,12 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         })
     }
 
-    suspend fun registerPush() {
-        val endpoint = server ?: return
-        if (state.value.partner == null) return
-        val token = application.getSharedPreferences("together-push", 0).getString("token", null) ?: return
-        post(endpoint, "push", JSONObject().put("token", token).put("enabled", resumeAvailabilityAtBoot).put("chat", true))
+    suspend fun registerPush(): Boolean {
+        val endpoint = server ?: return false
+        if (state.value.partner == null) return false
+        val token = application.getSharedPreferences("together-push", 0).getString("token", null) ?: return false
+        return post(endpoint, "push", JSONObject().put("token", token)
+            .put("enabled", resumeAvailabilityAtBoot).put("chat", true)).optBoolean("invalidToken")
     }
 
     suspend fun refreshIncoming(id: String) {
@@ -675,7 +735,10 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 reconnectDelay = 1_000
                 val verifiedChat = readChatPeer(endpoint, message)
                 val reconnecting = fromSocket && !mutable.value.connected
-                if (fromSocket) socketChat = message.optBoolean("socketChat")
+                if (fromSocket) {
+                    socketChat = message.optBoolean("socketChat")
+                    recoverableCalls = message.optBoolean("recoverableCalls")
+                }
                 val changedChat = verifiedChat != chatPeer
                 if (changedChat) setChatPeer(verifiedChat)
                 val partner = message.optString("partner").takeUnless { it.isBlank() || it == "null" }
@@ -685,6 +748,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                     val silent = wire.endsWith("_silent")
                     val kind = PairKind.fromWire(wire.removeSuffix("_silent")) ?: return@let null
                     val remaining = item.getLong("remaining").coerceIn(0L, 30_000L)
+                    if (lifecycle.isFinished(item.getString("id"))) return@let null
                     PairRing(item.getString("id"), kind, item.getBoolean("incoming"), SystemClock.elapsedRealtime() + remaining, silent, item.optBoolean("delivered"), item.optLong("started", System.currentTimeMillis()))
                 }
                 if (ring?.incoming == false && ring.id == outgoingCallId && ring.kind == mutable.value.requesting) {
@@ -699,9 +763,14 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                     cancelPending = false
                     if (ring.kind != PairKind.WATCH) cancel(ring.id)
                 }
-                if (partner != null && mutable.value.partner != partner) TogetherMessagingService.register(application)
+                if (partner != null && (mutable.value.partner != partner || reconnecting))
+                    TogetherMessagingService.register(application)
                 mutable.value = mutable.value.copy(connected = fromSocket || mutable.value.connected, partner = partner, online = message.optBoolean("online"), ring = ring, requesting = if (ring != null) null else mutable.value.requesting,
                     launch = mutable.value.launch.takeIf { partner != null })
+                if (verifiedChat != null) {
+                    receiveCallState(endpoint, message.optJSONObject("call"))
+                    if (fromSocket && reconnecting && recoverableCalls) scope.launch { flushCallEnds(endpoint) }
+                }
                 if (fromSocket && verifiedChat != null && (changedChat || reconnecting)) requestChatSync(reconcile = true)
             }
             "chatResponse" -> socketRequests[message.optString("requestId")]?.complete(message)
@@ -736,6 +805,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 mutable.value = mutable.value.copy(typing = true)
                 typingJob = scope.launch { delay(4200); mutable.value = mutable.value.copy(typing = false) }
             }
+            "callTerminal" -> receiveCallState(endpoint, message)
             "ringResult" -> {
                 requestChatSync()
                 val ring = mutable.value.ring
@@ -753,20 +823,148 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 }
             }
             "pairLaunch" -> {
-                val kind = PairKind.fromWire(message.getString("kind")) ?: return
-                val id = message.getString("id")
-                val peerKey = consentPeer() ?: return
-                if (!callConsent.consume(peerKey, id, kind, SystemClock.elapsedRealtime())) return
-                chatPeer?.let { peer ->
-                    val incoming = message.optBoolean("incoming", lastResolvedRing?.incoming == true)
-                    val started = message.optLong("started", lastResolvedRing?.started ?: System.currentTimeMillis())
-                    scope.launch { chat.acceptedCall(peer, id, kind, incoming, started) }
-                }
-                mutable.value = mutable.value.copy(launch = PairLaunch(message.getString("id"), endpoint, kind, message.getJSONObject("ticket")))
+                receiveLaunch(endpoint, message, recoverable = false)
             }
             "error" -> {
                 cancelPending = false
                 error(message.getString("message"))
+            }
+        }
+    }
+
+    private fun receiveLaunch(endpoint: String, message: JSONObject, recoverable: Boolean) {
+        val kind = PairKind.fromWire(message.getString("kind")) ?: return
+        val id = message.getString("id")
+        if (lifecycle.isFinished(id) || joinedCallId == id || mutable.value.launch?.id == id) return
+        val peerKey = consentPeer() ?: return
+        if (!callConsent.consume(peerKey, id, kind, SystemClock.elapsedRealtime())) return
+        if (!recoverable && knownCallId == id) {
+            callMonitor?.cancel()
+            knownCallId = null
+            lifecycle = PairedCallLifecycle()
+            mutable.value = mutable.value.copy(call = null)
+        }
+        chatPeer?.let { peer ->
+            val incoming = message.optBoolean("incoming", lastResolvedRing?.incoming == true)
+            val started = message.optLong("started", lastResolvedRing?.started ?: System.currentTimeMillis())
+            scope.launch { chat.acceptedCall(peer, id, kind, incoming, started) }
+        }
+        mutable.value = mutable.value.copy(launch = PairLaunch(id, endpoint, kind, message.getJSONObject("ticket"), recoverable))
+    }
+
+    private suspend fun callCommand(endpoint: String, id: String, type: String, fields: JSONObject = JSONObject()) =
+        post(endpoint, "call", fields.put("id", id).put("type", type))
+
+    private fun identifyCall(id: String, kind: PairKind, phase: CallPhase) {
+        knownCallId?.takeIf { it != id && !lifecycle.isFinished(it) }?.let { finishCall(it, "cancel") }
+        callMonitor?.cancel()
+        localCallProgress = null
+        knownCallId = id
+        knownCallKind = kind
+        lifecycle.observe(PairedCallState(id, phase))
+        mutable.value = mutable.value.copy(call = lifecycle.current)
+    }
+
+    private fun receiveCallState(endpoint: String, json: JSONObject?) {
+        val id = json?.optString("id") ?: return
+        if (endpoint != server || id != knownCallId || chatPeer == null) return
+        val phase = CallPhase.fromWire(json.optString("phase")) ?: return
+        if (!lifecycle.observe(PairedCallState(id, phase, json.optLong("revision")))) return
+        if (phase.terminal) {
+            mutable.value = mutable.value.copy(call = lifecycle.current, requesting = null,
+                ring = mutable.value.ring?.takeUnless { it.id == id },
+                launch = mutable.value.launch?.takeUnless { it.id == id },
+                failedIncomingVideo = id.takeIf { json.optBoolean("incoming") } ?: mutable.value.failedIncomingVideo,
+                error = if (phase == CallPhase.Failed) "Couldn’t connect the call." else mutable.value.error)
+            callConsent.clear()
+            return
+        }
+        if (phase >= CallPhase.Accepted) {
+            mutable.value = mutable.value.copy(call = lifecycle.current,
+                requesting = null, ring = mutable.value.ring?.takeUnless { it.id == id })
+        }
+        json.optJSONObject("launch")?.let { receiveLaunch(endpoint, it, recoverable = true) }
+    }
+
+    private fun monitorCall(endpoint: String, id: String, until: Long) {
+        callMonitor?.cancel()
+        callMonitor = scope.launch {
+            var reported: String? = null
+            while (knownCallId == id && server == endpoint && !lifecycle.isFinished(id)) {
+                try {
+                    val response = callCommand(endpoint, id, "status")
+                    receiveCallState(endpoint, response.optJSONObject("call"))
+                    val phase = lifecycle.current?.phase
+                    if (phase != null && phase >= CallPhase.Verifying && phase < CallPhase.Ending) {
+                        val stage = localCallProgress
+                        if (stage != null && stage != reported) {
+                            receiveCallState(endpoint, callCommand(endpoint, id, "progress",
+                                JSONObject().put("stage", "verified")).optJSONObject("call"))
+                            if (stage != "verified" && !lifecycle.isFinished(id)) {
+                                receiveCallState(endpoint, callCommand(endpoint, id, "progress",
+                                    JSONObject().put("stage", stage)).optJSONObject("call"))
+                            }
+                            reported = stage
+                        }
+                    }
+                } catch (_: IOException) { }
+                if (SystemClock.elapsedRealtime() >= until && lifecycle.current?.phase?.let { it < CallPhase.Connected } == true) {
+                    finishCall(id, "fail")
+                    break
+                }
+                delay(if (lifecycle.current?.phase == CallPhase.Connected) 4500 else 1100)
+            }
+        }
+    }
+
+    fun reportCallProgress(id: String?, stage: String) {
+        if (id != null && id == knownCallId && !lifecycle.isFinished(id)) localCallProgress = stage
+    }
+
+    fun finishCall(id: String?, operation: String) {
+        if (id == null || id != knownCallId || lifecycle.isFinished(id)) return
+        val endpoint = server ?: return
+        val conversation = conversationId ?: return
+        val phase = if (operation == "fail") CallPhase.Failed else CallPhase.Ended
+        lifecycle.observe(PairedCallState(id, phase))
+        callConsent.clear()
+        mutable.value = mutable.value.copy(call = lifecycle.current, requesting = null,
+            ring = mutable.value.ring?.takeUnless { it.id == id }, launch = mutable.value.launch?.takeUnless { it.id == id })
+        if (!recoverableCalls) return
+        val entry = JSONObject().put("endpoint", endpoint).put("conversation", conversation)
+            .put("type", operation).putOpt("kind", knownCallKind?.wire).put("created", System.currentTimeMillis())
+        pendingEnds.edit().putString(id, entry.toString()).apply()
+        TogetherMessagingService.scheduleCallEnd(application)
+        scope.launch { flushCallEnds(endpoint) }
+    }
+
+    suspend fun syncCallEnds(): Boolean = withContext(Dispatchers.Main.immediate) {
+        val endpoint = server ?: return@withContext true
+        if (conversationId == null && state.value.partner != null) return@withContext false
+        flushCallEnds(endpoint)
+        pendingEnds.all.values.none { value ->
+            val entry = (value as? String)?.let { runCatching { JSONObject(it) }.getOrNull() }
+            entry?.optString("endpoint") == endpoint && entry.optString("conversation") == conversationId
+        }
+    }
+
+    private val endSync = kotlinx.coroutines.sync.Mutex()
+    private suspend fun flushCallEnds(endpoint: String) = endSync.withLock {
+        for ((id, value) in pendingEnds.all) {
+            val entry = (value as? String)?.let(::JSONObject) ?: continue
+            if (System.currentTimeMillis() - entry.optLong("created") > 86_400_000L) {
+                pendingEnds.edit().remove(id).apply()
+                continue
+            }
+            if (endpoint != entry.optString("endpoint") || conversationId != entry.optString("conversation")) continue
+            for (attempt in 0..2) {
+                try {
+                    callCommand(endpoint, id, entry.getString("type"), JSONObject().putOpt("kind", entry.opt("kind")))
+                    pendingEnds.edit().remove(id).apply()
+                    break
+                } catch (_: IOException) {
+                    if (attempt < 2) delay(400L shl attempt)
+                }
             }
         }
     }
@@ -778,14 +976,38 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     }
 
     fun ring(kind: PairKind, room: JSONObject? = null, silent: Boolean = false) {
-        if (cancelPending || mutable.value.requesting != null || mutable.value.ring != null || mutable.value.launch != null ||
+        if (knownCallId?.let { !lifecycle.isFinished(it) } == true || cancelPending || mutable.value.requesting != null || mutable.value.ring != null || mutable.value.launch != null ||
             kind != PairKind.WATCH && TogetherActiveCallService.inCall.value) return
         cancelPending = false
         val attempt = ++requestGeneration
         val id = ByteArray(8).also(random::nextBytes).joinToString("") { "%02x".format(it) }
         outgoingCallId = id
         mutable.value = mutable.value.copy(requesting = kind, error = null)
-        if (!send("ring", (room ?: JSONObject()).put("id", id).put("kind", if (silent && kind != PairKind.WATCH) "${kind.wire}_silent" else kind.wire))) {
+        val payload = (room ?: JSONObject()).put("id", id)
+            .put("kind", if (silent && kind != PairKind.WATCH) "${kind.wire}_silent" else kind.wire)
+        val endpoint = server
+        val peer = consentPeer()
+        if (kind != PairKind.WATCH && recoverableCalls && endpoint != null && peer != null) {
+            identifyCall(id, kind, CallPhase.Requesting)
+            callConsent.allow(peer, id, kind, SystemClock.elapsedRealtime() + 92_000L)
+            scope.launch {
+                for (retry in 0..2) {
+                    if (knownCallId != id || lifecycle.isFinished(id)) return@launch
+                    try {
+                        callCommand(endpoint, id, "ring", payload)
+                        monitorCall(endpoint, id, SystemClock.elapsedRealtime() + 90_000L)
+                        return@launch
+                    } catch (failure: IOException) {
+                        if (retry == 2) {
+                            finishCall(id, "cancel")
+                            error(failure.message ?: "The call request could not be delivered.")
+                        } else delay(400L shl retry)
+                    }
+                }
+            }
+            return
+        }
+        if (!send("ring", payload)) {
             outgoingCallId = null
             mutable.value = mutable.value.copy(requesting = null)
             return
@@ -807,10 +1029,41 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             val peer = consentPeer() ?: return false
             callConsent.allow(peer, id, kind, ring.until + 45_000L)
         } else callConsent.clear()
-        return send("answer", JSONObject().put("id", id).put("accepted", accepted && !busy).put("busy", busy)).also { if (!it) callConsent.clear() }
+        val payload = JSONObject().put("id", id).put("accepted", accepted && !busy).put("busy", busy)
+        val endpoint = server
+        if (kind != PairKind.WATCH && recoverableCalls && endpoint != null) {
+            if (accepted && !busy) {
+                identifyCall(id, kind, CallPhase.Ringing)
+                consentPeer()?.let { callConsent.allow(it, id, kind, SystemClock.elapsedRealtime() + 68_000L) }
+            }
+            scope.launch {
+                for (retry in 0..2) {
+                    if (accepted && !busy && lifecycle.isFinished(id)) return@launch
+                    try {
+                        receiveCallState(endpoint, callCommand(endpoint, id, "answer",
+                            payload.put("recoverable", true)).optJSONObject("call"))
+                        if (accepted && !busy && !lifecycle.isFinished(id)) {
+                            monitorCall(endpoint, id, SystemClock.elapsedRealtime() + 65_000L)
+                        }
+                        return@launch
+                    } catch (failure: IOException) {
+                        if (retry == 2) {
+                            if (knownCallId == id) finishCall(id, "fail")
+                            error(failure.message ?: "The call answer could not be delivered.")
+                        } else delay(400L shl retry)
+                    }
+                }
+            }
+            return true
+        }
+        return send("answer", payload).also { if (!it) callConsent.clear() }
     }
     fun cancelPendingCall() {
         if (mutable.value.requesting == null) return
+        if (knownCallId != null && lifecycle.current?.phase == CallPhase.Requesting) {
+            finishCall(knownCallId, "cancel")
+            return
+        }
         cancelPending = true
         outgoingCallId = null
         callConsent.clear()
@@ -819,13 +1072,18 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     }
 
     fun cancel(id: String): Boolean {
+        if (id == knownCallId && !lifecycle.isFinished(id)) {
+            finishCall(id, "cancel")
+            return true
+        }
         callConsent.clear()
         outgoingCallId = null
         return send("cancel", JSONObject().put("id", id))
     }
     fun joined(launch: PairLaunch) {
+        joinedCallId = launch.id
         if (mutable.value.launch?.id == launch.id) mutable.value = mutable.value.copy(launch = null)
-        send("ack", JSONObject().put("id", launch.id))
+        if (!launch.recoverable) send("ack", JSONObject().put("id", launch.id))
     }
     fun error(text: String?) { mutable.value = mutable.value.copy(error = text, requesting = if (text != null) null else mutable.value.requesting) }
 }

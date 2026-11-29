@@ -270,7 +270,7 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
             }
             if (video && item.duration > 0) VideoDurationChip(item.duration, Modifier.align(Alignment.TopEnd).padding(6.dp))
             ChatThumbnailTransferFooter(pairing, listOf(message), interactive,
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(5.dp), mediaFooter)
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(5.dp), metadata = mediaFooter)
         }
         if (viewing) ChatMediaViewer(pairing, message, onLoaded = { local = pairing.cachedAttachment(message) },
             album = gallery, initialIndex = gallery.indexOfFirst { it.id == message.id && it.outgoing == message.outgoing }.coerceAtLeast(0)) { viewing = false }

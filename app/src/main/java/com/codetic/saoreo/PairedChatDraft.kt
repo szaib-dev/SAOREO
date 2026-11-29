@@ -79,7 +79,8 @@ internal fun ChatTransferStatus(pairing: TogetherPairing, item: ChatAttachment,
 
 @Composable
 internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<PairedMessage>,
-    interactive: Boolean, modifier: Modifier = Modifier, metadata: (@Composable () -> Unit)? = null) {
+    interactive: Boolean, modifier: Modifier = Modifier, cancelDownload: (() -> Unit)? = null,
+    retryDownload: (() -> Unit)? = null, downloadPaused: Boolean = false, metadata: (@Composable () -> Unit)? = null) {
     val stats by pairing.chat.transferProgress.collectAsStateWithLifecycle()
     val attachments = items.mapNotNull { message -> message.attachment?.let { it to message } }
     val pending = attachments.filter { (_, message) -> message.outgoing && message.status in setOf(0, -2) }
@@ -87,8 +88,8 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
     val transferring = attachments.filter { (item, message) -> item.id in stats && (!message.outgoing || message.status == 0) }
     val receiving = attachments.any { (_, message) -> !message.outgoing && pairing.cachedAttachment(message) == null }
     val remoteStopped = receiving && attachments.any { (_, message) -> !message.outgoing && message.remoteTransferState in setOf("cancelled", "failed") }
-    val showProgress = pending.isNotEmpty() || transferring.isNotEmpty() || receiving
-    val showRetry = !showProgress && failed.isNotEmpty()
+    val showProgress = !downloadPaused && (pending.isNotEmpty() || transferring.isNotEmpty() || receiving)
+    val showRetry = downloadPaused || !showProgress && failed.isNotEmpty()
     if (!showProgress && !showRetry) {
         if (metadata != null) Box(modifier, contentAlignment = Alignment.CenterEnd) {
             Surface(shape = CircleShape, color = Color(0xb317171a), contentColor = Color.White) {
@@ -99,23 +100,34 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
     }
     val total = attachments.sumOf { (item, _) -> item.size }.coerceAtLeast(1)
     val done = attachments.sumOf { (item, message) ->
-        stats[item.id]?.bytes ?: if (message.outgoing && message.status > 0) item.size else 0L
+        when {
+            message.outgoing && message.status > 0 -> item.size
+            !message.outgoing && pairing.cachedAttachment(message) != null -> item.size
+            else -> stats[item.id]?.bytes?.coerceIn(0, item.size) ?: 0L
+        }
     }
     val fraction = (done.toDouble() / total).coerceIn(0.0, 1.0).toFloat()
-    val estimate = transferring.firstOrNull()?.let { (item, _) ->
-        stats[item.id]?.let { sample -> sample.remainingSeconds(sample.bytes + (total - done).coerceAtLeast(0)) }
+    val speed = transferring.sumOf { (item, _) ->
+        val sample = stats.getValue(item.id)
+        val elapsed = sample.updatedAt - sample.startedAt
+        if (elapsed >= 400) (sample.bytes - sample.initialBytes).coerceAtLeast(0) * 1000.0 / elapsed else 0.0
     }
+    val estimate = if (speed > 0) kotlin.math.ceil((total - done).coerceAtLeast(0) / speed).toLong() else null
     val themeAccent = Color(LocalPairedTheme.current.bubble)
     val accent = if (themeAccent.luminance() < .3f) lerp(themeAccent, Color.White, .4f) else themeAccent
     Surface(modifier, shape = RoundedCornerShape(24.dp), color = Color(0xcc17171a), contentColor = Color.White) {
         Row(Modifier.padding(horizontal = 6.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             if (showProgress || showRetry) {
-                val cancellable = interactive && pending.isNotEmpty() && done < total
+                val cancellable = interactive && (pending.isNotEmpty() || cancelDownload != null && receiving) && done < total
                 val retryable = interactive && showRetry
                 Box(Modifier.size(32.dp).clip(CircleShape).then(if (cancellable || retryable) Modifier.clickable {
-                    if (retryable) failed.forEach { (_, message) -> pairing.retryMessage(message.id) }
-                    else pending.forEach { (_, message) -> pairing.cancelUpload(message.id) }
+                    if (downloadPaused) retryDownload?.invoke()
+                    else if (retryable) failed.forEach { (_, message) -> pairing.retryMessage(message.id) }
+                    else {
+                        cancelDownload?.invoke()
+                        pending.forEach { (_, message) -> pairing.cancelUpload(message.id) }
+                    }
                 } else Modifier), contentAlignment = Alignment.Center) {
                     if (showProgress) CircularProgressIndicator(progress = { fraction }, modifier = Modifier.size(28.dp),
                         color = accent, strokeWidth = 2.5.dp, trackColor = Color.White.copy(alpha = .25f))
@@ -124,9 +136,9 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
                 }
                 val text = when {
                     remoteStopped -> if (attachments.any { it.second.remoteTransferState == "failed" }) "Transfer failed" else "Cancelled"
+                    downloadPaused -> "Download paused"
                     showRetry -> if (failed.any { it.second.status == -3 }) "Cancelled · retry" else "Retry upload"
                     pending.any { it.second.status == -2 } -> "Preparing…"
-                    transferring.isEmpty() -> if (receiving) "Queued" else "Waiting…"
                     estimate != null -> "${(fraction * 100).toInt()}% (${estimate}s left)"
                     else -> "${(fraction * 100).toInt()}%"
                 }
@@ -492,9 +504,20 @@ internal fun ChatTilePreview(pairing: TogetherPairing, message: PairedMessage, m
         }
     }
     val thumbnail = remember(item) { item.previewBitmap() }
+    val poster by produceState<File?>(null, item.id, item.preview, local) {
+        if (item.preview != null && (video || local == null)) {
+            repeat(3) { attempt ->
+                try {
+                    value = pairing.openPreview(message)
+                    return@produceState
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (_: java.io.IOException) { if (attempt < 2) kotlinx.coroutines.delay(600L shl attempt) }
+            }
+        }
+    }
     val cacheKey = "${pairing.conversationId}:${item.id}"
     val frame by produceState<Bitmap?>(null, local, video, thumbnail, cacheKey) {
-        value = if (video && local != null && thumbnail == null) withContext(Dispatchers.IO) {
+        value = if (video && local != null && poster == null) withContext(Dispatchers.IO) {
             ChatThumbnailCache.get(cacheKey) ?: runCatching {
                 MediaMetadataRetriever().use {
                     it.setDataSource(local!!.path)
@@ -503,7 +526,8 @@ internal fun ChatTilePreview(pairing: TogetherPairing, message: PairedMessage, m
             }.getOrNull()?.also { ChatThumbnailCache.put(cacheKey, it) }
         } else null
     }
-    val image = thumbnail ?: frame
-    if (!video && local != null) AsyncImage(local, description, modifier, contentScale = scale)
+    val image = frame ?: thumbnail
+    val source = if (video) poster else local ?: poster
+    if (source != null) AsyncImage(source, description, modifier, contentScale = scale)
     else if (image != null) androidx.compose.foundation.Image(image.asImageBitmap(), description, modifier, contentScale = scale)
 }

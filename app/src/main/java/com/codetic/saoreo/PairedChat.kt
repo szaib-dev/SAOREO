@@ -440,7 +440,7 @@ internal class PairedChat(private val context: Context, private val databaseName
         val deferred = coroutineScope {
             candidates.map { message -> async {
                 slots.withPermit {
-                    try { openAttachment(peer, message, transfer); false }
+                    try { openAttachment(peer, message, transfer = transfer); false }
                     catch (cancel: CancellationException) { throw cancel }
                     catch (error: ChatHttpError) { error.code != 410 }
                     catch (_: java.io.IOException) { true }
@@ -642,13 +642,13 @@ internal class PairedChat(private val context: Context, private val databaseName
         attachments.cached(peer, if (message.outgoing) peer.self else peer.partner, it).takeIf(File::isFile)
     }
 
-    suspend fun openAttachment(peer: ChatPeer, message: PairedMessage, transfer: suspend (AttachmentRequest) -> String): File {
+    suspend fun openAttachment(peer: ChatPeer, message: PairedMessage, preview: Boolean = false, transfer: suspend (AttachmentRequest) -> String): File {
         val item = requireNotNull(message.attachment)
         if (item.hash == "0".repeat(64)) throw java.io.IOException("Attachment is still preparing")
         check(onDatabase { peer == active })
         val author = if (message.outgoing) peer.self else peer.partner
         val decryptionKey = withContext(Dispatchers.IO) { key(peer, author, "attachment") }
-        return attachments.open(peer, author, item, decryptionKey, transfer)
+        return attachments.open(peer, author, item, decryptionKey, preview, transfer)
     }
 
     private fun newId() = UUID.randomUUID().toString().replace("-", "")
@@ -715,19 +715,47 @@ internal class PairedChat(private val context: Context, private val databaseName
         changed
     }
 
-    suspend fun unread(peer: ChatPeer): List<PairedMessage> = onDatabase {
-        database.readableDatabase.rawQuery("""SELECT id,body,time FROM message
-            WHERE conversation=? AND outgoing=0 AND seen=0 AND hidden=0 AND event IS NULL ORDER BY time DESC, id DESC LIMIT 8""",
-            arrayOf(peer.conversation)).use { cursor ->
+    suspend fun notificationSnapshot(peer: ChatPeer, dismissed: Long, announced: Long): ChatNotificationSnapshot = onDatabase {
+        val db = database.readableDatabase
+        val eligible = """m.conversation=? AND m.outgoing=0 AND m.seen=0 AND m.hidden=0 AND m.event IS NULL
+            AND NOT EXISTS (SELECT 1 FROM message e WHERE e.conversation=m.conversation AND e.target=m.id
+                AND e.target_outgoing=0 AND e.outgoing=0 AND e.status>=0 AND e.event='delete')"""
+        val total = db.rawQuery("SELECT count(*) FROM message m WHERE $eligible",
+            arrayOf(peer.conversation)).use { it.moveToFirst(); it.getInt(0) }
+        val messages = db.rawQuery("""SELECT m.rowid, m.id, m.time,
+            CASE WHEN m.attachment IS NULL THEN coalesce((SELECT e.body FROM message e
+                WHERE e.conversation=m.conversation AND e.target=m.id AND e.target_outgoing=0 AND e.outgoing=0
+                    AND e.status>=0 AND e.event='edit' ORDER BY e.revision DESC LIMIT 1),m.body) ELSE '' END,
+            json_extract(m.attachment,'$.mime'), json_extract(m.attachment,'$.voice'),
+            json_extract(m.attachment,'$.album'),
+            CASE WHEN m.rowid>? AND json_extract(m.attachment,'$.album') IS NOT NULL THEN EXISTS (
+                SELECT 1 FROM message old WHERE old.conversation=m.conversation AND old.outgoing=0
+                    AND old.rowid<=? AND json_extract(old.attachment,'$.album')=json_extract(m.attachment,'$.album')
+            ) ELSE 0 END
+            FROM message m WHERE $eligible AND m.rowid>? ORDER BY m.time, m.rowid""",
+            arrayOf(announced.toString(), announced.toString(), peer.conversation, dismissed.toString())).use { cursor ->
             buildList {
-                while (cursor.moveToNext()) add(PairedMessage(cursor.getString(0), cursor.getString(1),
-                    false, cursor.getLong(2), 2))
-            }.asReversed()
+                while (cursor.moveToNext()) {
+                    val media = NotificationMedia.from(cursor.getString(4), cursor.getInt(5) != 0)
+                    add(NotificationMessage(cursor.getLong(0), cursor.getString(1), cursor.getLong(2),
+                        cursor.getString(3), media, cursor.getString(6).takeIf {
+                            media == NotificationMedia.Photo || media == NotificationMedia.Video
+                        }, cursor.getInt(7) != 0))
+                }
+            }
         }
+        chatNotificationSnapshot(messages, total, dismissed, announced)
+    }
+
+    suspend fun seenNotification(peer: ChatPeer, after: Long, through: Long): Boolean = onDatabase {
+        if (peer != active) return@onDatabase false
+        database.writableDatabase.update("message", ContentValues().apply { put("seen", 1) },
+            "conversation=? AND rowid>? AND rowid<=? AND outgoing=0 AND seen=0 AND hidden=0 AND event IS NULL",
+            arrayOf(peer.conversation, after.toString(), through.toString())) > 0
     }
 
     suspend fun sync(peer: ChatPeer, post: suspend (String, JSONObject) -> JSONObject,
-        transfer: suspend (AttachmentRequest) -> String, mediaOnly: Boolean? = null, reconcileReceipts: Boolean = true): Boolean {
+        transfer: suspend (AttachmentRequest) -> String, mediaOnly: Boolean? = null, reconcileReceipts: Boolean = true, onInboxPage: suspend () -> Unit = {}): Boolean {
         if (mediaOnly != false) attachments.acknowledgeDownloads(peer, transfer)
         val pendingFilter = when (mediaOnly) {
             true -> "AND attachment IS NOT NULL"
@@ -741,7 +769,7 @@ internal class PairedChat(private val context: Context, private val databaseName
             suspend fun loadPending() = onDatabase {
                 database.readableDatabase.rawQuery(
                     "SELECT id,envelope,attachment FROM message WHERE conversation=? AND outgoing=1 AND status=0 AND envelope IS NOT NULL $pendingFilter ORDER BY " +
-                        (if (mediaOnly == true) "json_extract(attachment,'$.size'),rowid LIMIT 50" else "rowid LIMIT 12"),
+                        (if (mediaOnly == true) "coalesce(json_extract(attachment,'$.voice'),0) DESC, json_extract(attachment,'$.size'),rowid LIMIT 50" else "rowid LIMIT 12"),
                     arrayOf(peer.conversation)
                 ).use { cursor -> buildList { while (cursor.moveToNext()) add(Triple(cursor.getString(0), cursor.getString(1), cursor.getString(2))) } }
             }
@@ -788,7 +816,7 @@ internal class PairedChat(private val context: Context, private val databaseName
                 return null
             }
             if (mediaOnly == true) {
-                val laneCount = if (BulkTransferBudget.realtime()) 1 else 2
+                val laneCount = 2
                 val claim = Mutex()
                 val attempted = mutableSetOf<String>()
                 var activeCount = 0
@@ -915,6 +943,7 @@ internal class PairedChat(private val context: Context, private val databaseName
                     publishCalls()
                 }
             }
+            if (added > 0) onInboxPage()
             val repeatedRejection = reject.isNotEmpty() && rejected == reject
             reject = rejected
             if (deferred != null) throw deferred

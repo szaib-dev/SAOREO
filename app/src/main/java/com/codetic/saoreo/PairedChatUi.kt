@@ -52,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.compositeOver
@@ -233,6 +234,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
     val recorder = remember(context) { ChatRecorder(context) }
     var liveLevels by remember { mutableStateOf(emptyList<Int>()) }
     var voiceStage by remember { mutableStateOf(VoiceStage.Idle) }
+    var voiceCancelArmed by remember { mutableStateOf(false) }
     var voiceDraft by remember { mutableStateOf<RecordedNote?>(null) }
     var recordTime by remember { mutableLongStateOf(0) }
     fun sendMedia(uri: Uri, note: RecordedNote? = null, caption: String = "") {
@@ -686,18 +688,28 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp),
             verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            if (voiceStage == VoiceStage.Idle) {
+            if (voiceStage == VoiceStage.Idle || voiceStage == VoiceStage.Held) {
                 val colors = MaterialTheme.colorScheme
                 IconButton(::openAttachments,
                     Modifier.size(44.dp).background(colors.surfaceVariant, CircleShape)
                         .border(1.dp, colors.onSurface.copy(alpha = .17f), CircleShape),
-                    enabled = !sending && editing == null) {
+                    enabled = voiceStage == VoiceStage.Idle && !sending && editing == null) {
                     Icon(Icons.Outlined.Add, "Attach files", Modifier.size(20.dp))
                 }
-                ChatMessageField(draft, { draft = it.take(2000); if (draft.isNotBlank()) pairing.typing() },
-                    ::openCamera, Modifier.weight(1f))
-            } else ChatRecordingBar(voiceStage, voiceDraft?.duration ?: recordTime, liveLevels,
-                ::discardRecording, Modifier.weight(1f))
+            }
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                // Keep the focused field composed so recording gestures do not move the keyboard.
+                ChatMessageField(draft, {
+                    if (voiceStage == VoiceStage.Idle) {
+                        draft = it.take(2000)
+                        if (draft.isNotBlank()) pairing.typing()
+                    }
+                }, ::openCamera, Modifier.fillMaxWidth().graphicsLayer {
+                    alpha = if (voiceStage == VoiceStage.Idle) 1f else 0f
+                })
+                if (voiceStage != VoiceStage.Idle) ChatRecordingBar(voiceStage, voiceDraft?.duration ?: recordTime,
+                    liveLevels, ::discardRecording, Modifier.fillMaxWidth(), cancelArmed = voiceCancelArmed)
+            }
 
             if (voiceStage == VoiceStage.Idle && draft.isNotBlank()) FilledIconButton({
                 val text = draft
@@ -730,6 +742,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                 lock = { if (voiceStage == VoiceStage.Held) voiceStage = VoiceStage.Locked },
                 accessibleStart = { beginVoice(VoiceStage.Locked) },
                 send = ::sendRecording,
+                cancelGesture = { voiceCancelArmed = it },
             )
         }
     }
@@ -1067,17 +1080,17 @@ private fun ChatAlbum(pairing: TogetherPairing, items: List<PairedMessage>, outg
                             Box(Modifier.matchParentSize().background(Color.Gray.copy(alpha = .24f)))
                             ChatSelectionCheck(Modifier.align(Alignment.TopEnd).padding(4.dp))
                         }
-                        ChatThumbnailTransferFooter(pairing, listOf(item), selection.isEmpty(),
-                            Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(3.dp))
                     } else if (index < expectedCount) Box(Modifier.weight(1f).aspectRatio(1f).background(Color(0xff292929)),
-                        contentAlignment = Alignment.Center) { Text("Queued", color = Color.White, style = MaterialTheme.typography.labelSmall) }
+                        contentAlignment = Alignment.Center) { Icon(painterResource(R.drawable.ic_camera), null,
+                        Modifier.size(19.dp), tint = Color.White.copy(alpha = .32f)) }
                     else Spacer(Modifier.weight(1f))
                 }
             }
             }
-            Box(Modifier.align(Alignment.BottomEnd).padding(5.dp)) {
-                ChatMessageMetadata(items.last(), Color(0xff17171a), Color.White)
             }
+            ChatThumbnailTransferFooter(pairing, items, selection.isEmpty(),
+                Modifier.fillMaxWidth().padding(5.dp)) {
+                ChatMessageMetadata(items.last(), Color(0xff17171a), Color.White)
             }
             val first = items.first()
             if (first.body != first.attachment?.name) Text(first.body, Modifier.padding(8.dp))

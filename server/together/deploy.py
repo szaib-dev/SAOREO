@@ -156,8 +156,8 @@ def main():
         sftp.mkdir(stage, mode=0o700)
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode='w') as tar:
-            for name in ['service.py', 'relay.py', 'pairing.py', 'fcm.py', 'games.py', 'game_physics.py', 'requirements.txt',
-                         'test_service.py', 'test_relay.py', 'test_pairing.py', 'test_games.py']:
+            for name in ['service.py', 'relay.py', 'pairing.py', 'call_sessions.py', 'socket_output.py', 'fcm.py', 'games.py', 'game_physics.py', 'requirements.txt',
+                         'test_service.py', 'test_relay.py', 'test_pairing.py', 'test_call_sessions.py', 'test_games.py']:
                 tar.add(pathlib.Path(__file__).parent / name, arcname=name)
         with sftp.open(stage + '/source.tar', 'wb') as f: f.write(archive.getvalue())
         with sftp.open(stage + '/deploy.sh', 'w') as f: f.write(SCRIPT)

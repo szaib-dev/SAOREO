@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web, WSMsgType
 from pairing import Pairing
+from socket_output import SocketOutput
 from relay import FileRelay
 from games import Games
 
@@ -90,6 +91,7 @@ class Room:
     revision: int = 0
     updated: int = field(default_factory=now)
     paired_devices: tuple = ()
+    call_session: str | None = None
 
     def position_at(self, stamp):
         return max(0, self.position + (stamp - self.anchor if self.playing else 0))
@@ -265,11 +267,20 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
                     invite=room.id + '.' + room.invitation, iceServers=self.ice(member))
 
     def new_room(self):
-        if len(self.rooms) >= 8:
+        reserved = {call['room']['id'] for call in self.pairing.calls.active.values() if call['room']}
+        if len(self.rooms.keys() | reserved) >= 8:
             raise web.HTTPServiceUnavailable(text='All private rooms are occupied')
         room = Room(secrets.token_hex(6), secrets.token_urlsafe(24))
         self.rooms[room.id] = room
         return room
+
+    def restore_call_room(self, identifier, invitation, session):
+        room = Room(identifier, invitation, call_session=session)
+        self.rooms[identifier] = room
+        return room
+
+    def restore_call_member(self, room, identifier, name, ordinal, token):
+        room.members[identifier] = Member(identifier, token, name, ordinal)
 
     def paired_watch_host(self, room_id, token):
         room = self.rooms.get(str(room_id))
@@ -308,7 +319,7 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
         if len(parts) != 2 or not room or not hmac.compare_digest(room.invitation.encode(), parts[1].encode()):
             raise web.HTTPNotFound(text='Invitation is invalid or expired')
         # A disconnected partner retains their slot for reconnect. Host can explicitly free it.
-        if len(room.members) >= 2:
+        if room.call_session or len(room.members) >= 2:
             raise web.HTTPConflict(text='This room already has two people. Ask the host to reset the partner slot.')
         return web.json_response(self.ticket(room, self.member(room, data.get('name', ''))))
 
@@ -334,6 +345,8 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
             await self.relay.chunk(room, m, data)
             return
         if op == 'ping':
+            if room.call_session:
+                self.pairing.calls.heartbeat(room)
             await m.ws.send_json(dict(type='pong', sent=data.get('sent'), serverTime=now()))
             slow = data.get('slowConnection')
             if type(slow) is bool and slow != m.slow_connection:
@@ -464,6 +477,8 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
         elif op == 'wait':
             room.wait = data.get('enabled') is True
         elif op == 'resetPartner':
+            if room.call_session:
+                raise ValueError('A paired call has fixed participants')
             if m.ordinal != 0: raise ValueError('Only the room creator can reset the partner slot')
             for mid, peer in list(room.members.items()):
                 if mid != m.id:
@@ -473,6 +488,11 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
             room.wanted = False
             await m.ws.send_json(dict(type='invite', invite=room.id + '.' + room.invitation))
         elif op == 'leave':
+            if room.call_session:
+                call = self.pairing.calls.by_room(room.id)
+                if call:
+                    await self.pairing.calls.finish(call, 'ended')
+                return
             socket = m.ws
             self.relay.disconnected(m)
             room.call_fullscreen = False
@@ -503,12 +523,22 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
         self.pending_room_sockets += 1
         pending = True
         ws = web.WebSocketResponse(heartbeat=20, receive_timeout=90, max_msg_size=196608, compress=False)
-        room = member = None
+        room = member = output = None
         try:
             await ws.prepare(request)
             hello = await asyncio.wait_for(ws.receive_json(), 10)
             if not isinstance(hello, dict): raise ValueError('Invalid session')
-            room = self.rooms.get(str(hello.get('room', '')))
+            room_id = str(hello.get('room', ''))
+            call = self.pairing.calls.by_room(room_id)
+            room = self.rooms.get(room_id)
+            if call:
+                token = str(hello.get('token', '')).encode()
+                if call['deadline'] and call['deadline'] <= now():
+                    raise ValueError('Call session expired')
+                if room is None and any(hmac.compare_digest(token,
+                        self.pairing.calls.credential(f"member:{call['id']}:{m['id']}").encode())
+                        for m in call['room']['members']):
+                    room = self.pairing.calls.restore_room(call)
             if not room: raise ValueError('Room expired')
             member = next((m for m in room.members.values() if hmac.compare_digest(m.token.encode(), str(hello.get('token', '')).encode())), None)
             if not member: raise ValueError('Invalid room session')
@@ -518,7 +548,8 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
                 await ws.close(code=4003)
                 return ws
             if member.ws is not None: await member.ws.close(code=4000, message=b'Reconnected')
-            member.ws = ws; member.last_seq = 0; member.ready = False; member.buffering = False
+            output = SocketOutput(ws)
+            member.ws = output; member.last_seq = 0; member.ready = False; member.buffering = False
             self.pending_room_sockets -= 1
             pending = False
             if hello.get('callActive') is False and member.call:
@@ -527,25 +558,31 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
             member.game_client = hello.get('games') == 1
             member.slow_connection = None
             room.settle()
-            await ws.send_json(dict(type='history', messages=list(room.chat)))
+            if call:
+                await self.pairing.calls.room_attached(room, member)
+                await output.send_json(dict(type='roomAttached', room=room.id, member=member.id, session=call['id']))
+            await output.send_json(dict(type='history', messages=list(room.chat)))
             await self.broadcast(room, room.snapshot())
             await self.games.sync(room, member)
             async for msg in ws:
-                if msg.type != WSMsgType.TEXT or member.ws is not ws or self.rooms.get(room.id) is not room or room.members.get(member.id) is not member: break
+                if msg.type != WSMsgType.TEXT or member.ws is not output or self.rooms.get(room.id) is not room or room.members.get(member.id) is not member: break
                 try:
                     data = json.loads(msg.data)
                     if not isinstance(data, dict): raise ValueError('Invalid message')
                     if data.get('type') != 'game':
-                        self.limit(('chunks' if data.get('type') == 'fileChunk' else 'member', room.id, member.id), 400 if data.get('type') == 'fileChunk' else 160, 10)
+                        kind = data.get('type')
+                        bucket, maximum = ('critical', 512) if kind in ('signal', 'ping', 'call', 'leave') else (
+                            ('chunks', 400) if kind == 'fileChunk' else ('member', 160))
+                        self.limit((bucket, room.id, member.id), maximum, 10)
                     await self.command(room, member, data)
                 except (ValueError, TypeError, KeyError, RecursionError, OverflowError, web.HTTPException) as ex:
-                    await ws.send_json(dict(type='error', message=str(ex)[:180]))
+                    await output.send_json(dict(type='error', message=str(ex)[:180]))
         except (ValueError, asyncio.TimeoutError, TypeError, RecursionError, OverflowError):
             await ws.close(code=4003, message=b'Invalid or expired room session')
         finally:
             if pending:
                 self.pending_room_sockets -= 1
-            if member is not None and member.ws is ws:
+            if member is not None and output is not None and member.ws is output:
                 self.relay.disconnected(member)
                 # The authenticated member can resume after a transport failure.
                 # Offline members still prevent playback until their players report ready again.
@@ -555,6 +592,8 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
                     room.request = None
                     room.settle()
                     await self.broadcast(room, room.snapshot())
+            if output is not None:
+                await output.stop()
         return ws
 
     async def cleanup(self, app):
@@ -562,8 +601,9 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
         async def loop():
             while True:
                 await asyncio.sleep(60)
+                await self.pairing.calls.expire_idle()
                 for rid, room in list(self.rooms.items()):
-                    if now() - room.updated > 1800000:
+                    if not room.call_session and now() - room.updated > 1800000:
                         for m in room.members.values():
                             if m.ws is not None: await m.ws.close(code=4004, message=b'Room expired')
                         self.rooms.pop(rid, None)
@@ -585,7 +625,8 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
 
     def app(self):
         async def health(request):
-            return web.json_response(dict(status='ok', version='1.2', protocol=3, features=['rangeRelay', 'sharedFullCall', 'pairing']))
+            return web.json_response(dict(status='ok', version='1.3', protocol=3, features=[
+                'rangeRelay', 'sharedFullCall', 'pairing', 'progressiveAttachments', 'recoverableCalls']))
         async def asset_links(request):
             return web.json_response([{
                 'relation': ['delegate_permission/common.handle_all_urls'],

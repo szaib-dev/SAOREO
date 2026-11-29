@@ -48,12 +48,13 @@ internal enum class VoiceStage { Idle, Held, Locked, Ready }
 internal fun ChatVoiceControls(
     stage: VoiceStage, enabled: Boolean, press: () -> Boolean,
     release: () -> Unit, cancelHold: () -> Unit, lock: () -> Unit, accessibleStart: () -> Unit,
-    send: () -> Unit,
+    send: () -> Unit, cancelGesture: (Boolean) -> Unit = {},
 ) {
     val currentPress by rememberUpdatedState(press)
     val currentRelease by rememberUpdatedState(release)
     val currentCancel by rememberUpdatedState(cancelHold)
     val currentLock by rememberUpdatedState(lock)
+    val currentCancelGesture by rememberUpdatedState(cancelGesture)
     val colors = MaterialTheme.colorScheme
     var discardDirection by remember { mutableIntStateOf(0) }
     var dropFrom by remember { mutableStateOf(Offset.Zero) }
@@ -71,7 +72,7 @@ internal fun ChatVoiceControls(
         val cancelRight = 27.dp
         val density = LocalDensity.current
         var drag by remember { mutableStateOf(Offset.Zero) }
-        val draggingUp = -drag.y > abs(drag.x) && drag.y < 0
+        val draggingUp = -drag.y > abs(drag.x) && with(density) { drag.y < -8.dp.toPx() }
         val draggingSideways = abs(drag.x) > -drag.y && with(density) { abs(drag.x) > 9.dp.toPx() }
         val direction = when {
             discardDirection != 0 -> discardDirection
@@ -96,33 +97,37 @@ internal fun ChatVoiceControls(
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
                     if (discardDirection != 0 || !currentPress()) return@awaitEachGesture
+                    var armedToCancel = false
                     try {
                         while (true) {
                             val move = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
                             if (move.isConsumed) break
                             val offset = move.position - down.position
                             drag = offset
-                            if (-offset.y >= lockDistance && -offset.y > abs(offset.x)) {
+                            if (!armedToCancel && -offset.y >= lockDistance && -offset.y > abs(offset.x)) {
                                 move.consume()
                                 currentLock()
                                 break
                             }
-                            if ((offset.x <= -leftDistance || offset.x >= rightDistance) && abs(offset.x) >= -offset.y) {
-                                val side = if (offset.x < 0) -1 else 1
-                                dropFrom = Offset(if (side < 0) -leftDistance * .78f else rightDistance * .5f, 0f)
-                                discardDirection = side
-                                move.consume()
-                                break
+                            val horizontal = abs(offset.x) >= -offset.y
+                            if (horizontal && (offset.x <= -leftDistance || offset.x >= rightDistance)) {
+                                armedToCancel = true
+                                currentCancelGesture(true)
                             }
                             if (!move.pressed) {
+                                if (armedToCancel) {
+                                    val side = if (offset.x < 0) -1 else 1
+                                    dropFrom = Offset(if (side < 0) -leftDistance * .78f else rightDistance * .5f, 0f)
+                                    discardDirection = side
+                                } else currentRelease()
                                 move.consume()
-                                currentRelease()
                                 break
                             }
                             move.consume()
                         }
                     } finally {
                         drag = Offset.Zero
+                        currentCancelGesture(false)
                         currentCancel()
                     }
                 }
@@ -130,7 +135,7 @@ internal fun ChatVoiceControls(
             contentAlignment = Alignment.Center,
         ) {
             AnimatedVisibility(
-                visible = stage == VoiceStage.Held && direction == 0,
+                visible = stage == VoiceStage.Held && draggingUp && direction == 0,
                 modifier = Modifier.absoluteOffset(y = -lockTravel - 7.dp),
                 enter = fadeIn(),
                 exit = fadeOut(),
@@ -142,7 +147,7 @@ internal fun ChatVoiceControls(
                     .width(42.dp).padding(vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(painterResource(R.drawable.ic_chat_lock), "Slide up to lock recording",
                         Modifier.size(17.dp), tint = if (draggingUp) colors.primary else colors.onSurface)
-                    Icon(Icons.Outlined.KeyboardArrowUp, null, Modifier.size(17.dp), tint = colors.primary)
+
                 }
             }
             if (direction != 0) {
@@ -205,14 +210,18 @@ private fun ChatDiscardBin(open: Float, tint: Color) {
 @Composable
 internal fun ChatRecordingBar(
     stage: VoiceStage, elapsed: Long, levels: List<Int>, discard: () -> Unit, modifier: Modifier,
+    cancelArmed: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
-    Surface(modifier, shape = RoundedCornerShape(20.dp), color = colors.surfaceVariant) {
+    Surface(modifier, shape = RoundedCornerShape(20.dp),
+        color = if (cancelArmed) colors.errorContainer else colors.surfaceVariant) {
         Row(Modifier.heightIn(min = 44.dp).padding(start = 3.dp, end = 10.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            IconButton(discard, Modifier.size(40.dp)) {
-                Icon(Icons.Outlined.Delete, "Delete recording", Modifier.size(17.dp), tint = colors.error)
-            }
+            if (stage != VoiceStage.Held) {
+                IconButton(discard, Modifier.size(40.dp)) {
+                    Icon(Icons.Outlined.Delete, "Delete recording", Modifier.size(17.dp), tint = colors.onSurface)
+                }
+            } else Spacer(Modifier.width(9.dp))
             if (stage != VoiceStage.Ready) {
                 Box(Modifier.size(6.dp).background(colors.error, CircleShape))
                 Spacer(Modifier.width(6.dp))
@@ -235,6 +244,9 @@ internal fun ChatRecordingBar(
                 }
                 if (stage == VoiceStage.Locked) Icon(painterResource(R.drawable.ic_chat_lock), "Recording locked",
                     Modifier.size(16.dp), tint = colors.primary)
+                else Text(if (cancelArmed) "Release to cancel" else "‹ Slide to cancel",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (cancelArmed) colors.onErrorContainer else colors.onSurfaceVariant, maxLines = 1)
             }
         }
     }

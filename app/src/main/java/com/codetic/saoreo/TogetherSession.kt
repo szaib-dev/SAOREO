@@ -165,18 +165,55 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
         }
     }
 
+    private val pairing get() = (getApplication<Application>() as SaoreoApp).pairing
+    private var joiningCall: PairLaunch? = null
+    private var startupRequested = false
+    private var setupDeadline: kotlinx.coroutines.Job? = null
+
+    fun requestCallStartup(): Boolean {
+        if (startupRequested || !state.value.connected) return false
+        startupRequested = true
+        return true
+    }
+
+    fun failCallStartup(message: String) {
+        pairing.finishCall(state.value.pairedCallId, "fail")
+        if (ownedCall.isInitialized() && state.value.pairedCallId != null) ownedCall.value.stop()
+        if (state.value.pairedCallId != null) leave(notify = false)
+        error(message)
+    }
+
+    fun reportCallProgress(stage: String) {
+        if (stage == "connected") setupDeadline?.cancel()
+        pairing.reportCallProgress(state.value.pairedCallId, stage)
+    }
+
     fun enterPair(launch: PairLaunch) {
         roomCallSecret = null
-        if (state.value.room == launch.ticket.getString("room") && endpoint == launch.server) return
+        if (state.value.room == launch.ticket.getString("room") && endpoint == launch.server) {
+            if (state.value.connected) pairing.joined(launch)
+            return
+        }
         enterRequest?.cancel()
         if (state.value.room.isNotEmpty()) leave()
+        joiningCall = launch
         attach(launch.server, launch.ticket, launch.kind, launch.id.takeUnless { launch.kind == PairKind.WATCH })
+        if (launch.kind != PairKind.WATCH) {
+            setupDeadline?.cancel()
+            setupDeadline = viewModelScope.launch {
+                delay(52_000L)
+                if (state.value.pairedCallId == launch.id && ownedCall.value.state.value.connectedAtMs == 0L) {
+                    failCallStartup("The call could not be connected.")
+                }
+            }
+        }
     }
 
     fun watchRoomFor(server: String?): JSONObject? = state.value.takeIf { it.connected && it.room.isNotEmpty() && endpoint == server }
         ?.let { JSONObject().put("room", it.room).put("roomToken", token) }
 
     private fun attach(base: String, ticket: JSONObject, kind: PairKind?, callId: String? = null) {
+        startupRequested = false
         attachTime = SystemClock.elapsedRealtime()
         socketOpenTime = 0L
         roomReadyTime = 0L
@@ -196,7 +233,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
     private fun connect() {
         val run = ++generation
         reconnect?.cancel()
-        mutable.value = mutable.value.copy(connecting = true, connected = false)
+        mutable.value = mutable.value.copy(connecting = true, connected = false, revision = 0)
         val req = Request.Builder().url(endpoint.replaceFirst("https://", "wss://") + "/together/ws").build()
         socket = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -207,7 +244,10 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                     lastPong = SystemClock.elapsedRealtime()
                     val hello = JSONObject().put("room", mutable.value.room).put("token", token).put("protocol", 3).put("games", 1)
                     if (callOnReconnect?.invoke() == false) hello.put("callActive", false)
-                    webSocket.send(hello.toString())
+                    if (!webSocket.send(hello.toString())) {
+                        reconnectSocket()
+                        return@launch
+                    }
                     heartbeat?.cancel()
                     heartbeat = viewModelScope.launch {
                         while (isActive) {
@@ -315,6 +355,14 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                         bestRtt = rtt; clockOffset = json.getLong("serverTime") - (sent + received) / 2; clockMeasured = true
                     }
                 }
+                "roomAttached" -> {
+                    val room = mutable.value
+                    if (json.optString("room") == room.room && json.optString("member") == room.member &&
+                        json.optString("session") == room.pairedCallId) {
+                        joiningCall?.takeIf { it.id == room.pairedCallId }?.let(pairing::joined)
+                        joiningCall = null
+                    }
+                }
                 "state" -> {
                     val old = mutable.value
                     val rev = json.getLong("revision")
@@ -325,6 +373,11 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                     val members = memberJson.map { m -> TogetherMember(m.getString("id"), m.getString("name"),
                         m.getInt("ordinal"), m.getBoolean("online"), m.getBoolean("ready"), m.getBoolean("buffering"),
                         m.getBoolean("call"), m.getBoolean("mic"), m.getBoolean("camera")) }
+                    if (members.none { it.id == old.member && it.online }) return
+                    joiningCall?.takeUnless { it.recoverable }?.let {
+                        pairing.joined(it)
+                        joiningCall = null
+                    }
                     reconnectAttempts = 0
                     mutable.value = old.copy(connected = true, connecting = false, revision = rev, members = members,
                         request = json.optJSONObject("request")?.roomRequest(),
@@ -362,7 +415,14 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
         if (requireConnected && !mutable.value.connected) return false
         payload.put("type", type).put("seq", ++seq)
         mutable.value.media?.let { payload.put("mediaId", it.id) }
-        return socket?.send(payload.toString()) == true
+        val transport = socket ?: return false
+        if (type in setOf("fileChunk", "game") && transport.queueSize() >= 192 * 1024) return false
+        val sent = transport.send(payload.toString())
+        if (!sent && type in setOf("signal", "ping", "call", "leave")) {
+            onSignalingDiagnostic?.invoke("SIGNALING_SEND_FAILED", "type=$type")
+            if (socket === transport) reconnectSocket()
+        }
+        return sent
     }
     fun status(ready: Boolean, buffering: Boolean = false) = send("status", JSONObject().put("ready", ready).put("buffering", buffering))
     fun playback(type: String, position: Long? = null): Boolean {
@@ -376,10 +436,15 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
         }
     }
     fun setMedia(item: TogetherMedia, queue: Boolean = false) = send(if (queue) "queueAdd" else "media", JSONObject().put("media", item.json()))
-    fun leave() {
+    fun leave(notify: Boolean = true) {
         updateWatchBudget(false)
         enterRequest?.cancel()
-        send("leave")
+        setupDeadline?.cancel()
+        joiningCall = null
+        if (notify) {
+            pairing.finishCall(state.value.pairedCallId, "end")
+            send("leave")
+        }
         sharedFiles.clear()
         roomCallSecret = null
         leaving = true; generation++; reconnect?.cancel(); heartbeat?.cancel()

@@ -177,7 +177,7 @@ fun SettingsScreen(app: SaoreoApp, settings: Settings, modifier: Modifier = Modi
             ListItem(colors = ListItemDefaults.colors(containerColor = Color.Transparent), headlineContent = { Text("Open-source components") }, modifier = Modifier.clickable { confirmation = "licenses" })
             val info = remember { app.packageManager.getPackageInfo(app.packageName, 0) }
             ListItem(colors = ListItemDefaults.colors(containerColor = Color.Transparent), headlineContent = { Text("SAOREO ${info.versionName}") }, supportingContent = {
-                Text("Build ${info.longVersionCode} · Android ${Build.VERSION.SDK_INT}\nyt-dlp ${Extractor.ENGINE_VERSION}")
+                Text("Build ${info.longVersionCode} · Android ${Build.VERSION.SDK_INT}\nSource ${BuildConfig.SOURCE_COMMIT.take(12)} · yt-dlp ${Extractor.ENGINE_VERSION}")
             })
         }
         Spacer(Modifier.height(24.dp))

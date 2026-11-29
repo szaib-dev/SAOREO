@@ -395,6 +395,12 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         if (!sent) acceptingVideoId = null
         return sent
     }
+    LaunchedEffect(paired.call, room.pairedCallId) {
+        val terminal = paired.call?.takeIf { it.phase.terminal && it.id == room.pairedCallId }
+        if (terminal != null) {
+            call.revokePairedSession()
+        }
+    }
     LaunchedEffect(paired.launch?.id) {
         val launch = paired.launch ?: return@LaunchedEffect
         pairedPage = null
@@ -402,7 +408,6 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         if (room.room != launch.ticket.optString("room") &&
             !(launch.kind == PairKind.VIDEO && call.keepsIncomingPreview(launch.id))) call.stop()
         session.enterPair(launch)
-        pairing.joined(launch)
     }
     LaunchedEffect(notificationAnswer, paired.ring?.id, paired.connected) {
         val id = notificationAnswer ?: return@LaunchedEffect
@@ -486,8 +491,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         val camera = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (!mic) {
             room.pairedCallId?.let { pairing.callMedia(it, 0L, 0L, true) }
-            if (standalone) endRoom()
-            session.error("Microphone permission is needed to join the call")
+            session.failCallStartup("Microphone permission is needed to join the call")
         }
         else if (pendingCall == "camera") {
             if (camera) { TogetherActiveCallService.updateCamera(context, call); call.camera(true) }
@@ -497,7 +501,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         else {
             if (!TogetherActiveCallService.begin(context, call, camera, pendingCall == "video" && camera,
                     outgoingAttempt && outgoingMuted, outgoingAttempt && outgoingSpeaker))
-                session.error("Open Together to start the call.")
+                session.failCallStartup("Open Together to start the call.")
             outgoingAttempt = false
         }
     }
@@ -515,7 +519,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
             val camera = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
             if (!TogetherActiveCallService.begin(context, call, camera, video && camera,
                     outgoingAttempt && outgoingMuted, outgoingAttempt && outgoingSpeaker))
-                session.error("Open Together to start the call.")
+                session.failCallStartup("Open Together to start the call.")
             outgoingAttempt = false
         } else permissions.launch(missing.toTypedArray())
     }
@@ -533,14 +537,10 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     }
     var askUpgradeCamera by remember(room.room) { mutableStateOf(false) }
     LaunchedEffect(calling.videoUpgraded) { if (calling.videoUpgraded) askUpgradeCamera = true }
-    var startedStandalone by rememberSaveable(room.room) { mutableStateOf(false) }
     val callLifecycle by lifecycle.lifecycle.currentStateFlow.collectAsState()
-    val incomingVideoReady = acceptingVideoId == null || room.pairedCallId != acceptingVideoId ||
-        callLifecycle == Lifecycle.State.RESUMED
-    LaunchedEffect(room.room, standalone, room.connected, incomingVideoReady) {
-        if (incomingVideoReady && (standalone || room.pairKind == PairKind.WATCH) &&
-            room.room.isNotEmpty() && !startedStandalone && !calling.active) {
-            startedStandalone = true
+    LaunchedEffect(room.room, standalone, room.connected, callLifecycle) {
+        if ((standalone || room.pairKind == PairKind.WATCH) && callLifecycle == Lifecycle.State.RESUMED &&
+            !calling.active && session.requestCallStartup()) {
             startCall(room.pairKind == PairKind.VIDEO)
         }
     }

@@ -1,9 +1,38 @@
-"""FCM wakes a device. Authenticated pairing endpoints supply the actual call state."""
+"""FCM carries wake signals only. Pairing endpoints supply the actual content."""
 import asyncio
 import logging
 import os
+import time
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from enum import Enum
 
 import aiohttp
+
+
+class PushStatus(Enum):
+    SENT = 'sent'
+    RETRY = 'retry'
+    INVALID_TOKEN = 'invalid_token'
+    FAILED = 'failed'
+
+
+@dataclass(frozen=True)
+class PushResult:
+    status: PushStatus
+    retry_after: float = 0
+
+
+def retry_delay(value):
+    if not value:
+        return 0
+    try:
+        return max(0, int(value))
+    except ValueError:
+        try:
+            return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, OverflowError):
+            return 0
 
 
 class FcmSender:
@@ -20,7 +49,7 @@ class FcmSender:
 
     async def send(self, token, identifier, ttl):
         if self.credentials is None or ttl <= 0:
-            return False
+            return PushResult(PushStatus.FAILED)
         try:
             async with self.lock:
                 if not self.credentials.valid:
@@ -34,8 +63,17 @@ class FcmSender:
                             'android': {'priority': 'HIGH', 'ttl': f'{max(1, min(ttl, 86400 if identifier is None else 30))}s',
                                         'restricted_package_name': 'com.codetic.saoreo'}}}) as response:
                     if response.status == 200:
-                        return True
+                        return PushResult(PushStatus.SENT)
+                    if response.status == 404:
+                        data = await response.json(content_type=None)
+                        details = data.get('error', {}).get('details', [])
+                        if any(item.get('errorCode') == 'UNREGISTERED' for item in details):
+                            return PushResult(PushStatus.INVALID_TOKEN)
+                    if response.status == 429 or 500 <= response.status < 600:
+                        minimum = 60 if response.status == 429 else 0
+                        return PushResult(PushStatus.RETRY, max(minimum, retry_delay(response.headers.get('Retry-After'))))
                     logging.warning('FCM wake rejected with HTTP %s', response.status)
+                    return PushResult(PushStatus.FAILED)
         except Exception as error:
             logging.warning('FCM wake failed: %s', type(error).__name__)
-        return False
+            return PushResult(PushStatus.RETRY)

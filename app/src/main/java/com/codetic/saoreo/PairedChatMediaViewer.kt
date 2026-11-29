@@ -2,6 +2,17 @@ package com.codetic.saoreo
 
 import android.net.Uri
 import androidx.activity.compose.LocalActivity
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import kotlin.math.abs
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.shape.CircleShape
@@ -92,7 +103,8 @@ internal fun ChatMediaViewer(pairing: TogetherPairing, message: PairedMessage,
     }
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
         decorFitsSystemWindows = false, dismissOnClickOutside = false)) {
-        HorizontalPager(pager, Modifier.fillMaxSize().background(Color.Black), beyondViewportPageCount = 1,
+        ShowMediaSystemBars()
+        HorizontalPager(pager, Modifier.fillMaxSize(), beyondViewportPageCount = 1,
             key = { pages[it].outgoing to pages[it].id }) { index ->
             val page = pages[index]
             ChatMediaPage(pairing, liveById[page.outgoing to page.id] ?: page, pager.settledPage == index, pager.isScrollInProgress,
@@ -110,7 +122,8 @@ internal fun ChatGroupedMediaViewer(pairing: TogetherPairing, group: List<Paired
         ChatMediaViewer(pairing, requireNotNull(opened)) { opened = null }
     } else Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
         decorFitsSystemWindows = false)) {
-        Column(Modifier.fillMaxSize().background(Color.Black).systemBarsPadding()) {
+        ShowMediaSystemBars()
+        Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(close) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", tint = Color.White) }
                 Text("$count media", color = Color.White)
@@ -127,14 +140,31 @@ internal fun ChatGroupedMediaViewer(pairing: TogetherPairing, group: List<Paired
                     }
                     val item = entry.attachment ?: return@items
                     val preview = remember(item) { item.previewBitmap() }
-                    val aspect = preview?.let { it.width.toFloat() / it.height } ?: 1f
+                    val aspect = item.preview?.let { it.width.toFloat() / it.height }
+                        ?: preview?.let { it.width.toFloat() / it.height } ?: 1f
+                    var downloadRequested by remember(item.id) { mutableStateOf(false) }
+                    var paused by remember(item.id) { mutableStateOf(false) }
+                    val transferStats by pairing.chat.transferProgress.collectAsState()
+                    val complete = pairing.cachedAttachment(entry) != null
+                    LaunchedEffect(item.id, downloadRequested, paused) {
+                        if (downloadRequested && !paused && !complete) {
+                            try { pairing.openAttachment(entry) }
+                            catch (cancel: CancellationException) { throw cancel }
+                            catch (_: Exception) { paused = true }
+                        }
+                    }
                     Box(Modifier.fillMaxWidth().aspectRatio(aspect.coerceIn(.4f, 3f)).clickable { opened = entry },
                         contentAlignment = Alignment.Center) {
                         ChatTilePreview(pairing, entry, Modifier.fillMaxSize(), scale = ContentScale.Fit)
                         if (item.mime.startsWith("video/")) Icon(painterResource(R.drawable.ic_media_play), "Play video",
                             Modifier.size(36.dp), Color.White)
                         ChatThumbnailTransferFooter(pairing, listOf(entry), true,
-                            Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(8.dp))
+                            Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(8.dp),
+                            cancelDownload = if (downloadRequested && !entry.outgoing) ({ paused = true }) else null,
+                            retryDownload = { paused = false; downloadRequested = true }, downloadPaused = paused && !complete)
+                        if (!entry.outgoing && !complete && !paused && item.id !in transferStats && !downloadRequested) {
+                            TextButton({ downloadRequested = true }, Modifier.align(Alignment.TopEnd)) { Text("Download") }
+                        }
                     }
                 }
             }
@@ -191,15 +221,83 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black).clickable(onClick = ::toggleControls),
-        contentAlignment = Alignment.Center) {
+    val currentClose by rememberUpdatedState(close)
+    val dismissOffset = remember(item.id) { Animatable(0f) }
+    var drag by remember(item.id) { mutableFloatStateOf(0f) }
+    val offset = drag + dismissOffset.value
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val height = with(androidx.compose.ui.platform.LocalDensity.current) { maxHeight.toPx() }.coerceAtLeast(1f)
+        val progress = (offset / (height * .5f)).coerceIn(0f, 1f)
+        Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 1f - progress)))
+        Box(Modifier.fillMaxSize().pointerInput(item.id, active, scrolling) {
+            if (!active || scrolling) return@pointerInput
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                // Leave system edges, top actions and the seek bar to their own handlers.
+                if (down.position.y < 80.dp.toPx() || down.position.y > size.height - 100.dp.toPx()) return@awaitEachGesture
+                val velocity = VelocityTracker()
+                velocity.addPosition(down.uptimeMillis, down.position)
+                var tracking = false
+                var released = false
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        if (event.changes.count { it.pressed } > 1) break
+                        val move = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (move.isConsumed && move.pressed) break
+                        velocity.addPosition(move.uptimeMillis, move.position)
+                        val delta = move.position - down.position
+                        if (!tracking) {
+                            if (abs(delta.x) > viewConfiguration.touchSlop && abs(delta.x) >= delta.y ||
+                                delta.y < -viewConfiguration.touchSlop) break
+                            tracking = delta.y > viewConfiguration.touchSlop && delta.y > abs(delta.x) * 1.3f
+                        }
+                        if (tracking) {
+                            drag = delta.y.coerceAtLeast(0f)
+                            move.consume()
+                        }
+                        if (!move.pressed) {
+                            released = true
+                            break
+                        }
+                    }
+                } finally {
+                    if (tracking) {
+                        val distance = drag
+                        val speed = velocity.calculateVelocity().y
+                        if (released && (distance >= size.height * .22f || distance > 48.dp.toPx() && speed > 1150.dp.toPx())) {
+                            currentClose()
+                        } else {
+                            scope.launch {
+                                dismissOffset.snapTo(distance)
+                                drag = 0f
+                                dismissOffset.animateTo(0f, spring())
+                            }
+                        }
+                    }
+                }
+            }
+        }.graphicsLayer {
+            translationY = offset
+            scaleX = 1f - .085f * progress
+            scaleY = scaleX
+        }.clickable(onClick = ::toggleControls), contentAlignment = Alignment.Center) {
             val source = file
+            val mediaPreview by produceState<File?>(null, item.id, item.preview, active) {
+                if (active && item.preview != null) {
+                    try { value = pairing.openPreview(activeMessage) }
+                    catch (cancel: CancellationException) { throw cancel }
+                    catch (_: java.io.IOException) { }
+                }
+            }
             val thumbnail = remember(item) { item.previewBitmap() }
             if (source != null && !video) AsyncImage(source, "Photo", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
             else if (source != null && active && !scrolling) {
                 ChatViewerVideo(Uri.fromFile(source), controls, ::showControls, ::toggleControls,
-                    onPlayingChanged = { playing = it; if (!it) controls = true })
-            } else if (thumbnail != null) androidx.compose.foundation.Image(thumbnail.asImageBitmap(), if (video) "Video" else "Photo",
+                    textureSurface = true, onPlayingChanged = { playing = it; if (!it) controls = true })
+            } else if (mediaPreview != null) AsyncImage(mediaPreview, if (video) "Video" else "Photo",
+                Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            else if (thumbnail != null) androidx.compose.foundation.Image(thumbnail.asImageBitmap(), if (video) "Video" else "Photo",
                 Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
             if (source == null && active && !scrolling) {
                 if (error == null) ChatTransferStatus(pairing, item, fallback = true)
@@ -239,6 +337,19 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
                     Icon(Icons.Outlined.Share, "Share", tint = Color.White.copy(alpha = if (source == null) .4f else 1f))
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ShowMediaSystemBars() {
+    val view = LocalView.current
+    val window = (view.parent as? DialogWindowProvider)?.window ?: return
+    SideEffect {
+        val insets = WindowCompat.getInsetsController(window, window.decorView)
+        insets.show(WindowInsetsCompat.Type.systemBars())
+        insets.isAppearanceLightStatusBars = false
+        insets.isAppearanceLightNavigationBars = false
     }
 }
 
@@ -248,7 +359,7 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
 internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, toggleControls: () -> Unit,
     poster: android.graphics.Bitmap? = null, padNavigationBars: Boolean = true,
     draftPreview: Boolean = false, trimRange: DraftTrimRange? = null, previewSeek: DraftPreviewSeek? = null,
-    onPlayingChanged: (Boolean) -> Unit = {}) {
+    textureSurface: Boolean = false, onPlayingChanged: (Boolean) -> Unit = {}) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val currentInteract by rememberUpdatedState(interact)
@@ -307,7 +418,9 @@ internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, 
     val end = (trimRange?.end ?: duration).coerceAtLeast(start)
     val selectedDuration = end - start
     Box(Modifier.fillMaxSize()) {
-        AndroidView(factory = { PlayerView(it).apply {
+        AndroidView(factory = { context ->
+            (if (textureSurface) android.view.LayoutInflater.from(context)
+                .inflate(R.layout.paired_fullscreen_video, null) as PlayerView else PlayerView(context)).apply {
             useController = false
             resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
         } },

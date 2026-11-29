@@ -4,10 +4,14 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - security/phase-1-backend
-    paths-ignore:
-      - 'docs/**'
-      - 'README.md'
+      - main
+    paths:
+      - 'app/**'
+      - 'gradle/**'
+      - 'tools/build-*.sh'
+      - '*.gradle.kts'
+      - 'gradle.properties'
+      - '.github/workflows/android-apk.yml'
 
 permissions:
   contents: read
@@ -34,6 +38,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: SAOREO-arm64-debug
+          name: SAOREO-arm64-debug-${{ github.sha }}
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

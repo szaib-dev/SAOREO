@@ -1,0 +1,72 @@
+import asyncio
+import secrets
+import unittest
+
+from aiohttp import WSMsgType
+
+import test_pairing
+
+
+class CallSessionTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = test_pairing.PairingTests.asyncSetUp
+    asyncTearDown = test_pairing.PairingTests.asyncTearDown
+    start_server = test_pairing.PairingTests.start_server
+    auth = test_pairing.PairingTests.auth
+    post = test_pairing.PairingTests.post
+    link = test_pairing.PairingTests.link
+    pair = test_pairing.PairingTests.pair
+
+    async def command(self, device, identifier, operation, **fields):
+        return await self.post('call', device, id=identifier, type=operation, **fields)
+
+    async def attach(self, ticket, attempt):
+        socket = await self.client.ws_connect('/together/ws')
+        await socket.send_json(dict(room=ticket['room'], token=ticket['token'], protocol=3))
+        async with asyncio.timeout(3):
+            attached = await socket.receive_json()
+        self.assertEqual((attached['type'], attached['member'], attached['session']),
+                         ('roomAttached', ticket['member'], attempt))
+        return socket
+
+    async def test_accept_offline_retry_attach_and_recover_after_server_restart(self):
+        await self.pair()
+        attempt = secrets.token_hex(8)
+        self.assertEqual(200, (await self.command(self.a, attempt, 'ring', kind='video'))[0])
+        accepted = (await self.command(self.b, attempt, 'answer', accepted=True, recoverable=True))[1]['call']
+        self.assertEqual('accepted', accepted['phase'])
+        self.assertNotIn('launch', accepted)
+        caller = (await self.command(self.a, attempt, 'status'))[1]['call']
+        callee = (await self.command(self.b, attempt, 'answer', accepted=True, recoverable=True))[1]['call']
+        self.assertEqual('attaching', caller['phase'])
+        self.assertEqual(409, (await self.command(self.a, attempt, 'progress', stage='attached'))[0])
+        self.assertEqual(403, (await self.command(self.stranger, attempt, 'status'))[0])
+        tickets = [caller['launch']['ticket'], callee['launch']['ticket']]
+        sockets = [await self.attach(ticket, attempt) for ticket in tickets]
+        for stage in ('verified', 'connected'):
+            for device in (self.a, self.b):
+                self.assertEqual(200, (await self.command(device, attempt, 'progress', stage=stage))[0])
+        self.assertEqual('connected', (await self.command(self.b, attempt, 'status'))[1]['call']['phase'])
+        for socket in sockets:
+            await socket.close()
+        await self.client.close()
+        await self.start_server()
+        self.assertEqual('connected', (await self.command(self.a, attempt, 'status'))[1]['call']['phase'])
+        restored = await self.attach(tickets[1], attempt)
+        ended = (await self.command(self.a, attempt, 'end'))[1]['call']
+        self.assertEqual('ended', ended['phase'])
+        self.assertEqual('ended', (await self.command(self.b, attempt, 'answer', accepted=True))[1]['call']['phase'])
+        async with asyncio.timeout(3):
+            while (await restored.receive()).type == WSMsgType.TEXT:
+                pass
+        await restored.close()
+
+    async def test_cancel_before_ring_and_stale_cancel_after_redial(self):
+        await self.pair()
+        first, second = secrets.token_hex(8), secrets.token_hex(8)
+        reply = (await self.command(self.a, first, 'cancel', kind='audio'))[1]['call']
+        self.assertEqual('cancelled', reply['outcome'])
+        self.assertEqual('cancelled', (await self.command(self.a, first, 'ring', kind='audio'))[1]['call']['outcome'])
+        self.assertEqual(second, (await self.command(self.a, second, 'ring', kind='audio'))[1]['ring']['id'])
+        self.assertEqual(second, (await self.command(self.a, second, 'ring', kind='audio'))[1]['ring']['id'])
+        await self.command(self.a, first, 'cancel')
+        self.assertEqual(second, (await self.command(self.b, second, 'status'))[1]['ring']['id'])
