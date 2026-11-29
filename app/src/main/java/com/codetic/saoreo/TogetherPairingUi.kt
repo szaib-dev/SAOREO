@@ -194,7 +194,7 @@ internal fun TogetherPairDialogs(pairing: TogetherPairing, state: PairState, lin
 }
 
 @Composable
-internal fun TogetherIncomingCall(ring: PairRing, partner: String, alertActive: () -> Unit = {}, message: (() -> Unit)? = null, photo: java.io.File? = null, photoRevision: Int = 0, answer: (Boolean) -> Unit) {
+internal fun TogetherIncomingCall(ring: PairRing, partner: String, alertActive: () -> Unit = {}, message: (() -> Unit)? = null, photo: java.io.File? = null, photoRevision: Int = 0, answer: (Boolean) -> Boolean) {
     val context = LocalContext.current
     val activity = androidx.activity.compose.LocalActivity.current
     DisposableEffect(ring.id) {
@@ -214,6 +214,27 @@ internal fun TogetherIncomingCall(ring: PairRing, partner: String, alertActive: 
     }
     androidx.activity.compose.BackHandler { answer(false) }
     val callIcon = if (ring.kind == PairKind.VIDEO) R.drawable.ic_camera else R.drawable.ic_call
+    if (ring.kind == PairKind.AUDIO) {
+        PremiumCallBackground {
+            Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 20.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Spacer(Modifier.weight(1f))
+                PremiumCallAvatar(partner, photo, photoRevision, false)
+                Text(partner, color = Color.White, style = MaterialTheme.typography.headlineMedium)
+                Spacer(Modifier.height(8.dp))
+                Text("Audio call · Incoming", color = Color(0xffb9bbc3), style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.weight(1f))
+                Box(Modifier.fillMaxWidth().height(220.dp)) {
+                    PremiumSwipeAnswer(callIcon, Modifier.align(Alignment.Center)) { answer(true) }
+                    Box(Modifier.align(Alignment.BottomStart)) {
+                        PremiumCallButton("Decline", R.drawable.ic_call_end, { answer(false) }, destructive = true)
+                    }
+                    if (message != null) Box(Modifier.align(Alignment.BottomEnd)) { PremiumCallButton("Message", R.drawable.ic_chat, message) }
+                }
+            }
+        }
+        return
+    }
     Surface(Modifier.fillMaxSize(), color = Color(0xff111214), contentColor = Color(0xfff7f7f7)) {
         Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 24.dp, vertical = 26.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
@@ -263,6 +284,30 @@ internal fun TogetherOutgoingCall(kind: PairKind, partner: String, ringing: Bool
         onDispose { if (cameraAvailable && cameraGranted) call.previewBeforeCall(false) }
     }
     androidx.activity.compose.BackHandler { minimize() }
+    if (kind == PairKind.AUDIO) {
+        PremiumCallBackground {
+            Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 20.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                IconButton(minimize, Modifier.align(Alignment.Start)) {
+                    Icon(androidx.compose.material.icons.Icons.AutoMirrored.Outlined.ArrowBack, "Back to chat", tint = Color.White)
+                }
+                Spacer(Modifier.weight(1f))
+                PremiumCallAvatar(partner, photo, photoRevision, true)
+                Text(if (ringing) "Ringing…" else "Calling…", color = Color(0xffb9bbc3), style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(6.dp))
+                Text(partner, color = Color.White, style = MaterialTheme.typography.headlineMedium)
+                if (silent) Text("Silent call", color = Color(0xffb9bbc3), style = MaterialTheme.typography.labelMedium)
+                Spacer(Modifier.weight(2f))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly) {
+                    PremiumCallButton(if (muted) "Unmute" else "Mute", if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic, toggleMic, selected = muted)
+                    PremiumCallButton("Cancel", R.drawable.ic_call_end, cancel, destructive = true, size = 76)
+                    PremiumCallButton("Speaker", R.drawable.ic_speaker, toggleSpeaker, selected = speaker)
+                }
+                Spacer(Modifier.height(18.dp))
+            }
+        }
+        return
+    }
     val icon = if (kind == PairKind.VIDEO) R.drawable.ic_camera else R.drawable.ic_call
     Surface(Modifier.fillMaxSize(), color = chatCharcoal, contentColor = Color.White) {
         Box(Modifier.fillMaxSize()) {

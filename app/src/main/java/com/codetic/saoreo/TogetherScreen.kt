@@ -462,8 +462,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         }
     }
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        if (pendingCall != "camera" && pendingCall != "unmute" &&
-            (pendingCallRoom == null || session.state.value.room != pendingCallRoom)) return@rememberLauncherForActivityResult
+        if (pendingCallRoom == null || session.state.value.room != pendingCallRoom) return@rememberLauncherForActivityResult
         val mic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val camera = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (!mic) {
@@ -489,6 +488,17 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         permissions.launch(if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA, Manifest.permission.BLUETOOTH_CONNECT)
             else arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.BLUETOOTH_CONNECT))
     }
+    fun toggleCallCamera() {
+        if (calling.camera) call.camera(false)
+        else if (room.pairKind == PairKind.AUDIO && !calling.videoUpgraded) call.requestVideoUpgrade()
+        else {
+            pendingCallRoom = session.state.value.room.takeIf { it.isNotEmpty() } ?: return
+            pendingCall = "camera"
+            permissions.launch(arrayOf(Manifest.permission.CAMERA))
+        }
+    }
+    var askUpgradeCamera by remember(room.room) { mutableStateOf(false) }
+    LaunchedEffect(calling.videoUpgraded) { if (calling.videoUpgraded) askUpgradeCamera = true }
     var startedStandalone by rememberSaveable(room.room) { mutableStateOf(false) }
     LaunchedEffect(room.room, standalone, room.connected) {
         if ((standalone || room.pairKind == PairKind.WATCH) && room.connected && !startedStandalone && !calling.active) {
@@ -557,6 +567,13 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     }
     LaunchedEffect(callView) { if (!callView) callChat = false }
     val incoming = paired.ring?.takeIf { it.incoming && it.kind != PairKind.WATCH }
+    var acceptedAudioRing by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(acceptedAudioRing, room.room) {
+        if (acceptedAudioRing != null) {
+            if (room.room.isNotEmpty()) acceptedAudioRing = null
+            else { delay(10_000); acceptedAudioRing = null }
+        }
+    }
     var incomingChat by remember(incoming?.id) { mutableStateOf(false) }
     var expiredIncoming by remember(incoming?.id) { mutableStateOf(false) }
     LaunchedEffect(incoming?.id) {
@@ -572,10 +589,23 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
             callActivity?.setTurnScreenOn(false)
         }
     }
+    if (acceptedAudioRing != null && room.room.isEmpty() && activePairLink == null) {
+        PremiumCallBackground {
+            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                PremiumCallAvatar(paired.partner ?: "Partner", partnerPhoto, partnerPhotoRevision, true)
+                Text(paired.partner ?: "Partner", color = Color.White, style = MaterialTheme.typography.headlineMedium)
+                Spacer(Modifier.height(8.dp))
+                Text("Connecting…", color = Color(0xffb9bbc3), style = MaterialTheme.typography.titleMedium)
+            }
+        }
+        return
+    }
     if (incoming != null && !expiredIncoming && activePairLink == null && !incomingChat) {
         TogetherIncomingCall(incoming, paired.partner ?: "Your partner",
             alertActive = { if (paired.visible) pairing.acknowledgeIncomingAlert(incoming.id) },
-            message = { incomingChat = true; openConversation() }, photo = partnerPhoto, photoRevision = partnerPhotoRevision) { pairing.answer(incoming.id, it) }
+            message = { incomingChat = true; openConversation() }, photo = partnerPhoto, photoRevision = partnerPhotoRevision) { accepted ->
+            pairing.answer(incoming.id, accepted).also { sent -> if (sent && accepted && incoming.kind == PairKind.AUDIO) acceptedAudioRing = incoming.id }
+        }
         return
     }
     val outgoing = paired.ring?.takeIf { !it.incoming && it.kind != PairKind.WATCH }
@@ -605,6 +635,23 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     val canCallPartner = paired.connected && paired.ring == null && paired.launch == null &&
         paired.requesting == null && !calling.active
     val partner = paired.partner
+    calling.videoUpgrade?.let { upgrade ->
+        val needsAnswer = upgrade.incoming && !upgrade.acceptedLocally
+        val dismissUpgrade = { if (needsAnswer) call.answerVideoUpgrade(upgrade.id, false) else call.cancelVideoUpgrade() }
+        AlertDialog(onDismissRequest = dismissUpgrade,
+            title = { Text(if (needsAnswer) "Switch to video?" else "Video call requested") },
+            text = { Text(if (needsAnswer) "${partner ?: "Your partner"} wants to switch to video. Your camera stays off until you choose to turn it on."
+                else if (upgrade.acceptedLocally) "Confirming the upgrade. Your audio call continues."
+                else "Waiting for your partner to accept. Your audio call continues.") },
+            confirmButton = { if (needsAnswer) Button({ call.answerVideoUpgrade(upgrade.id, true) }) { Text("Accept") } },
+            dismissButton = { TextButton(dismissUpgrade) {
+                Text(if (needsAnswer) "Decline" else "Cancel")
+            } })
+    }
+    if (askUpgradeCamera && calling.active && calling.videoUpgraded) AlertDialog(onDismissRequest = { askUpgradeCamera = false },
+        title = { Text("Turn on your camera?") }, text = { Text("You can continue with audio and enable video whenever you’re ready.") },
+        confirmButton = { Button({ askUpgradeCamera = false; toggleCallCamera() }) { Text("Turn on camera") } },
+        dismissButton = { TextButton({ askUpgradeCamera = false }) { Text("Keep off") } })
     if (pairedPage != null && partner != null) {
         BackHandler { backPaired() }
         PairedConversationTheme(chatTheme) {
@@ -901,8 +948,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                                     if (calling.mic) "Mute microphone" else "Unmute microphone", Modifier.size(20.dp))
                             }
                             IconButton({
-                                if (calling.camera) call.camera(false)
-                                else { pendingCall = "camera"; permissions.launch(arrayOf(Manifest.permission.CAMERA)) }
+                                toggleCallCamera()
                             }) {
                                 Icon(painterResource(if (calling.camera) R.drawable.ic_camera else R.drawable.ic_camera_off),
                                     if (calling.camera) "Turn camera off" else "Turn camera on", Modifier.size(20.dp))
@@ -1018,16 +1064,11 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                     else { call.stop(); showStream() }
                     callChat = false
                 },
-                {
-                    if (calling.camera) call.camera(false)
-                    else {
-                        pendingCall = "camera"
-                        permissions.launch(arrayOf(Manifest.permission.CAMERA))
-                    }
-                }, Modifier.fillMaxSize(), standaloneKind = room.pairKind.takeIf { standalone },
+                ::toggleCallCamera, Modifier.fillMaxSize(), standaloneKind = if (calling.videoUpgraded && standalone) PairKind.VIDEO else room.pairKind.takeIf { standalone },
                 toggleScreenShare = ::toggleScreenShare,
                 connectionNotice = connectionNotice, chatPreviews = chatPreviews, openStream = ::showStream,
                 pairedChat = if (pairedRoom) ({ PairedChatThread(pairing, Modifier.fillMaxSize(), allowRecording = false) }) else null,
+                partnerDisplayName = paired.partner, partnerPhoto = partnerPhoto, partnerPhotoRevision = partnerPhotoRevision,
             )
             if (!callView && room.media == null) TogetherChatPreviewStack(chatPreviews,
                 Modifier.align(Alignment.TopCenter).padding(horizontal = 12.dp, vertical = 8.dp))
@@ -1110,10 +1151,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     }
     if (showGames && room.room.isNotEmpty()) TogetherGamesScreen(
         session, room, close = { showGames = false }, startVoice = { startCall(false) },
-        toggleCamera = {
-            if (calling.camera) call.camera(false)
-            else { pendingCall = "camera"; permissions.launch(arrayOf(Manifest.permission.CAMERA)) }
-        },
+        toggleCamera = ::toggleCallCamera,
         expandCall = { showGames = false; if (!callView) openFullCall() },
         callAudio = { showOutput = true },
     )

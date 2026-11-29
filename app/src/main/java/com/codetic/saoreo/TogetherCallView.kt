@@ -48,8 +48,14 @@ internal fun TogetherCallView(
     chatPreviews: List<TogetherChat> = emptyList(),
     openStream: () -> Unit = onBack,
     pairedChat: (@Composable () -> Unit)? = null,
+    partnerDisplayName: String? = null, partnerPhoto: java.io.File? = null, partnerPhotoRevision: Int = 0,
 ) {
     val peer = room.members.firstOrNull { it.id != room.member }
+    if (standaloneKind == PairKind.AUDIO && !calling.videoUpgraded && !calling.sharing && !calling.remoteSharing && !chatOpen) {
+        PremiumConnectedAudio(calling, call, partnerDisplayName ?: peer?.name ?: "Partner", partnerPhoto,
+            partnerPhotoRevision, endCall, toggleChat, openStream, toggleScreenShare, connectionNotice, chatPreviews)
+        return
+    }
     val localVideoOn = calling.camera || calling.sharing
     val peerVideoOn = peer?.camera == true
     val localName = if (calling.sharing) "Your screen" else "You"

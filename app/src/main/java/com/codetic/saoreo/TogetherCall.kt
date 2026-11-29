@@ -11,11 +11,15 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import org.webrtc.*
 import org.webrtc.audio.JavaAudioDeviceModule
+
+internal data class VideoUpgrade(val id: String, val incoming: Boolean, val until: Long, val acceptedLocally: Boolean = false)
 
 internal data class TogetherCallState(val active: Boolean = false, val mic: Boolean = false, val camera: Boolean = false,
     val connection: String = "Call is off", val localVideo: VideoTrack? = null, val remoteVideo: VideoTrack? = null,
@@ -23,7 +27,8 @@ internal data class TogetherCallState(val active: Boolean = false, val mic: Bool
     val remoteMuted: Boolean = false, val torch: Boolean = false, val hasTorch: Boolean = false, val error: String? = null, val remoteBackground: Boolean = false, val remoteSharing: Boolean = false,
     val retryAvailable: Boolean = false, val connectedAtMs: Long = 0L,
     val qualityMode: CallQualityMode = CallQualityMode.SMART, val mediaWarning: String? = null,
-    val outputDeviceId: Int? = null, val inputDeviceId: Int? = null, val audioDeviceRevision: Int = 0)
+    val outputDeviceId: Int? = null, val inputDeviceId: Int? = null, val audioDeviceRevision: Int = 0,
+    val videoUpgraded: Boolean = false, val videoUpgrade: VideoUpgrade? = null)
 
 /** One peer connection per private room; signaling travels through the authenticated room socket. */
 internal class TogetherCall(private val context: Context, private val session: TogetherSession, private val forceRelay: Boolean = false,
@@ -40,6 +45,59 @@ internal class TogetherCall(private val context: Context, private val session: T
     val state = mutable.asStateFlow()
     val egl: EglBase = EglBase.create()
     private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val proximityLock = context.getSystemService(PowerManager::class.java).let { power ->
+        if (power.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) runCatching {
+            power.newWakeLock(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK, "${context.packageName}:call-proximity").apply { setReferenceCounted(false) }
+        }.getOrNull() else null
+    }
+    private fun updateProximity() {
+        val state = mutable.value
+        val room = session.state.value
+        val remoteCamera = room.members.any { it.id != room.member && it.camera }
+        val enabled = useCallProximity(state.active, room.pairKind == PairKind.AUDIO && !state.videoUpgraded,
+            state.camera || remoteCamera, state.sharing || state.remoteSharing,
+            audioManager.communicationDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
+        runCatching {
+            proximityLock?.let { lock ->
+                if (enabled && !lock.isHeld) lock.acquire()
+                else if (!enabled && lock.isHeld) lock.release()
+            }
+        }
+    }
+    private val routeListener = AudioManager.OnCommunicationDeviceChangedListener { refreshOutput() }
+    private val audioActivityState = MutableStateFlow(0f)
+    val audioActivity = audioActivityState.asStateFlow()
+    private var activityVisible = false
+    private var activityEpoch = 0
+    private val sampleAudio = object : Runnable {
+        override fun run() {
+            if (!activityVisible || !mutable.value.active) return
+            val current = peer
+            if (current == null) { main.postDelayed(this, 300); return }
+            val generation = peerGeneration
+            val epoch = activityEpoch
+            val audioState = mutable.value
+            current.getStats { report ->
+                val level = report.statsMap.values.asSequence().filter {
+                    (it.members["kind"] ?: it.members["mediaType"]) == "audio" &&
+                        (it.type == "media-source" && audioState.mic || it.type == "inbound-rtp" && !audioState.remoteMuted)
+                }.mapNotNull { (it.members["audioLevel"] as? Number)?.toFloat() }.filter { it.isFinite() }.maxOrNull() ?: 0f
+                main.post {
+                    if (activityVisible && epoch == activityEpoch && mutable.value.active) {
+                        audioActivityState.value = if (generation == peerGeneration)
+                            (kotlin.math.sqrt(level.coerceIn(0f, 1f)) * 1.6f).coerceIn(0f, 1f) else 0f
+                        main.postDelayed(this, 220)
+                    }
+                }
+            }
+        }
+    }
+    fun showAudioActivity(visible: Boolean) {
+        activityVisible = visible
+        activityEpoch++
+        main.removeCallbacks(sampleAudio)
+        if (visible) main.post(sampleAudio) else audioActivityState.value = 0f
+    }
     private val oldMode = audioManager.mode
     private val adm: JavaAudioDeviceModule
     private val factory: PeerConnectionFactory
@@ -278,6 +336,7 @@ internal class TogetherCall(private val context: Context, private val session: T
 
     private fun setCamera(enabled: Boolean, preview: Boolean = false) {
         if (enabled && !mutable.value.active && !preview) return
+        if (enabled && !preview && session.state.value.pairKind == PairKind.AUDIO && !mutable.value.videoUpgraded) return
         if (enabled && mutable.value.sharing) stopScreenShare()
         try {
             if (enabled && capturer == null) {
@@ -456,6 +515,7 @@ internal class TogetherCall(private val context: Context, private val session: T
     fun refreshOutput() {
         val device = audioManager.communicationDevice
         mutable.value = mutable.value.copy(output = device?.let(::outputName) ?: "Phone audio", outputDeviceId = device?.id)
+        updateProximity()
     }
     private val deviceCallback = object : android.media.AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) { audioDevicesChanged() }
@@ -466,10 +526,14 @@ internal class TogetherCall(private val context: Context, private val session: T
             mutable.value = mutable.value.copy(audioDeviceRevision = mutable.value.audioDeviceRevision + 1)
         }
     }
-    init { audioManager.registerAudioDeviceCallback(deviceCallback, main) }
+    init {
+        audioManager.registerAudioDeviceCallback(deviceCallback, main)
+        audioManager.addOnCommunicationDeviceChangedListener(androidx.core.content.ContextCompat.getMainExecutor(context), routeListener)
+    }
 
     private fun announce() {
         val s = mutable.value
+        updateProximity()
         session.send("call", JSONObject().put("active", s.active).put("mic", s.mic).put("camera", s.camera || s.sharing))
     }
     private fun announceScreenShare() {
@@ -478,6 +542,7 @@ internal class TogetherCall(private val context: Context, private val session: T
 
     fun members(room: TogetherState) {
         if (closed) return
+        updateProximity()
         val me = room.members.firstOrNull { it.id == room.member }
         val other = room.members.firstOrNull { it.id != room.member }
         if (!room.connected || !mutable.value.active) return
@@ -633,6 +698,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         configureVideoSender()
         mutable.value = mutable.value.copy(connection = "Connecting call", error = null, retryAvailable = false)
         main.post(sampleStats)
+        if (activityVisible) showAudioActivity(true)
         // Also cover initial setup where signaling or ICE stalls without emitting FAILED.
         main.postDelayed(recover, 15_000)
     }
@@ -683,7 +749,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         recoveryAttempts = 0
         main.removeCallbacks(recover)
         mutable.value = mutable.value.copy(connection = "Connected", retryAvailable = false,
-            connectedAtMs = mutable.value.connectedAtMs.takeIf { it > 0 } ?: android.os.SystemClock.elapsedRealtime())
+            connectedAtMs = firstMediaTick.takeIf { it > 0 } ?: SystemClock.elapsedRealtime())
     }
 
     fun retryConnection() {
@@ -795,7 +861,8 @@ internal class TogetherCall(private val context: Context, private val session: T
         val payload = exchange.open(data) ?: return
         val pc = peer ?: return
         when (payload.optString("type")) {
-            "screenShare" -> mutable.value = mutable.value.copy(remoteSharing = payload.optBoolean("enabled"))
+            "screenShare" -> { mutable.value = mutable.value.copy(remoteSharing = payload.optBoolean("enabled")); updateProximity() }
+            "videoUpgradeRequest", "videoUpgradeAnswer", "videoUpgradeConfirm", "videoUpgradeCancel" -> receiveVideoUpgrade(payload)
             "background" -> mutable.value = mutable.value.copy(remoteBackground = payload.optBoolean("enabled"))
             "hangup" -> partnerEnded()
             "restartRequest" -> {
@@ -865,6 +932,76 @@ internal class TogetherCall(private val context: Context, private val session: T
         }
     }
 
+    private val expireVideoUpgrade = Runnable {
+        val pending = mutable.value.videoUpgrade
+        clearVideoUpgrade()
+        if (pending != null && (!pending.incoming || pending.acceptedLocally)) reportError("Video request expired. Audio call continues.")
+    }
+    private fun clearVideoUpgrade() {
+        main.removeCallbacks(expireVideoUpgrade)
+        if (mutable.value.videoUpgrade != null) mutable.value = mutable.value.copy(videoUpgrade = null)
+    }
+
+    private fun canUpgrade(): Boolean = mutable.value.active && !mutable.value.videoUpgraded &&
+        session.state.value.pairKind == PairKind.AUDIO && authentication?.ready == true && peer != null
+
+    private fun setVideoUpgrade(id: String, incoming: Boolean) {
+        clearVideoUpgrade()
+        mutable.value = mutable.value.copy(videoUpgrade = VideoUpgrade(id, incoming, SystemClock.elapsedRealtime() + 30_000))
+        main.postDelayed(expireVideoUpgrade, 30_000)
+    }
+
+    fun requestVideoUpgrade() {
+        if (!canUpgrade() || mutable.value.videoUpgrade != null) return
+        val id = java.util.UUID.randomUUID().toString()
+        if (sendAuthenticated(JSONObject().put("type", "videoUpgradeRequest").put("id", id))) setVideoUpgrade(id, false)
+    }
+
+    fun answerVideoUpgrade(id: String, accepted: Boolean) {
+        val pending = mutable.value.videoUpgrade ?: return
+        if (!canUpgrade() || pending.acceptedLocally || !pending.canAnswer(id, true, SystemClock.elapsedRealtime())) return
+        if (sendAuthenticated(JSONObject().put("type", "videoUpgradeAnswer").put("id", id).put("accepted", accepted))) {
+            if (accepted) mutable.value = mutable.value.copy(videoUpgrade = pending.copy(acceptedLocally = true))
+            else clearVideoUpgrade()
+        }
+    }
+
+    fun cancelVideoUpgrade() {
+        val pending = mutable.value.videoUpgrade ?: return
+        sendAuthenticated(JSONObject().put("type", "videoUpgradeCancel").put("id", pending.id))
+        clearVideoUpgrade()
+    }
+
+    private fun receiveVideoUpgrade(payload: JSONObject) {
+        if (!canUpgrade()) return
+        val id = payload.optString("id")
+        if (!id.matches(Regex("[a-f0-9-]{36}"))) return
+        val pending = mutable.value.videoUpgrade
+        when (payload.optString("type")) {
+            "videoUpgradeRequest" -> if (pending == null) setVideoUpgrade(id, true)
+            "videoUpgradeAnswer" -> if (pending?.canAnswer(id, false, SystemClock.elapsedRealtime()) == true) {
+                if (payload.optBoolean("accepted") && sendAuthenticated(JSONObject().put("type", "videoUpgradeConfirm").put("id", id))) {
+                    clearVideoUpgrade()
+                    completeVideoUpgrade()
+                } else {
+                    clearVideoUpgrade()
+                    if (!payload.optBoolean("accepted")) reportError("Video request declined. Audio call continues.")
+                }
+            }
+            "videoUpgradeConfirm" -> if (pending != null && pending.canAnswer(id, true, SystemClock.elapsedRealtime()) && pending.acceptedLocally) {
+                clearVideoUpgrade()
+                completeVideoUpgrade()
+            }
+            "videoUpgradeCancel" -> if (pending?.id == id) clearVideoUpgrade()
+        }
+    }
+
+    private fun completeVideoUpgrade() {
+        // The authenticated session stays open. Each device must still explicitly enable its camera.
+        mutable.value = mutable.value.copy(videoUpgraded = true)
+        updateProximity()
+    }
+
     private fun approve(exchange: CallAuthentication) {
         if (approval == null) {
             exchange.confirm()
@@ -877,6 +1014,7 @@ internal class TogetherCall(private val context: Context, private val session: T
     }
 
     private fun resetAuthentication() {
+        clearVideoUpgrade()
         main.removeCallbacks(retryAuthentication)
         authentication = null
         authenticatingRoom = null
@@ -916,7 +1054,8 @@ internal class TogetherCall(private val context: Context, private val session: T
         diagnosticsState.value = null
         appliedProfile = null
         warningSamples = 0
-        mutable.value = mutable.value.copy(remoteVideo = null, remoteSharing = false, retryAvailable = false, connectedAtMs = 0L, mediaWarning = null)
+        mutable.value = mutable.value.copy(remoteVideo = null, remoteSharing = false, retryAvailable = false,
+            connectedAtMs = firstMediaTick.takeIf { mutable.value.active } ?: 0L, mediaWarning = null)
     }
     private fun partnerEnded() {
         stopCall(notifyPartner = false)
@@ -947,7 +1086,9 @@ internal class TogetherCall(private val context: Context, private val session: T
         }
         checkedNetwork = null
         if (notifyPartner && mutable.value.active) sendAuthenticated(JSONObject().put("type", "hangup"))
-        mutable.value = mutable.value.copy(active = false)
+        mutable.value = mutable.value.copy(active = false, videoUpgraded = false)
+        updateProximity()
+        showAudioActivity(false)
         muteRemote(false)
         remoteAudio = null
         torch(false)
@@ -1019,6 +1160,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         stop(); closed = true; session.onSignal = null; session.onConnectionLost = null; session.callOnReconnect = null
         cameraManager.unregisterTorchCallback(torchCallback)
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
+        audioManager.removeOnCommunicationDeviceChangedListener(routeListener)
         audioTrack.dispose(); audioSource.dispose(); videoTrack.dispose(); videoSource.dispose()
         factory.dispose(); adm.release(); egl.release()
     }

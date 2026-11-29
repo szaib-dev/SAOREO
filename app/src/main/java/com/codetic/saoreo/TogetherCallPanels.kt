@@ -34,7 +34,9 @@ private val PanelInk = Color(0xFF161720)
 private val PanelText = Color(0xFFF4F1FF)
 private val PanelMuted = Color(0xFFCFCBDD)
 private val PanelEdge = Color(0x38DAD4F2)
-private val PanelAccent = Color(0xFFCFBAFF)
+internal val LocalCallPanelAccent = compositionLocalOf { Color(0xFFCFBAFF) }
+private val PanelAccent: Color
+    @Composable get() = LocalCallPanelAccent.current
 
 @Composable
 internal fun TogetherCallOptionsPanel(
