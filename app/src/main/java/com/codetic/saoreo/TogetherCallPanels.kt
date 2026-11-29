@@ -52,13 +52,16 @@ internal fun TogetherCallOptionsPanel(
     toggleRemote: () -> Unit,
     hideControls: () -> Unit,
     modifier: Modifier = Modifier,
+    audioOnly: Boolean = false,
+    openMessage: (() -> Unit)? = null,
+    showDiagnostics: (() -> Unit)? = null,
 ) {
     CallPanel(modifier) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OptionTile("Hide self view", R.drawable.ic_call_hide_preview, Modifier.weight(1f),
-                hasSelfVideo, checked = previewHidden, onClick = togglePreview)
-            OptionTile("Audio devices", R.drawable.ic_call_audio_devices, Modifier.weight(1f),
+            OptionTile("Audio input", R.drawable.ic_mic, Modifier.weight(1f),
                 calling.active, accent = true, onClick = showAudio)
+            OptionTile("Audio output", R.drawable.ic_speaker, Modifier.weight(1f),
+                calling.active, onClick = showAudio)
             OptionTile("Stream", R.drawable.ic_call_stream, Modifier.weight(1f),
                 calling.active, onClick = openStream)
         }
@@ -67,17 +70,34 @@ internal fun TogetherCallOptionsPanel(
                 Modifier.weight(1f), calling.active, accent = calling.sharing, onClick = shareScreen)
             OptionTile(if (calling.remoteMuted) "Unmute partner" else "Mute partner", R.drawable.ic_mic_off,
                 Modifier.weight(1f), calling.active, checked = calling.remoteMuted, onClick = toggleRemote)
+            OptionTile("Message", R.drawable.ic_chat, Modifier.weight(1f),
+                openMessage != null, onClick = { openMessage?.invoke() })
+        }
+        if (!audioOnly) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OptionTile("Hide self view", R.drawable.ic_call_hide_preview, Modifier.weight(1f),
+                hasSelfVideo, checked = previewHidden, onClick = togglePreview)
             OptionTile("Flashlight", R.drawable.ic_call_torch, Modifier.weight(1f),
                 calling.active && calling.hasTorch, checked = calling.torch, onClick = toggleTorch)
+            OptionTile("Video quality", R.drawable.ic_camera, Modifier.weight(1f), calling.active, onClick = showVideo)
         }
-        OutlinedButton(showVideo, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, PanelEdge)) {
-            Text("Video quality", color = PanelText, modifier = Modifier.weight(1f))
-            Text(calling.qualityMode.label, color = PanelAccent, style = MaterialTheme.typography.labelSmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OptionTile("Diagnostics", R.drawable.ic_call_options, Modifier.weight(1f),
+                showDiagnostics != null, onClick = { showDiagnostics?.invoke() })
+            OptionTile("Hide controls", R.drawable.ic_call_hide_preview, Modifier.weight(1f), true, onClick = hideControls)
+            Spacer(Modifier.weight(1f))
         }
-        TextButton(hideControls, modifier = Modifier.align(Alignment.CenterHorizontally),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
-            Text("Hide controls", color = PanelMuted, style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@Composable
+internal fun TogetherCallDiagnosticsPanel(call: TogetherCall, close: () -> Unit, modifier: Modifier = Modifier) {
+    val diagnostics by call.videoDiagnostics.collectAsState()
+    CallPanel(modifier) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Call diagnostics", Modifier.weight(1f), color = PanelText)
+            IconButton(close) { Icon(Icons.Outlined.Close, "Back", tint = PanelText) }
         }
+        Text(diagnostics ?: "Waiting for media statistics", color = PanelMuted, style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -172,9 +192,8 @@ private fun OptionTile(
     val shape = RoundedCornerShape(17.dp)
     val action = if (checked == null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick)
         else Modifier.toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = { onClick() })
-    Surface(modifier.height(98.dp).clip(shape).then(action), shape = shape,
-        color = if (accent) Color(0xFF383044) else Color(0xFF242530),
-        border = BorderStroke(1.dp, if (accent) PanelAccent.copy(alpha = .55f) else PanelEdge)) {
+    Surface(modifier.height(76.dp).clip(shape).then(action), shape = shape,
+        color = if (accent || checked == true) PanelAccent.copy(alpha = .20f) else Color(0xFF242530)) {
         Column(Modifier.fillMaxSize().padding(horizontal = 5.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(painterResource(icon), null, Modifier.size(25.dp),
@@ -182,12 +201,6 @@ private fun OptionTile(
             Spacer(Modifier.height(4.dp))
             Text(label, color = PanelText.copy(alpha = if (enabled) 1f else .56f),
                 style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center, maxLines = 2)
-            if (checked != null) Box(Modifier.height(27.dp), contentAlignment = Alignment.Center) {
-                Switch(checked, onCheckedChange = null, enabled = enabled, modifier = Modifier.scale(.67f),
-                    colors = SwitchDefaults.colors(checkedTrackColor = Color(0xFF8060AB),
-                        checkedThumbColor = Color.White, uncheckedThumbColor = Color.White,
-                        uncheckedTrackColor = Color(0xFF444651), uncheckedBorderColor = Color.Transparent))
-            }
         }
     }
 }

@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -56,6 +57,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -175,22 +177,26 @@ private fun chatDate(instant: Instant): String {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun PairedChatThread(pairing: TogetherPairing, modifier: Modifier = Modifier, search: Boolean = false, allowRecording: Boolean = true,
-    showCallHistory: (() -> Unit)? = null, headerSelection: ChatSelectionState? = null) {
+    showCallHistory: (() -> Unit)? = null, headerSelection: ChatSelectionState? = null, callSession: String? = null) {
     val theme by pairing.appearance.theme.collectAsStateWithLifecycle()
     PairedConversationTheme(theme) {
-        PairedChatContent(pairing, modifier, search, allowRecording, showCallHistory, headerSelection)
+        key(callSession) { PairedChatContent(pairing, modifier, search, allowRecording, showCallHistory, headerSelection, callSession) }
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, search: Boolean, allowRecording: Boolean,
-    showCallHistory: (() -> Unit)?, headerSelection: ChatSelectionState?) {
+    showCallHistory: (() -> Unit)?, headerSelection: ChatSelectionState?, callSession: String?) {
     val theme = LocalPairedTheme.current
     val wallpaper by pairing.appearance.wallpaper.collectAsStateWithLifecycle()
     val pairState by pairing.state.collectAsStateWithLifecycle()
     val callHistory by pairing.chat.calls.collectAsStateWithLifecycle()
-    val messages by pairing.chat.messages.collectAsStateWithLifecycle()
+    val allMessages by pairing.chat.messages.collectAsStateWithLifecycle()
+    val sessionMessages by produceState(emptyList<PairedMessage>(), callSession, allMessages) {
+        if (callSession != null) value = pairing.chat.callMessages(callSession)
+    }
+    val messages = if (callSession == null) allMessages else sessionMessages
     var draft by rememberSaveable { mutableStateOf("") }
     var reply by remember { mutableStateOf<ChatReference?>(null) }
     var editing by remember { mutableStateOf<PairedMessage?>(null) }
@@ -234,7 +240,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
         error = null
         scope.launch {
             try {
-                if (pairing.sendAttachment(uri, note?.duration ?: 0, note?.waveform.orEmpty(), reply, caption))
+                if (pairing.sendAttachment(uri, note?.duration ?: 0, note?.waveform.orEmpty(), reply, caption, callSession = callSession))
                     reply = null
                 else error = "Secure chat is unavailable."
             } catch (cancelled: CancellationException) { throw cancelled }
@@ -356,7 +362,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
             scope.launch {
                 try {
                     for (part in chosen) {
-                        if (!pairing.sendAttachment(part, reply = reply, caption = attachmentCaption, album = album)) {
+                        if (!pairing.sendAttachment(part, reply = reply, caption = attachmentCaption, album = album, callSession = callSession)) {
                             attachmentError = "Secure chat is unavailable. Try again."
                             break
                         }
@@ -396,6 +402,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
             .groupBy { it.outgoing to it.attachment?.album }
     }
     var lastId by remember { mutableStateOf<String?>(null) }
+    var anchored by remember { mutableStateOf(false) }
     var jumpTarget by remember { mutableStateOf<ChatReference?>(null) }
     var highlighted by remember { mutableStateOf<String?>(null) }
     fun openReply(reference: ChatReference) {
@@ -414,6 +421,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
         val original = shown.firstOrNull { it.id == target.id && it.outgoing == target.outgoing }
             ?: return@LaunchedEffect
         val first = albums[original.outgoing to original.attachment?.album]?.firstOrNull() ?: original
+        anchored = false
         list.scrollToItem(shown.indexOf(first) + 1)
         lastId = shown.lastOrNull()?.id
         highlighted = first.chatKey()
@@ -432,17 +440,31 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
         }
     }
     var newMessages by remember { mutableIntStateOf(0) }
-    LaunchedEffect(list) {
-        snapshotFlow { list.canScrollForward }.collect { if (!it) newMessages = 0 }
+    val dragging by list.interactionSource.collectIsDraggedAsState()
+    val latestDragging by rememberUpdatedState(dragging)
+    val tolerance = with(LocalDensity.current) { 48.dp.roundToPx() }
+    LaunchedEffect(list, tolerance) {
+        snapshotFlow {
+            val info = list.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()
+            Triple(info.totalItemsCount, info.viewportEndOffset, last?.let { it.index to (it.offset + it.size) })
+        }.collect { (count, end, last) ->
+            val near = last != null && chatNearBottom(count, last.first, last.second, end, tolerance)
+            if (latestDragging || list.isScrollInProgress && !anchored) anchored = near
+            if (!list.canScrollForward) { anchored = true; newMessages = 0 }
+            if (anchored && !latestDragging && !list.isScrollInProgress && count > 0 && list.canScrollForward)
+                list.scrollToItem(count - 1)
+        }
     }
     LaunchedEffect(shown.lastOrNull()?.id, searching) {
         if (searching || shown.isEmpty() || jumpTarget != null) return@LaunchedEffect
         val newLast = shown.last()
-        val keepAtBottom = lastId == null || !list.canScrollForward || newLast.outgoing
+        val keepAtBottom = lastId == null || anchored
         if (lastId == null) {
             val firstUnread = shown.indexOfFirst { it.call == null && !it.outgoing && !it.seen }
-            list.scrollToItem(if (firstUnread < 0) shown.lastIndex + 1 else firstUnread + 1)
-        } else if (keepAtBottom) { list.scrollToItem(shown.lastIndex + 1); newMessages = 0 }
+            anchored = firstUnread < 0
+            list.scrollToItem(if (firstUnread < 0) shown.size + 1 else firstUnread + 1)
+        } else if (keepAtBottom) { list.scrollToItem(shown.size + 1); newMessages = 0 }
         else {
             val previous = shown.indexOfFirst { it.id == lastId }
             if (previous >= 0) newMessages += shown.drop(previous + 1).count { !it.outgoing && it.call == null }
@@ -626,12 +648,13 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                     }
                 }
             }
+            item(key = "chat-bottom-anchor") { Spacer(Modifier.height(1.dp)) }
         }
         if (!searching && list.canScrollForward && selection.isEmpty()) {
             BadgedBox(modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 9.dp),
                 badge = { if (newMessages > 0) Badge { Text(if (newMessages > 99) "99+" else newMessages.toString()) } }) {
                 SmallFloatingActionButton(
-                    onClick = { scope.launch { list.animateScrollToItem(shown.size); newMessages = 0 } },
+                    onClick = { scope.launch { anchored = true; list.scrollToItem(shown.size + 1); newMessages = 0 } },
                     shape = CircleShape,
                     containerColor = MaterialTheme.colorScheme.surfaceVariant,
                 ) {
@@ -674,7 +697,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                 scope.launch {
                     try {
                         val target = editing
-                        val sent = if (target == null) pairing.sendMessage(text, reply)
+                        val sent = if (target == null) pairing.sendMessage(text, reply, callSession)
                             else pairing.messageAction(target, ChatAction.EDIT, text)
                         if (sent) {
                             if (draft == text) draft = ""
@@ -1046,6 +1069,6 @@ private fun ChatAlbum(pairing: TogetherPairing, items: List<PairedMessage>, outg
         }
     }
     if (current >= 0) {
-        ChatMediaViewer(pairing, items[current], album = items, initialIndex = current) { current = -1 }
+        ChatGroupedMediaViewer(pairing, items) { current = -1 }
     }
 }

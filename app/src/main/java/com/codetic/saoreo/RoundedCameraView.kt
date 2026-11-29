@@ -46,7 +46,7 @@ internal class RoundedCameraView(context: Context, eglContext: EglBase.Context, 
     override fun onFrame(frame: VideoFrame) {
         lastFrame = android.os.SystemClock.elapsedRealtime()
         val aspect = frame.rotatedWidth.toFloat() / frame.rotatedHeight.coerceAtLeast(1)
-        if (aspect != sourceAspect) {
+        if (kotlin.math.abs(aspect - sourceAspect) > .015f) {
             sourceAspect = aspect
             post(::updateLayout)
         }
@@ -79,12 +79,9 @@ internal class RoundedCameraView(context: Context, eglContext: EglBase.Context, 
 
     private fun updateLayout() {
         if (released || width == 0 || height == 0) return
-        val viewportAspect = width.toFloat() / height
-        val frameAspect = sourceAspect.takeIf { it > 0f } ?: viewportAspect
-        renderer.setLayoutAspectRatio(if (fill) viewportAspect else frameAspect)
-        val scaleX = if (fill) 1f else minOf(1f, frameAspect / viewportAspect)
-        val scaleY = if (fill) 1f else minOf(1f, viewportAspect / frameAspect)
-        setTransform(Matrix().apply { setScale(scaleX, scaleY, width / 2f, height / 2f) })
+        val geometry = callViewport(width, height, sourceAspect, fill)
+        renderer.setLayoutAspectRatio(geometry.renderAspect)
+        setTransform(Matrix().apply { setScale(geometry.scaleX, geometry.scaleY, width / 2f, height / 2f) })
     }
 
     fun release() {

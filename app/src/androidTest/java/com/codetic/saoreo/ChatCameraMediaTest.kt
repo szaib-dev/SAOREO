@@ -75,6 +75,8 @@ class ChatCameraMediaTest {
             assertTrue(resolver.openAssetFileDescriptor(photo, "r")!!.use { it.length } > 0)
 
             picked.set(emptyList())
+            compose.onNodeWithText("Video").performClick()
+            waitForAction("Record video")
             val recordCenter = compose.onNodeWithContentDescription("Record video").fetchSemanticsNode().boundsInRoot.center
             compose.onNodeWithContentDescription("Record video").performClick()
             waitForAction("Stop recording")
@@ -100,13 +102,14 @@ class ChatCameraMediaTest {
             compose.onNodeWithContentDescription("Media options").performClick()
             compose.onNodeWithText("Remove attachment").assertIsDisplayed()
 
+            val autoPlayed = java.util.concurrent.atomic.AtomicBoolean(false)
             compose.activityRule.scenario.onActivity { activity ->
-                activity.setContent { MaterialTheme { ChatViewerVideo(clip, true, {}, {}) } }
+                activity.setContent { MaterialTheme { ChatViewerVideo(clip, true, {}, {},
+                    onPlayingChanged = { if (it) autoPlayed.set(true) }) } }
             }
-            compose.onNodeWithContentDescription("Play video").assertIsDisplayed().performClick()
-            waitForAction("Pause video")
+            compose.waitUntil(12_000) { autoPlayed.get() }
             compose.onNodeWithContentDescription("Stop video").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Pause video").performClick()
+            waitForAction("Play video")
             compose.onNodeWithContentDescription("Play video").assertIsDisplayed()
         } finally {
             compose.activityRule.scenario.onActivity { it.setContent {} }

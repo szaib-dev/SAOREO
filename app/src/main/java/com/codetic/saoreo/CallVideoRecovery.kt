@@ -50,7 +50,7 @@ internal class CallDiagnosticJournal(private val limit: Int = 80) {
     fun record(elapsed: Long, event: String, details: String = "") {
         require(event.matches(Regex("[A-Z0-9_]{1,48}")))
         if (events.size >= limit) events.removeFirstOrNull()
-        events.addLast("${elapsed / 1000}s $event ${details.take(300)}".trimEnd())
+        events.addLast("${elapsed}ms $event ${details.take(300)}".trimEnd())
     }
     fun recent(): String = events.joinToString("\n")
     fun clear() = events.clear()

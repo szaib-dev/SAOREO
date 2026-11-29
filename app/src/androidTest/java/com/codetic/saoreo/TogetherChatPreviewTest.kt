@@ -30,6 +30,7 @@ class TogetherChatPreviewTest {
         compose.runOnIdle { room.value = room.value.copy(chat = listOf(old, first, sent, second), incomingChat = second) }
         compose.onNodeWithText(first.text).assertExists()
         compose.onNodeWithText(second.text).assertExists()
+        compose.onNodeWithText("Partner").assertDoesNotExist()
         compose.onNodeWithText(sent.text).assertDoesNotExist()
         compose.onNodeWithText(old.text).assertDoesNotExist()
         compose.runOnIdle { chatOpen.value = true }

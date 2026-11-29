@@ -53,12 +53,29 @@ internal fun TogetherChatPreviewStack(messages: List<TogetherChat>, modifier: Mo
                 border = BorderStroke(1.dp, Color.White.copy(alpha = .16f)),
             ) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
-                    Text(message.name, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(message.text, style = MaterialTheme.typography.bodyMedium,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
     }
+}
+
+/** Only messages observed after this call started, never the existing history. */
+@Composable
+internal fun rememberPairedCallPreviews(messages: List<PairedMessage>, callId: String?, enabled: Boolean): List<TogetherChat> {
+    var seen by remember(callId) { mutableStateOf(messages.map { it.id }.toSet()) }
+    var newestTime by remember(callId) { mutableLongStateOf(messages.maxOfOrNull { it.time } ?: 0L) }
+    var preview by remember(callId) { mutableStateOf<TogetherChat?>(null) }
+    LaunchedEffect(messages, callId, enabled) {
+        val incoming = messages.lastOrNull { !it.outgoing && !it.deleted && it.id !in seen && it.time >= newestTime }
+        newestTime = maxOf(newestTime, messages.maxOfOrNull { it.time } ?: 0L)
+        seen = messages.map { it.id }.toSet()
+        if (callId == null || !enabled) preview = null
+        else if (incoming != null) preview = TogetherChat(incoming.id, "", "", incoming.body, incoming.time)
+    }
+    LaunchedEffect(preview?.id) {
+        if (preview != null) { delay(PreviewDurationMs); preview = null }
+    }
+    return if (enabled) listOfNotNull(preview) else emptyList()
 }

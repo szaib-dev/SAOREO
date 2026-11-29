@@ -104,8 +104,16 @@ internal fun PremiumSwipeAnswer(icon: Int, modifier: Modifier = Modifier, answer
     var accepted by remember { mutableStateOf(false) }
     var crossed by remember { mutableStateOf(false) }
     val offset by animateFloatAsState(drag, if (dragging) snap() else spring(stiffness = Spring.StiffnessMediumLow), label = "answer handle")
-    val arrows = rememberInfiniteTransition(label = "swipe arrows")
-    val alpha by arrows.animateFloat(.35f, 1f, infiniteRepeatable(tween(850), RepeatMode.Reverse), label = "arrow alpha")
+    val hint = remember { Animatable(0f) }
+    LaunchedEffect(dragging, accepted) {
+        hint.snapTo(0f)
+        if (!dragging && !accepted) while (true) {
+            delay(2700)
+            hint.animateTo(1f, tween(350))
+            hint.animateTo(0f, tween(350))
+        }
+    }
+    val alpha = .45f + hint.value * .55f
     Box(modifier.testTag("audio-answer-gesture").width(88.dp).height(210.dp).clip(RoundedCornerShape(48.dp))
         .background(Brush.verticalGradient(listOf(accent.copy(alpha = .12f), Color.White.copy(alpha = .045f))))
         .border(1.dp, accent.copy(alpha = .20f), RoundedCornerShape(48.dp))
@@ -133,7 +141,7 @@ internal fun PremiumSwipeAnswer(icon: Int, modifier: Modifier = Modifier, answer
         }.semantics { onClick(label = "Answer call") { if (!accepted) accepted = latestAnswer(); accepted } },
         contentAlignment = Alignment.BottomCenter) {
         Column(Modifier.align(Alignment.TopCenter).padding(top = 21.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Canvas(Modifier.size(32.dp, 40.dp)) {
+            Canvas(Modifier.offset(y = (-5 * hint.value).dp).size(32.dp, 40.dp)) {
                 for (i in 0..1) {
                     val y = size.height * (.25f + i * .43f)
                     drawLine(accent.copy(alpha = alpha * (if (i == 0) .95f else .65f)), Offset(size.width * .15f, y + 8.dp.toPx()), Offset(size.width * .5f, y), 3.dp.toPx(), StrokeCap.Round)
@@ -201,12 +209,13 @@ internal fun PremiumConnectedAudio(calling: TogetherCallState, call: TogetherCal
             when (panel) {
                 "audio" -> TogetherCallAudioPanel(calling, call, { panel = "options" })
                 "video" -> TogetherCallVideoPanel(calling, call, { panel = "options" })
+                "diagnostics" -> TogetherCallDiagnosticsPanel(call, { panel = "options" })
                 else -> {
-                    TextButton({ panel = null; toggleChat() }, Modifier.fillMaxWidth()) { Text("Message") }
                     TogetherCallOptionsPanel(calling, false, calling.camera || calling.sharing, {},
                         showAudio = { panel = "audio" }, showVideo = { panel = "video" }, openStream = { panel = null; openStream() },
                         shareScreen = { panel = null; shareScreen() }, toggleTorch = { call.torch(!calling.torch) },
-                        toggleRemote = { call.muteRemote(!calling.remoteMuted) }, hideControls = { panel = null; controlsHidden = true })
+                        toggleRemote = { call.muteRemote(!calling.remoteMuted) }, hideControls = { panel = null; controlsHidden = true },
+                        audioOnly = true, openMessage = { panel = null; toggleChat() }, showDiagnostics = { panel = "diagnostics" })
                 }
             }
         }

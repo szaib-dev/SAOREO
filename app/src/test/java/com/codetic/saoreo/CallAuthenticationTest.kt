@@ -16,12 +16,15 @@ class CallAuthenticationTest {
         val secret = callPairingKey(newCallPairingSecret())
         val a = CallAuthentication(keys(), "room:call:audio", "a", "b", secret)
         val b = CallAuthentication(keys(), "room:call:audio", "b", "a", secret)
+        assertNull(a.chatSessionIdentifier())
         assertTrue(a.receiveHello(b.hello))
         assertTrue(b.receiveHello(a.hello))
         a.confirm(); b.confirm()
         assertTrue(a.receiveApproval(b.approval()!!))
         assertTrue(b.receiveApproval(a.approval()!!))
         assertTrue(a.ready && b.ready)
+        assertEquals(a.chatSessionIdentifier(), b.chatSessionIdentifier())
+        assertTrue(validCallChatSession(requireNotNull(a.chatSessionIdentifier())))
     }
 
     @Test fun bothDevicesMustApproveBeforeSdpCanPass() {

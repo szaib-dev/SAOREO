@@ -77,6 +77,13 @@ internal class CallAuthentication(private val keys: KeyPair, private val room: S
     private var signalSequence = 0L
     private var lastAccepted = 0L
     val ready get() = localVerified && remoteVerified
+    /** Stable across ICE renegotiation, unique across new authenticated call handshakes. */
+    fun chatSessionIdentifier(): String? {
+        val participant = remote ?: return null
+        if (!ready) return null
+        val challenges = listOf(nonce, participant.nonce).sorted()
+        return hash(message("chat-session", room, challenges[0], challenges[1])).joinToString("") { "%02x".format(it) }
+    }
     val remoteFingerprint get() = remote?.let { encode(hash(it.key.encoded)) } ?: error("Missing call identity")
 
     val hello: JSONObject by lazy {

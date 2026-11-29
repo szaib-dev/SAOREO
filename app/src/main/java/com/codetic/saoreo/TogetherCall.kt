@@ -28,7 +28,8 @@ internal data class TogetherCallState(val active: Boolean = false, val mic: Bool
     val retryAvailable: Boolean = false, val connectedAtMs: Long = 0L,
     val qualityMode: CallQualityMode = CallQualityMode.SMART, val mediaWarning: String? = null,
     val outputDeviceId: Int? = null, val inputDeviceId: Int? = null, val audioDeviceRevision: Int = 0,
-    val videoUpgraded: Boolean = false, val videoUpgrade: VideoUpgrade? = null, val videoRenderRevision: Int = 0)
+    val videoUpgraded: Boolean = false, val videoUpgrade: VideoUpgrade? = null, val videoRenderRevision: Int = 0,
+    val chatSessionId: String? = null)
 
 /** One peer connection per private room; signaling travels through the authenticated room socket. */
 internal class TogetherCall(private val context: Context, private val session: TogetherSession, private val forceRelay: Boolean = false,
@@ -43,6 +44,10 @@ internal class TogetherCall(private val context: Context, private val session: T
     private val diagnosticsState = MutableStateFlow<String?>(context.getSharedPreferences("saoreo_call_diagnostics", Context.MODE_PRIVATE).getString("recent", null))
     val videoDiagnostics = diagnosticsState.asStateFlow()
     val state = mutable.asStateFlow()
+    internal fun activeChatSession(): String? {
+        val room = session.state.value
+        return mutable.value.chatSessionId?.takeIf { mutable.value.active && room.pairKind != null }
+    }
     val egl: EglBase = EglBase.create()
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val proximityLock = context.getSystemService(PowerManager::class.java).let { power ->
@@ -164,6 +169,9 @@ internal class TogetherCall(private val context: Context, private val session: T
     private val journal = CallDiagnosticJournal()
     private val diagnosticPrefs = context.getSharedPreferences("saoreo_call_diagnostics", Context.MODE_PRIVATE)
     private var diagnosticStart = SystemClock.elapsedRealtime()
+    private var acceptedAt = 0L
+    private var firstAudioObserved = false
+    internal fun markLocalAcceptance() { acceptedAt = SystemClock.elapsedRealtime() }
     private var lastQualityEvent = ""
     private var cameraRequested = false
     private var cameraAttempts = 0
@@ -177,7 +185,14 @@ internal class TogetherCall(private val context: Context, private val session: T
     private var remoteVideoSending: Boolean? = null
     private var lastVideoHealth: Boolean? = null
     private var lastRefresh = -30_000L
-    private val remoteFrameSink = VideoSink { lastRemoteFrame = SystemClock.elapsedRealtime() }
+    @Volatile private var remoteFirstFrame = false
+    private val remoteFrameSink = VideoSink {
+        lastRemoteFrame = SystemClock.elapsedRealtime()
+        if (!remoteFirstFrame) {
+            remoteFirstFrame = true
+            main.post { if (mutable.value.active) record("FIRST_REMOTE_VIDEO_FRAME") }
+        }
+    }
     private fun record(event: String, details: String = "") {
         journal.record(SystemClock.elapsedRealtime() - diagnosticStart, event, details)
         diagnosticPrefs.edit().putString("recent", journal.recent()).apply()
@@ -298,6 +313,13 @@ internal class TogetherCall(private val context: Context, private val session: T
             pc.getStats { report -> main.post {
                 if (run != peerGeneration || closed) return@post
                 val stats = statsSampler.read(report)
+                if (!firstAudioObserved && report.statsMap.values.any {
+                    it.type == "inbound-rtp" && (it.members["kind"] ?: it.members["mediaType"]) == "audio" &&
+                        ((it.members["packetsReceived"] as? Number)?.toLong() ?: 0L) > 0L
+                }) {
+                    firstAudioObserved = true
+                    record("FIRST_AUDIO_RTP_OBSERVED")
+                }
                 if (!negotiating && mediaConnected() && recovering) connected()
                 if (mutable.value.camera && screenTrack == null && mediaConnected()) {
                     capturedSize?.let { (width, height) ->
@@ -355,7 +377,7 @@ internal class TogetherCall(private val context: Context, private val session: T
                 }
                 diagnosticsState.value = "Camera capture: $capture\nOutgoing profile: $profileLabel\n${stats.diagnostic}\n\nRecent events:\n${journal.recent()}"
             } }
-            main.postDelayed(this, 2000)
+            main.postDelayed(this, if (!firstAudioObserved && !wasConnected) 300 else 2000)
         }
     }
     private var peerGeneration = 0
@@ -426,10 +448,16 @@ internal class TogetherCall(private val context: Context, private val session: T
         journal.clear()
         lastQualityEvent = ""
         record("CALL_STARTED")
+        if (acceptedAt > 0) record("LOCAL_ACCEPT_TO_START", "ms=${diagnosticStart-acceptedAt}")
+        acceptedAt = 0L
+        firstAudioObserved = false
+        if (session.attachTime > 0) record("ROOM_ATTACH_TO_START", "ms=${diagnosticStart-session.attachTime}")
+        if (session.socketOpenTime > 0) record("ROOM_SOCKET_OPEN", "ms=${session.socketOpenTime-session.attachTime}")
+        if (session.roomReadyTime > 0) record("ROOM_STATE_READY", "ms=${session.roomReadyTime-session.attachTime}")
+        remoteFirstFrame = false
         main.post(cameraWatch)
         audioTrack.setEnabled(microphoneEnabled)
         if (speaker) selectedOutput = devices().firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }?.id
-        if (camera) camera(true)
         if (!monitoringNetwork) {
             checkedNetwork = connectivity.activeNetwork
             monitoringNetwork = runCatching { connectivity.registerDefaultNetworkCallback(networkCallback) }.isSuccess
@@ -437,6 +465,8 @@ internal class TogetherCall(private val context: Context, private val session: T
         announce()
         members(session.state.value)
         routeAudio()
+        // Identity verification and signaling can progress before a slow camera opens.
+        if (camera) camera(true)
     }
     private var inBackground = false
     fun background(enabled: Boolean) {
@@ -490,7 +520,7 @@ internal class TogetherCall(private val context: Context, private val session: T
                 lateinit var capture: TorchCamera2Capturer
                 capture = TorchCamera2Capturer(context, name, object : CameraVideoCapturer.CameraEventsHandler {
                     override fun onFirstFrameAvailable() {
-                        main.post { if (capturer === capture && !closed) updateStandaloneTorch() }
+                        main.post { if (capturer === capture && !closed) { record("CAMERA_FIRST_FRAME"); updateStandaloneTorch() } }
                     }
                     override fun onCameraOpening(cameraName: String) = Unit
                     override fun onCameraError(errorDescription: String) {
@@ -695,6 +725,8 @@ internal class TogetherCall(private val context: Context, private val session: T
         val me = room.members.firstOrNull { it.id == room.member }
         val other = room.members.firstOrNull { it.id != room.member }
         if (!room.connected || !mutable.value.active) return
+        if (session.roomReadyTime > 0 && !signalingOnline && peer == null)
+            record("ROOM_CONNECTED", "attachMs=${session.roomReadyTime-session.attachTime}")
         if (me?.call == false) {
             announce()
             return
@@ -754,10 +786,16 @@ internal class TogetherCall(private val context: Context, private val session: T
             authenticatingPeer = other.id
             authenticatingRoomSecret = roomSecret
             authenticationStarted = android.os.SystemClock.elapsedRealtime()
+            record("IDENTITY_HANDSHAKE_STARTED")
             mutable.value = mutable.value.copy(connection = "Verifying call identity")
             retryAuthentication.run()
         }
         if (authentication?.ready != true) return
+        if (mutable.value.chatSessionId == null) {
+            val chatId = room.pairedCallId?.takeIf(::validCallChatSession) ?: authentication?.chatSessionIdentifier()
+            mutable.value = mutable.value.copy(chatSessionId = chatId)
+        }
+        if (peer == null) record("IDENTITY_VERIFIED", "ms=${SystemClock.elapsedRealtime()-authenticationStarted}")
         val signalingRestored = !signalingOnline
         if (remoteId != other.id || peer == null) {
             createPeer(other.id, me?.ordinal == 0)
@@ -775,6 +813,7 @@ internal class TogetherCall(private val context: Context, private val session: T
     }
 
     private fun createPeer(id: String, initiatesOffers: Boolean) {
+        record("PEER_INITIALIZING")
         disposePeer()
         remoteId = id
         offerer = initiatesOffers
@@ -1078,6 +1117,7 @@ internal class TogetherCall(private val context: Context, private val session: T
     }
 
     private fun localDescription(description: SessionDescription) {
+        record("LOCAL_SDP_CREATED", "type=${description.type.name}")
         if (!secureFingerprint.containsMatchIn(description.description)) {
             stop()
             reportError("The call cannot negotiate a SHA-256 media fingerprint.")
@@ -1267,7 +1307,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         }
         checkedNetwork = null
         if (notifyPartner && mutable.value.active) sendAuthenticated(JSONObject().put("type", "hangup"))
-        mutable.value = mutable.value.copy(active = false, videoUpgraded = false)
+        mutable.value = mutable.value.copy(active = false, videoUpgraded = false, chatSessionId = null)
         updateProximity()
         showAudioActivity(false)
         muteRemote(false)

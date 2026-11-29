@@ -25,6 +25,27 @@ class PairedChatPersistenceTest {
     private fun newChat() = PairedChat(context, databaseName) { _, sender, scope -> testKey(sender, scope) }
     private fun testKey(sender: String, scope: String) = MessageDigest.getInstance("SHA-256").digest("$sender/$scope".encodeToByteArray())
 
+    @Test fun callSessionPersistsAcrossRepositoryReopenWithoutRemovingMainHistory() = runBlocking {
+        val session = "a".repeat(16)
+        val first = newChat()
+        try {
+            first.activate(peer)
+            assertTrue(first.enqueue(peer, "normal"))
+            assertTrue(first.enqueue(peer, "during call", callSession = session))
+            assertEquals(listOf("normal", "during call"), first.messages.value.map { it.body })
+            val reopened = newChat()
+            reopened.activate(peer)
+            assertEquals(listOf("during call"), reopened.callMessages(session).map { it.body })
+            assertTrue(reopened.callMessages("b".repeat(16)).isEmpty())
+            assertEquals(2, reopened.messages.value.size)
+            reopened.activate(null)
+        } finally {
+            first.activate(null)
+            context.deleteDatabase(databaseName)
+        }
+        Unit
+    }
+
     @Test fun cancelledUploadStopsBeforeNextPartAndCanResume() = runBlocking {
         val input = File.createTempFile("paired-cancel", ".bin", context.cacheDir).apply { writeBytes(ByteArray(80_000)) }
         val chat = newChat()

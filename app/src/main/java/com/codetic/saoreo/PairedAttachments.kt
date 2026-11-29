@@ -153,7 +153,7 @@ internal class PairedAttachments(private val context: Context) {
                 mime.startsWith("video/") -> MediaMetadataRetriever().use {
                     it.setDataSource(context, uri)
                     val duration = it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                    val preview = runCatching { it.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 320) }.getOrNull()
+                    val preview = firstVideoThumbnail(it, 320)
                     preview?.let(::encodePreview) to duration
                 }
                 mime.startsWith("image/") && uri.scheme == "content" -> {

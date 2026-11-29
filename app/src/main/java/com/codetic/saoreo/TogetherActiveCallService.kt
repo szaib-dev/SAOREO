@@ -72,6 +72,7 @@ class TogetherActiveCallService : Service() {
     companion object {
         private val callInProgress = kotlinx.coroutines.flow.MutableStateFlow(false)
         internal val inCall: kotlinx.coroutines.flow.StateFlow<Boolean> = callInProgress
+        internal fun activeChatSession(): String? = owner?.activeChatSession()
         private var owner: TogetherCall? = null
             set(value) {
                 field = value

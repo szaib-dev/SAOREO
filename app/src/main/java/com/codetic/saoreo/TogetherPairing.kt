@@ -294,9 +294,9 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             nameToShow, unread)
     }
 
-    suspend fun sendMessage(text: String, reply: ChatReference? = null): Boolean {
+    suspend fun sendMessage(text: String, reply: ChatReference? = null, callSession: String? = null): Boolean {
         val peer = chatPeer ?: return false
-        return chat.enqueue(peer, text.trim(), reply).also {
+        return chat.enqueue(peer, text.trim(), reply, callSession ?: TogetherActiveCallService.activeChatSession()).also {
             if (it) {
                 TogetherMessagingService.scheduleChatSync(application)
                 requestChatSync()
@@ -342,10 +342,11 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     }
 
     suspend fun sendAttachment(uri: Uri, voiceDuration: Long = 0, waveform: List<Int> = emptyList(),
-        reply: ChatReference? = null, caption: String = "", album: String? = null): Boolean {
+        reply: ChatReference? = null, caption: String = "", album: String? = null, callSession: String? = null): Boolean {
         val peer = chatPeer ?: return false
         val endpoint = server ?: return false
-        return chat.enqueueAttachment(peer, uri, voiceDuration, waveform, reply, caption, album).also {
+        return chat.enqueueAttachment(peer, uri, voiceDuration, waveform, reply, caption, album,
+            callSession ?: TogetherActiveCallService.activeChatSession()).also {
             if (it) {
                 TogetherMessagingService.scheduleChatSync(application)
                 requestMediaSync(endpoint, peer)

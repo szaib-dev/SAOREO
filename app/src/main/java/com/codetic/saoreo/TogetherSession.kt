@@ -47,6 +47,9 @@ internal val TogetherState.canStartPlayback: Boolean
 internal class TogetherSession(application: Application) : AndroidViewModel(application) {
     private val ownedCall = lazy { TogetherCall(application, this) }
     val callController get() = ownedCall.value
+    internal var attachTime = 0L; private set
+    internal var socketOpenTime = 0L; private set
+    internal var roomReadyTime = 0L; private set
     val games = TogetherGames(application) { type, fields -> send(type, fields) }
     private val mutable = MutableStateFlow(TogetherState())
     val state = mutable.asStateFlow()
@@ -167,6 +170,9 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
         ?.let { JSONObject().put("room", it.room).put("roomToken", token) }
 
     private fun attach(base: String, ticket: JSONObject, kind: PairKind?, callId: String? = null) {
+        attachTime = SystemClock.elapsedRealtime()
+        socketOpenTime = 0L
+        roomReadyTime = 0L
         latencyAverage = null
         endpoint = base
         token = ticket.getString("token")
@@ -190,6 +196,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                 viewModelScope.launch {
                     if (run != generation || leaving) { webSocket.close(1000, null); return@launch }
                     seq = 0
+                    if (socketOpenTime == 0L) socketOpenTime = SystemClock.elapsedRealtime()
                     lastPong = SystemClock.elapsedRealtime()
                     val hello = JSONObject().put("room", mutable.value.room).put("token", token).put("protocol", 3).put("games", 1)
                     if (callOnReconnect?.invoke() == false) hello.put("callActive", false)
@@ -304,6 +311,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                     val old = mutable.value
                     val rev = json.getLong("revision")
                     if (rev < old.revision) return
+                    if (roomReadyTime == 0L) roomReadyTime = SystemClock.elapsedRealtime()
                     if (!clockMeasured) clockOffset = json.getLong("serverTime") - SystemClock.elapsedRealtime()
                     val memberJson = json.getJSONArray("members").objects()
                     val members = memberJson.map { m -> TogetherMember(m.getString("id"), m.getString("name"),

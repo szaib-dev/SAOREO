@@ -454,7 +454,11 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         fullscreen -> true
         else -> tab == "Queue" && (calling.active || room.media != null)
     }
-    val chatPreviews = rememberCallChatPreviews(room, showChatBanner, session::serverNow)
+    val roomPreviews = rememberCallChatPreviews(room, showChatBanner, session::serverNow)
+    val pairedMessages by pairing.chat.messages.collectAsStateWithLifecycle()
+    val pairedPreviews = rememberPairedCallPreviews(pairedMessages, room.room.takeIf { pairedRoom && calling.active },
+        showChatBanner && calling.active)
+    val chatPreviews = if (pairedRoom) pairedPreviews else roomPreviews
     LaunchedEffect(room.chat.lastOrNull()?.id, keyboard, tab) {
         if (tab == "Chat" && (room.chat.isNotEmpty() || keyboard)) {
             delay(150); val count = listState.layoutInfo.totalItemsCount
@@ -485,8 +489,16 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     fun startCall(video: Boolean) {
         pendingCallRoom = session.state.value.room.takeIf { it.isNotEmpty() } ?: return
         pendingCall = if (video) "video" else "voice"
-        permissions.launch(if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA, Manifest.permission.BLUETOOTH_CONNECT)
-            else arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.BLUETOOTH_CONNECT))
+        val needed = if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA, Manifest.permission.BLUETOOTH_CONNECT)
+            else arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.BLUETOOTH_CONNECT)
+        val missing = needed.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) {
+            val camera = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            if (!TogetherActiveCallService.begin(context, call, camera, video && camera,
+                    outgoingAttempt && outgoingMuted, outgoingAttempt && outgoingSpeaker))
+                session.error("Open Together to start the call.")
+            outgoingAttempt = false
+        } else permissions.launch(missing.toTypedArray())
     }
     fun toggleCallCamera() {
         if (calling.camera) call.camera(false)
@@ -494,14 +506,17 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         else {
             pendingCallRoom = session.state.value.room.takeIf { it.isNotEmpty() } ?: return
             pendingCall = "camera"
-            permissions.launch(arrayOf(Manifest.permission.CAMERA))
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                TogetherActiveCallService.updateCamera(context, call)
+                call.camera(true)
+            } else permissions.launch(arrayOf(Manifest.permission.CAMERA))
         }
     }
     var askUpgradeCamera by remember(room.room) { mutableStateOf(false) }
     LaunchedEffect(calling.videoUpgraded) { if (calling.videoUpgraded) askUpgradeCamera = true }
     var startedStandalone by rememberSaveable(room.room) { mutableStateOf(false) }
     LaunchedEffect(room.room, standalone, room.connected) {
-        if ((standalone || room.pairKind == PairKind.WATCH) && room.connected && !startedStandalone && !calling.active) {
+        if ((standalone || room.pairKind == PairKind.WATCH) && room.room.isNotEmpty() && !startedStandalone && !calling.active) {
             startedStandalone = true
             startCall(room.pairKind == PairKind.VIDEO)
         }
@@ -604,7 +619,10 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         TogetherIncomingCall(incoming, paired.partner ?: "Your partner",
             alertActive = { if (paired.visible) pairing.acknowledgeIncomingAlert(incoming.id) },
             message = { incomingChat = true; openConversation() }, photo = partnerPhoto, photoRevision = partnerPhotoRevision) { accepted ->
-            pairing.answer(incoming.id, accepted).also { sent -> if (sent && accepted && incoming.kind == PairKind.AUDIO) acceptedAudioRing = incoming.id }
+            pairing.answer(incoming.id, accepted).also { sent -> if (sent && accepted) {
+                call.markLocalAcceptance()
+                acceptedAudioRing = incoming.id
+            } }
         }
         return
     }
@@ -1067,7 +1085,11 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                 ::toggleCallCamera, Modifier.fillMaxSize(), standaloneKind = if (calling.videoUpgraded && standalone) PairKind.VIDEO else room.pairKind.takeIf { standalone },
                 toggleScreenShare = ::toggleScreenShare,
                 connectionNotice = connectionNotice, chatPreviews = chatPreviews, openStream = ::showStream,
-                pairedChat = if (pairedRoom) ({ PairedChatThread(pairing, Modifier.fillMaxSize(), allowRecording = false) }) else null,
+                pairedChat = if (pairedRoom) ({
+                    val chatId = calling.chatSessionId
+                    if (chatId != null) PairedChatThread(pairing, Modifier.fillMaxSize(), allowRecording = false, callSession = chatId)
+                    else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Connecting secure call chat…") }
+                }) else null,
                 partnerDisplayName = paired.partner, partnerPhoto = partnerPhoto, partnerPhotoRevision = partnerPhotoRevision,
             )
             if (!callView && room.media == null) TogetherChatPreviewStack(chatPreviews,
@@ -1498,7 +1520,7 @@ internal fun CameraTile(name: String, track: VideoTrack?, enabled: Boolean, call
                 val renderer = remember(call, fill, overlay, revision) { SurfaceViewRenderer(context).apply {
                     init(call.egl.eglBaseContext, null)
                     setScalingType(if (fill) RendererCommon.ScalingType.SCALE_ASPECT_FILL else RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-                    setEnableHardwareScaler(true)
+                    setEnableHardwareScaler(false)
                     setZOrderMediaOverlay(overlay)
                 } }
                 key(renderer) {

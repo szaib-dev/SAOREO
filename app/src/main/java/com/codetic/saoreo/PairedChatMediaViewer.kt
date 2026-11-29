@@ -11,6 +11,9 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Share
@@ -47,13 +50,71 @@ import java.time.format.DateTimeFormatter
 internal fun ChatMediaViewer(pairing: TogetherPairing, message: PairedMessage,
     onLoaded: (File) -> Unit = {}, album: List<PairedMessage> = emptyList(), initialIndex: Int = 0,
     close: () -> Unit) {
-    val pages = album.ifEmpty { listOf(message) }
-    val pager = rememberPagerState(initialPage = initialIndex.coerceIn(pages.indices), pageCount = { pages.size })
+    val initial = album.getOrNull(initialIndex) ?: message
+    var pages by remember(initial.id, initial.outgoing) { mutableStateOf<List<PairedMessage>>(emptyList()) }
+    var moreOlder by remember(initial.id, initial.outgoing) { mutableStateOf(true) }
+    var moreNewer by remember(initial.id, initial.outgoing) { mutableStateOf(true) }
+    LaunchedEffect(initial.id, initial.outgoing) {
+        val older = pairing.chat.mediaAround(initial, false)
+        val newer = pairing.chat.mediaAround(initial, true)
+        pages = (older + initial + newer).distinctBy { it.outgoing to it.id }
+        moreOlder = older.size == 40
+        moreNewer = newer.size == 40
+    }
+    if (pages.isEmpty()) {
+        Dialog(onDismissRequest = close) { CircularProgressIndicator() }
+        return
+    }
+    val pager = rememberPagerState(initialPage = pages.indexOfFirst { it.id == initial.id && it.outgoing == initial.outgoing }.coerceAtLeast(0),
+        pageCount = { pages.size })
+    LaunchedEffect(pager.settledPage, pages.size, pager.isScrollInProgress) {
+        if (pager.isScrollInProgress) return@LaunchedEffect
+        if (moreOlder && pager.settledPage < 5) {
+            val older = pairing.chat.mediaAround(pages.first(), false)
+            moreOlder = older.size == 40
+            pages = (older + pages).distinctBy { it.outgoing to it.id }
+        } else if (moreNewer && pager.settledPage >= pages.lastIndex - 5) {
+            val newer = pairing.chat.mediaAround(pages.last(), true)
+            moreNewer = newer.size == 40
+            pages = (pages + newer).distinctBy { it.outgoing to it.id }
+        }
+    }
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
         decorFitsSystemWindows = false, dismissOnClickOutside = false)) {
-        HorizontalPager(pager, Modifier.fillMaxSize().background(Color.Black), beyondViewportPageCount = 1) { index ->
+        HorizontalPager(pager, Modifier.fillMaxSize().background(Color.Black), beyondViewportPageCount = 1,
+            key = { pages[it].outgoing to pages[it].id }) { index ->
             ChatMediaPage(pairing, pages[index], pager.settledPage == index, pager.isScrollInProgress,
                 onLoaded, close)
+        }
+    }
+}
+
+@Composable
+internal fun ChatGroupedMediaViewer(pairing: TogetherPairing, group: List<PairedMessage>, close: () -> Unit) {
+    val state = rememberLazyListState()
+    var opened by remember { mutableStateOf<PairedMessage?>(null) }
+    if (opened != null) {
+        ChatMediaViewer(pairing, requireNotNull(opened)) { opened = null }
+    } else Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
+        decorFitsSystemWindows = false)) {
+        Column(Modifier.fillMaxSize().background(Color.Black).systemBarsPadding()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(close) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", tint = Color.White) }
+                Text("${group.size} media", color = Color.White)
+            }
+            LazyColumn(state = state, contentPadding = PaddingValues(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(group, key = { "${it.outgoing}:${it.id}" }) { entry ->
+                    val item = entry.attachment ?: return@items
+                    val preview = remember(item) { item.previewBitmap() }
+                    val aspect = preview?.let { it.width.toFloat() / it.height } ?: 1f
+                    Box(Modifier.fillMaxWidth().aspectRatio(aspect.coerceIn(.4f, 3f)).clickable { opened = entry },
+                        contentAlignment = Alignment.Center) {
+                        ChatTilePreview(pairing, entry, Modifier.fillMaxSize(), scale = ContentScale.Fit)
+                        if (item.mime.startsWith("video/")) Icon(painterResource(R.drawable.ic_media_play), "Play video",
+                            Modifier.size(36.dp), Color.White)
+                    }
+                }
+            }
         }
     }
 }
@@ -74,6 +135,7 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
     var error by remember(item.id) { mutableStateOf<String?>(null) }
     var attempt by remember(item.id) { mutableIntStateOf(0) }
     var controls by remember(item.id) { mutableStateOf(true) }
+    var playing by remember(item.id) { mutableStateOf(false) }
     var interaction by remember(item.id) { mutableIntStateOf(0) }
     fun showControls() { controls = true; interaction++ }
     fun toggleControls() { if (controls) controls = false else showControls() }
@@ -88,8 +150,8 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
         }
     }
     LaunchedEffect(file, active) { if (active) file?.let(onLoaded) }
-    LaunchedEffect(controls, interaction, file) {
-        if (controls && file != null && video) {
+    LaunchedEffect(controls, interaction, file, playing) {
+        if (controls && file != null && video && playing) {
             delay(4_000)
             controls = false
         }
@@ -101,7 +163,8 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
             val thumbnail = remember(item) { item.previewBitmap() }
             if (source != null && !video) AsyncImage(source, "Photo", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
             else if (source != null && active && !scrolling) {
-                ChatViewerVideo(Uri.fromFile(source), controls, ::showControls, ::toggleControls)
+                ChatViewerVideo(Uri.fromFile(source), controls, ::showControls, ::toggleControls,
+                    onPlayingChanged = { playing = it; if (!it) controls = true })
             } else if (thumbnail != null) androidx.compose.foundation.Image(thumbnail.asImageBitmap(), if (video) "Video" else "Photo",
                 Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
             if (source == null && active && !scrolling) {
@@ -150,15 +213,18 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
 @Composable
 internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, toggleControls: () -> Unit,
     poster: android.graphics.Bitmap? = null, padNavigationBars: Boolean = true,
-    draftPreview: Boolean = false, trimRange: DraftTrimRange? = null, previewSeek: DraftPreviewSeek? = null) {
+    draftPreview: Boolean = false, trimRange: DraftTrimRange? = null, previewSeek: DraftPreviewSeek? = null,
+    onPlayingChanged: (Boolean) -> Unit = {}) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val currentInteract by rememberUpdatedState(interact)
     val currentToggle by rememberUpdatedState(toggleControls)
+    val currentPlayingChanged by rememberUpdatedState(onPlayingChanged)
     val player = remember(uri) {
         ExoPlayer.Builder(context).build().apply {
             setMediaItem(MediaItem.fromUri(uri))
-            playWhenReady = false
+            playWhenReady = !draftPreview
+            repeatMode = Player.REPEAT_MODE_OFF
             prepare()
         }
     }
@@ -169,12 +235,14 @@ internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, 
     var muted by remember(player) { mutableStateOf(false) }
     var scrub by remember(player) { mutableStateOf<Float?>(null) }
     var playbackError by remember(player) { mutableStateOf(false) }
+    var buffering by remember(player) { mutableStateOf(true) }
     var resumeAfterScrub by remember(player) { mutableStateOf(false) }
     val latestRange by rememberUpdatedState(trimRange)
     DisposableEffect(player) {
         val listener = object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
+            override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying; currentPlayingChanged(isPlaying) }
             override fun onRenderedFirstFrame() { frameRendered = true }
+            override fun onPlaybackStateChanged(playbackState: Int) { buffering = playbackState == Player.STATE_BUFFERING }
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) { playbackError = true }
         }
         player.addListener(listener)
@@ -220,7 +288,8 @@ internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, 
             })
         })
         if (playbackError) Text("Couldn’t play this video.", Modifier.align(Alignment.Center), color = Color.White)
-        if ((controls || !playing) && !playbackError) Box(
+        if (buffering && !playbackError) CircularProgressIndicator(Modifier.align(Alignment.Center).size(32.dp), color = Color.White)
+        if ((controls || !playing) && !playbackError && !buffering) Box(
             Modifier.align(Alignment.Center).background(Color.Black.copy(alpha = .52f), CircleShape)) {
             IconButton({
                 if (draftPreview) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)

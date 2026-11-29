@@ -377,7 +377,7 @@ private fun readDraftMediaInfo(context: Context, uri: Uri, video: Boolean): Draf
         MediaMetadataRetriever().use { retriever ->
             retriever.setDataSource(context, uri)
             val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-            val poster = runCatching { retriever.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 640, 640) }.getOrNull()
+            val poster = firstVideoThumbnail(retriever, 640)
             DraftMediaInfo(duration, poster, size)
         }
     }.getOrDefault(DraftMediaInfo(size = size))
@@ -474,7 +474,7 @@ private fun trimChatVideo(context: Context, input: Uri, output: File, start: Lon
 
 @Composable
 internal fun ChatTilePreview(pairing: TogetherPairing, message: PairedMessage, modifier: Modifier, supplied: File? = null,
-    loadOriginal: Boolean = true, description: String? = message.attachment?.name) {
+    loadOriginal: Boolean = true, description: String? = message.attachment?.name, scale: ContentScale = ContentScale.Crop) {
     val item = message.attachment ?: return
     val video = item.mime.startsWith("video/")
     val local by produceState<File?>(null, message.id, supplied) {
@@ -485,18 +485,19 @@ internal fun ChatTilePreview(pairing: TogetherPairing, message: PairedMessage, m
             catch (_: Exception) { }
         }
     }
-    val frame by produceState<Bitmap?>(null, local, video) {
-        value = if (video && local != null) withContext(Dispatchers.IO) {
-            runCatching {
+    val thumbnail = remember(item) { item.previewBitmap() }
+    val cacheKey = "${pairing.conversationId}:${item.id}"
+    val frame by produceState<Bitmap?>(null, local, video, thumbnail, cacheKey) {
+        value = if (video && local != null && thumbnail == null) withContext(Dispatchers.IO) {
+            ChatThumbnailCache.get(cacheKey) ?: runCatching {
                 MediaMetadataRetriever().use {
                     it.setDataSource(local!!.path)
-                    it.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 640, 640)
+                    firstVideoThumbnail(it, 640)
                 }
-            }.getOrNull()
+            }.getOrNull()?.also { ChatThumbnailCache.put(cacheKey, it) }
         } else null
     }
-    val thumbnail = remember(item) { item.previewBitmap() }
-    val image = frame ?: thumbnail
-    if (!video && local != null) AsyncImage(local, description, modifier, contentScale = ContentScale.Crop)
-    else if (image != null) androidx.compose.foundation.Image(image.asImageBitmap(), description, modifier, contentScale = ContentScale.Crop)
+    val image = thumbnail ?: frame
+    if (!video && local != null) AsyncImage(local, description, modifier, contentScale = scale)
+    else if (image != null) androidx.compose.foundation.Image(image.asImageBitmap(), description, modifier, contentScale = scale)
 }

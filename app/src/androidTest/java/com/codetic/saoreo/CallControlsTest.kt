@@ -33,12 +33,11 @@ class CallControlsTest {
             compose.onNodeWithText("Share screen").assertIsDisplayed()
             compose.onNodeWithText("Flashlight").assertIsDisplayed()
             compose.onNodeWithText("Hide self view").assertIsOff().performClick().assertIsOn()
-            compose.onNodeWithText("Audio devices").performClick()
+            compose.onNodeWithText("Audio input").performClick()
             compose.onNodeWithText("Output").assertIsDisplayed()
             compose.onNodeWithText("Microphone").assertIsDisplayed()
             compose.onNodeWithContentDescription("Close audio devices").performClick()
             compose.onNodeWithText("Microphone").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Call options").performClick()
             compose.onNodeWithText("Hide controls").performClick()
             compose.onNodeWithContentDescription("Call options").assertDoesNotExist()
             compose.onRoot().performTouchInput { click(center) }

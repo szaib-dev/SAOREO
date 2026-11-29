@@ -32,6 +32,7 @@ internal data class PairedMessage(
     val attachment: ChatAttachment? = null,
     val reply: ChatReference? = null, val edited: Boolean = false, val deleted: Boolean = false,
     val reactions: List<String> = emptyList(), val ownReaction: String? = null, val seen: Boolean = true, val call: PairedCallEntry? = null, val played: Boolean = false,
+    val callSession: String? = null,
 )
 
 internal data class PairedPhotoChoices(val conversation: String, val partnerPhoto: String?, val myPhoto: String?)
@@ -57,7 +58,7 @@ internal class PairedChat(private val context: Context, private val databaseName
     private val attachments = PairedAttachments(context)
     private val activeUploads = java.util.concurrent.ConcurrentHashMap<Pair<String, String>, java.util.concurrent.atomic.AtomicBoolean>()
     val transferProgress get() = attachments.progress
-    private val database = object : SQLiteOpenHelper(context, databaseName, null, 6) {
+    private val database = object : SQLiteOpenHelper(context, databaseName, null, 7) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("""CREATE TABLE message (
                 conversation TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
@@ -69,6 +70,7 @@ internal class PairedChat(private val context: Context, private val databaseName
             addActions(db)
             addCalls(db)
             addSyncState(db)
+            addCallSession(db)
         }
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
             if (oldVersion < 2) db.execSQL("ALTER TABLE message ADD COLUMN attachment TEXT")
@@ -79,6 +81,11 @@ internal class PairedChat(private val context: Context, private val databaseName
                 db.execSQL("ALTER TABLE paired_call ADD COLUMN silent INTEGER NOT NULL DEFAULT 0")
             }
             if (oldVersion < 6) addSyncState(db)
+            if (oldVersion < 7) addCallSession(db)
+        }
+        private fun addCallSession(db: SQLiteDatabase) {
+            db.execSQL("ALTER TABLE message ADD COLUMN call_session TEXT")
+            db.execSQL("CREATE INDEX chat_call_session ON message(conversation,call_session,time)")
         }
 
         private fun addSyncState(db: SQLiteDatabase) {
@@ -120,6 +127,7 @@ internal class PairedChat(private val context: Context, private val databaseName
 
     suspend fun activate(peer: ChatPeer?) = onDatabase {
         if (peer != active) {
+            ChatThumbnailCache.clear()
             limit = 80
             callLimit = 80
         }
@@ -239,12 +247,12 @@ internal class PairedChat(private val context: Context, private val databaseName
         }
     }
 
-    suspend fun enqueue(peer: ChatPeer, text: String, reply: ChatReference? = null): Boolean = onDatabase {
+    suspend fun enqueue(peer: ChatPeer, text: String, reply: ChatReference? = null, callSession: String? = null): Boolean = onDatabase {
         if (peer != active || text.isBlank() || text.length > 2000) return@onDatabase false
-        insertOutgoing(peer, newId(), text, key(peer, peer.self), null, reply)
+        insertOutgoing(peer, newId(), text, key(peer, peer.self), null, reply, callSession = callSession)
     }
 
-    suspend fun enqueueAttachment(peer: ChatPeer, uri: Uri, duration: Long, waveform: List<Int>, reply: ChatReference? = null, caption: String = "", album: String? = null): Boolean {
+    suspend fun enqueueAttachment(peer: ChatPeer, uri: Uri, duration: Long, waveform: List<Int>, reply: ChatReference? = null, caption: String = "", album: String? = null, callSession: String? = null): Boolean {
         if (!onDatabase { peer == active }) return false
         val id = newId()
         val localKey = withContext(Dispatchers.IO) { key(peer, peer.self) }
@@ -255,7 +263,7 @@ internal class PairedChat(private val context: Context, private val databaseName
             return onDatabase {
                 if (peer != active) return@onDatabase false
                 val descriptor = if (caption.encodeToByteArray().size > 2700) attachment.copy(thumbnail = null) else attachment
-                insertOutgoing(peer, id, if (caption.isNotBlank()) caption else if (attachment.voice) "Voice note" else attachment.name, localKey, descriptor, reply)
+                insertOutgoing(peer, id, if (caption.isNotBlank()) caption else if (attachment.voice) "Voice note" else attachment.name, localKey, descriptor, reply, callSession = callSession)
                     .also { committed = it }
             }
         } finally {
@@ -314,7 +322,7 @@ internal class PairedChat(private val context: Context, private val databaseName
         Triple(media, cache, dbFile.length() + File(dbFile.path + "-wal").length())
     }
 
-    suspend fun clearMediaCache() { attachments.clearCache() }
+    suspend fun clearMediaCache() { ChatThumbnailCache.clear(); attachments.clearCache() }
 
     suspend fun autoDownload(peer: ChatPeer, transfer: suspend (AttachmentRequest) -> String) {
         val recent = onDatabase {
@@ -337,7 +345,7 @@ internal class PairedChat(private val context: Context, private val databaseName
         val recipientKey by lazy { key(peer, peer.partner, "attachment") }
         checkNotNull(context.contentResolver.openOutputStream(uri, "w")).use { file ->
             PairedBackup.write(file, password) { output ->
-                db.rawQuery("""SELECT id,body,outgoing,time,status,attachment,reply,hidden,event,target,target_outgoing,revision,seen
+                db.rawQuery("""SELECT id,body,outgoing,time,status,attachment,reply,hidden,event,target,target_outgoing,revision,seen,call_session
                     FROM message WHERE conversation=? ORDER BY rowid""", arrayOf(peer.conversation)).use { cursor ->
                     while (cursor.moveToNext()) {
                         val row = JSONObject()
@@ -430,6 +438,7 @@ internal class PairedChat(private val context: Context, private val databaseName
                                     put("status", if (event.isNotEmpty() && originalStatus < 0) -1 else storedStatus)
                                     put("attachment", item?.json()?.toString())
                                     put("reply", reference)
+                                    put("call_session", row.optString("call_session").takeIf(::validCallChatSession))
                                     put("hidden", row.optInt("hidden").coerceIn(0, 1))
                                     put("seen", 1)
                                     put("delivered", 1)
@@ -484,6 +493,17 @@ internal class PairedChat(private val context: Context, private val databaseName
         readMessages(peer, maximum, shared = tab)
     }
 
+    suspend fun mediaAround(anchor: PairedMessage, newer: Boolean, maximum: Int = 40): List<PairedMessage> = onDatabase {
+        val peer = active ?: return@onDatabase emptyList()
+        readMessages(peer, maximum.coerceIn(1, 80), shared = SharedChatTab.Media, mediaAnchor = anchor, newer = newer)
+    }
+
+    suspend fun callMessages(session: String): List<PairedMessage> = onDatabase {
+        val peer = active ?: return@onDatabase emptyList()
+        if (!validCallChatSession(session)) return@onDatabase emptyList()
+        readMessages(peer, 1000, callSession = session)
+    }
+
     suspend fun sharedCount(): Long = onDatabase {
         val peer = active ?: return@onDatabase 0L
         val body = """coalesce((SELECT e.body FROM message e WHERE e.conversation=m.conversation
@@ -521,12 +541,14 @@ internal class PairedChat(private val context: Context, private val databaseName
     private fun newId() = UUID.randomUUID().toString().replace("-", "")
 
     private fun insertOutgoing(peer: ChatPeer, id: String, text: String, key: ByteArray, attachment: ChatAttachment?,
-        reply: ChatReference? = null, event: JSONObject? = null): Boolean {
+        reply: ChatReference? = null, event: JSONObject? = null, callSession: String? = null): Boolean {
         val clear = JSONObject().put("id", id).put("text", text)
         attachment?.let { clear.put("attachment", it.json()) }
         val reference = reply?.let { JSONObject().put("id", it.id).put("own", it.outgoing).put("preview", it.preview.take(120)) }
         reference?.let { clear.put("reply", it) }
         event?.let { clear.put("event", it) }
+        val session = callSession?.takeIf(::validCallChatSession)
+        session?.let { clear.put("callSession", it) }
         val envelope = encryptChatEnvelope(key, clear.toString())
         database.writableDatabase.insertOrThrow("message", null, ContentValues().apply {
             put("conversation", peer.conversation)
@@ -538,6 +560,7 @@ internal class PairedChat(private val context: Context, private val databaseName
             put("envelope", envelope)
             put("attachment", attachment?.json()?.toString())
             put("reply", reference?.toString())
+            put("call_session", session)
             if (event != null) putEvent(event, true)
         })
         publish()
@@ -743,6 +766,7 @@ internal class PairedChat(private val context: Context, private val databaseName
             put("body", body)
             put("attachment", attachment?.json()?.toString())
             put("reply", reference?.toString())
+            put("call_session", clear.optString("callSession").takeIf(::validCallChatSession))
             if (event != null) {
                 putEvent(event, false)
                 put("seen", 1)
@@ -822,7 +846,8 @@ internal class PairedChat(private val context: Context, private val databaseName
     }
 
     private fun readMessages(peer: ChatPeer, limit: Int, query: String? = null, shared: SharedChatTab? = null,
-        reference: ChatReference? = null): List<PairedMessage> {
+        reference: ChatReference? = null, callSession: String? = null,
+        mediaAnchor: PairedMessage? = null, newer: Boolean = false): List<PairedMessage> {
         val actions = """SELECT e.body FROM message e WHERE e.conversation=m.conversation AND e.target=m.id
             AND e.target_outgoing=m.outgoing AND e.status>=0"""
         val edit = "($actions AND e.event='edit' AND e.outgoing=m.outgoing ORDER BY e.revision DESC LIMIT 1)"
@@ -839,6 +864,11 @@ internal class PairedChat(private val context: Context, private val databaseName
             null -> ""
         }.let { if (it.isEmpty()) "" else "AND NOT ($deleted) AND ($it)" }
         val target = if (reference == null) "" else "AND m.id=? AND m.outgoing=?"
+        val sessionFilter = if (callSession == null) "" else "AND m.call_session=?"
+        val comparison = if (newer) ">" else "<"
+        val mediaFilter = if (mediaAnchor == null) "" else
+            "AND (m.time $comparison ? OR (m.time=? AND m.rowid $comparison (SELECT rowid FROM message WHERE conversation=m.conversation AND id=? AND outgoing=?)))"
+        val order = if (newer) "ASC" else "DESC"
         val args = buildList {
             add(peer.conversation)
             query?.let(::add)
@@ -846,11 +876,16 @@ internal class PairedChat(private val context: Context, private val databaseName
                 add(reference.id)
                 add(if (reference.outgoing) "1" else "0")
             }
+            callSession?.let(::add)
+            if (mediaAnchor != null) {
+                add(mediaAnchor.time.toString()); add(mediaAnchor.time.toString())
+                add(mediaAnchor.id); add(if (mediaAnchor.outgoing) "1" else "0")
+            }
             add(limit.toString())
         }.toTypedArray()
         return database.readableDatabase.rawQuery("""SELECT m.id,m.body,m.outgoing,m.time,m.status,m.attachment,m.reply,
-            $edit,$deleted,$selfReaction,$peerReaction,m.seen,$played FROM message m WHERE m.conversation=? AND m.hidden=0
-            AND m.event IS NULL $search $category $target ORDER BY m.time DESC,m.rowid DESC LIMIT ?""", args).use { cursor ->
+            $edit,$deleted,$selfReaction,$peerReaction,m.seen,$played,m.call_session FROM message m WHERE m.conversation=? AND m.hidden=0
+            AND m.event IS NULL $search $category $target $sessionFilter $mediaFilter ORDER BY m.time $order,m.rowid $order LIMIT ?""", args).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
                     val outgoing = cursor.getInt(2) == 1
@@ -865,9 +900,9 @@ internal class PairedChat(private val context: Context, private val databaseName
                         outgoing, cursor.getLong(3), cursor.getInt(4),
                         if (deletedMessage) null else cursor.getString(5)?.let { ChatAttachment.parse(JSONObject(it)) },
                         reply.takeUnless { deletedMessage }, revised != null && !deletedMessage, deletedMessage,
-                        if (deletedMessage) emptyList() else listOfNotNull(own, partner), own, cursor.getInt(11) == 1, played = cursor.getInt(12) == 1))
+                        if (deletedMessage) emptyList() else listOfNotNull(own, partner), own, cursor.getInt(11) == 1, played = cursor.getInt(12) == 1, callSession = cursor.getString(13)))
                 }
-            }.asReversed()
+            }.let { if (newer) it else it.asReversed() }
         }
     }
 

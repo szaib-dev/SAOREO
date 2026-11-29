@@ -35,8 +35,9 @@ import java.util.Locale
 private val CallAccent = Color(0xFFC2B1FF)
 private val CallGlass = Color(0xBA211E2A)
 private val CallGlassBorder = Color(0x35E4DCFA)
-private enum class CallPanelContent { OPTIONS, AUDIO, VIDEO }
+private enum class CallPanelContent { OPTIONS, AUDIO, VIDEO, DIAGNOSTICS }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun TogetherCallView(
     room: TogetherState, calling: TogetherCallState, call: TogetherCall, message: String,
@@ -65,11 +66,11 @@ internal fun TogetherCallView(
     var localFocused by rememberSaveable(room.room) { mutableStateOf(false) }
     var panel by remember { mutableStateOf<CallPanelContent?>(null) }
     BackHandler(enabled = panel != null) {
-        panel = if (panel == CallPanelContent.AUDIO || panel == CallPanelContent.VIDEO) CallPanelContent.OPTIONS else null
+        panel = if (panel != CallPanelContent.OPTIONS) CallPanelContent.OPTIONS else null
     }
     var previewX by rememberSaveable(room.room) { mutableFloatStateOf(1f) }
     var previewY by rememberSaveable(room.room) { mutableFloatStateOf(0f) }
-    val localMain = !chatOpen && localFocused && !previewHidden && localVideoOn && peerVideoOn
+    val localMain = localFocused && !previewHidden && localVideoOn && peerVideoOn
     val hasPreview = localVideoOn && !previewHidden
     val showControls = controlsVisible || chatOpen || panel != null
     var touchedAt by remember { mutableLongStateOf(0L) }
@@ -99,8 +100,10 @@ internal fun TogetherCallView(
             val right = insetSides.calculateRightPadding(layoutDirection) + 12.dp
             val top = insetSides.calculateTopPadding() + if (showControls) 76.dp else 12.dp
             val bottom = if (chatOpen) 68.dp else insetSides.calculateBottomPadding() + if (showControls) 84.dp else 12.dp
-            val previewWidth = minOf(if (chatOpen) 78.dp else 108.dp, (maxWidth - left - right).coerceAtLeast(1.dp))
-            val previewHeight = minOf(if (chatOpen) 100.dp else 156.dp, (maxHeight - top - bottom).coerceAtLeast(1.dp))
+            val availablePreviewWidth = (maxWidth - left - right).coerceAtLeast(1.dp)
+            val availablePreviewHeight = (maxHeight - top - bottom).coerceAtLeast(1.dp)
+            val previewWidth = minOf(108.dp, availablePreviewWidth, availablePreviewHeight * (108f / 156f))
+            val previewHeight = previewWidth * (156f / 108f)
             val dragWidth = (maxWidth - left - right - previewWidth).coerceAtLeast(0.dp)
             val dragHeight = (maxHeight - top - bottom - previewHeight).coerceAtLeast(0.dp)
             val density = LocalDensity.current
@@ -118,7 +121,7 @@ internal fun TogetherCallView(
                 if (localMain) localName else peerName,
                 if (localMain) calling.localVideo else calling.remoteVideo,
                 if (localMain) localVideoOn else peerVideoOn, call, localMain && !calling.sharing,
-                Modifier.fillMaxSize(), rounded = false, showLabel = false, overlay = false, clipVideo = chatOpen,
+                Modifier.fillMaxSize(), rounded = false, showLabel = false, overlay = false, clipVideo = true,
             )
             if (calling.remoteBackground) Text("$peerName is using other apps",
                 Modifier.align(Alignment.Center).background(CallGlass, RoundedCornerShape(12.dp)).padding(12.dp),
@@ -182,27 +185,6 @@ internal fun TogetherCallView(
                     .padding(top = 12.dp, bottom = if (chatOpen) 8.dp else 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    val panelModifier = Modifier.widthIn(max = 460.dp).fillMaxWidth()
-                        .padding(horizontal = 12.dp).heightIn(max = panelHeight)
-                    when (panel) {
-                        CallPanelContent.OPTIONS -> TogetherCallOptionsPanel(
-                            calling, previewHidden, localVideoOn, ::hideOrShowPreview,
-                            showAudio = { panel = CallPanelContent.AUDIO },
-                            showVideo = { panel = CallPanelContent.VIDEO },
-                            openStream = { panel = null; openStream() },
-                            shareScreen = { panel = null; toggleScreenShare() },
-                            toggleTorch = { call.torch(!calling.torch) },
-                            toggleRemote = { call.muteRemote(!calling.remoteMuted) },
-                            hideControls = ::toggleControls, modifier = panelModifier,
-                        )
-                        CallPanelContent.AUDIO -> TogetherCallAudioPanel(
-                            calling, call, close = { panel = null }, modifier = panelModifier,
-                        )
-                        CallPanelContent.VIDEO -> TogetherCallVideoPanel(
-                            calling, call, close = { panel = CallPanelContent.OPTIONS }, modifier = panelModifier,
-                        )
-                        null -> Unit
-                    }
                     Row(Modifier.widthIn(max = 440.dp).fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
                         CallAction(if (calling.mic) R.drawable.ic_mic else R.drawable.ic_mic_off,
@@ -244,6 +226,31 @@ internal fun TogetherCallView(
                     shape = RoundedCornerShape(20.dp), maxLines = 2, trailingIcon = {
                         IconButton(send, enabled = room.connected && message.isNotBlank()) { Icon(Icons.AutoMirrored.Outlined.Send, "Send message") }
                     })
+            }
+        }
+    }
+    if (panel != null) ModalBottomSheet(onDismissRequest = { panel = null },
+        containerColor = Color(0xff202229), contentColor = Color.White) {
+        val panelModifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).heightIn(max = 560.dp)
+        CompositionLocalProvider(LocalCallPanelAccent provides MaterialTheme.colorScheme.primary) {
+            when (panel) {
+                CallPanelContent.OPTIONS -> TogetherCallOptionsPanel(
+                    calling, previewHidden, localVideoOn, ::hideOrShowPreview,
+                    showAudio = { panel = CallPanelContent.AUDIO },
+                    showVideo = { panel = CallPanelContent.VIDEO },
+                    openStream = { panel = null; openStream() },
+                    shareScreen = { panel = null; toggleScreenShare() },
+                    toggleTorch = { call.torch(!calling.torch) },
+                    toggleRemote = { call.muteRemote(!calling.remoteMuted) },
+                    hideControls = ::toggleControls, modifier = panelModifier,
+                    audioOnly = standaloneKind == PairKind.AUDIO && !calling.videoUpgraded && !calling.sharing && !calling.remoteSharing,
+                    openMessage = { panel = null; if (!chatOpen) toggleChat() },
+                    showDiagnostics = { panel = CallPanelContent.DIAGNOSTICS },
+                )
+                CallPanelContent.AUDIO -> TogetherCallAudioPanel(calling, call, { panel = CallPanelContent.OPTIONS }, panelModifier)
+                CallPanelContent.VIDEO -> TogetherCallVideoPanel(calling, call, { panel = CallPanelContent.OPTIONS }, panelModifier)
+                CallPanelContent.DIAGNOSTICS -> TogetherCallDiagnosticsPanel(call, { panel = CallPanelContent.OPTIONS }, panelModifier)
+                null -> Unit
             }
         }
     }
