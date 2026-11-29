@@ -15,6 +15,8 @@ class CallSessionTests(unittest.IsolatedAsyncioTestCase):
     post = test_pairing.PairingTests.post
     link = test_pairing.PairingTests.link
     pair = test_pairing.PairingTests.pair
+    socket = test_pairing.PairingTests.socket
+    event = test_pairing.PairingTests.event
 
     async def command(self, device, identifier, operation, **fields):
         return await self.post('call', device, id=identifier, type=operation, **fields)
@@ -36,6 +38,9 @@ class CallSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('accepted', accepted['phase'])
         self.assertNotIn('launch', accepted)
         caller = (await self.command(self.a, attempt, 'status'))[1]['call']
+        repeated_ring = (await self.command(self.a, attempt, 'ring', kind='video'))[1]['call']
+        self.assertEqual((caller['launch']['id'], caller['launch']['ticket']['token']),
+                         (repeated_ring['launch']['id'], repeated_ring['launch']['ticket']['token']))
         callee = (await self.command(self.b, attempt, 'answer', accepted=True, recoverable=True))[1]['call']
         self.assertEqual('attaching', caller['phase'])
         self.assertEqual(409, (await self.command(self.a, attempt, 'progress', stage='attached'))[0])
@@ -70,3 +75,42 @@ class CallSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second, (await self.command(self.a, second, 'ring', kind='audio'))[1]['ring']['id'])
         await self.command(self.a, first, 'cancel')
         self.assertEqual(second, (await self.command(self.b, second, 'status'))[1]['ring']['id'])
+
+    async def test_legacy_answer_does_not_report_a_failed_call_to_recoverable_caller(self):
+        await self.pair()
+        caller, receiver = await self.socket(self.a), await self.socket(self.b)
+        attempt = secrets.token_hex(8)
+        self.assertEqual(200, (await self.command(self.a, attempt, 'ring', kind='audio'))[0])
+        await self.event(receiver, 'pairState', lambda state: (state.get('ring') or {}).get('id') == attempt)
+        await receiver.send_json(dict(type='answer', id=attempt, accepted=True))
+        launch = await self.event(caller, 'pairLaunch')
+        self.assertEqual(attempt, launch['id'])
+        status, result = await self.command(self.a, attempt, 'status')
+        self.assertEqual(200, status)
+        self.assertIsNone(result['call'])
+        self.assertEqual(launch, result['legacyLaunch'])
+        retry_status, retry_outcome = await self.command(self.a, attempt, 'ring', kind='audio')
+        self.assertEqual((200, launch), (retry_status, retry_outcome['legacyLaunch']))
+        self.assertNotIn('legacyLaunch', (await self.command(self.a, secrets.token_hex(8), 'status'))[1])
+        self.assertEqual(403, (await self.command(self.stranger, attempt, 'status'))[0])
+        await caller.close()
+        await receiver.close()
+
+    async def test_recoverable_answer_gets_exact_legacy_video_launch_in_http_reply(self):
+        await self.pair()
+        caller, receiver = await self.socket(self.a), await self.socket(self.b)
+        attempt = secrets.token_hex(8)
+        await caller.send_json(dict(type='ring', id=attempt, kind='video_silent'))
+        await self.event(receiver, 'pairState', lambda state: (state.get('ring') or {}).get('id') == attempt)
+        status, result = await self.command(self.b, attempt, 'answer', accepted=True, recoverable=True)
+        self.assertEqual(200, status)
+        self.assertIsNone(result['call'])
+        launch = result['legacyLaunch']
+        self.assertEqual((attempt, 'video', True), (launch['id'], launch['kind'], launch['incoming']))
+        retry_status, retry_outcome = await self.command(self.b, attempt, 'answer', accepted=True, recoverable=True)
+        self.assertEqual((200, launch), (retry_status, retry_outcome['legacyLaunch']))
+        caller_launch = await self.event(caller, 'pairLaunch')
+        self.assertEqual(attempt, caller_launch['id'])
+        self.assertNotEqual(launch['ticket']['token'], caller_launch['ticket']['token'])
+        await caller.close()
+        await receiver.close()

@@ -690,12 +690,14 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         terminal = self.calls.terminal(device, identifier)
         if terminal:
             return web.json_response(dict(call=terminal))
+        pending = self.pending_launch(device, identifier)
         if op == 'ring':
             current = self.rings.get(device)
             if current and (current.id != identifier or current.sender != device):
                 raise web.HTTPConflict(text='Another call is ringing')
-            await self.command(device, dict(data, id=identifier, recoverable=True))
-        elif op == 'answer' and not call:
+            if not call and not pending:
+                await self.command(device, dict(data, id=identifier, recoverable=True))
+        elif op == 'answer' and not call and not pending:
             await self.command(device, data)
         elif op in ('end', 'cancel', 'fail'):
             if call:
@@ -731,7 +733,17 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         result = self.status(device)
         if not result['call'] or result['call']['id'] != identifier:
             result['call'] = self.calls.terminal(device, identifier)
+        if op in ('ring', 'answer', 'status'):
+            pending = self.pending_launch(device, identifier)
+            if pending:
+                result['legacyLaunch'] = pending
         return web.json_response(result)
+
+    def pending_launch(self, device, identifier):
+        pending = self.launches.get(device)
+        if pending and pending[0] > timestamp() and pending[1]['id'] == identifier:
+            return pending[1]
+        return None
 
     async def prepare_call(self, call):
         try:

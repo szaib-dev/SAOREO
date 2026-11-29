@@ -758,8 +758,15 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                     if (lifecycle.isFinished(item.getString("id"))) return@let null
                     PairRing(item.getString("id"), kind, item.getBoolean("incoming"), SystemClock.elapsedRealtime() + remaining, silent, item.optBoolean("delivered"), item.optLong("started", System.currentTimeMillis()))
                 }
-                if (ring?.incoming == false && ring.id == outgoingCallId && ring.kind == mutable.value.requesting) {
-                    consentPeer()?.let { callConsent.allow(it, ring.id, ring.kind, ring.until + 45_000L) }
+                val pendingOutgoing = outgoingCallId
+                if (ring?.incoming == false && pendingOutgoing != null && ring.kind == mutable.value.requesting) {
+                    if (ring.id != pendingOutgoing) {
+                        outgoingCallId = null
+                        callConsent.clear()
+                        send("cancel", JSONObject().put("id", ring.id))
+                        error("The Together server changed the call ID. Update the backend and try again.")
+                        return
+                    }
                     outgoingCallId = null
                 }
                 if (ring?.incoming == true && ring.kind != PairKind.WATCH && TogetherActiveCallService.inCall.value) {
@@ -840,11 +847,21 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     }
 
     private fun receiveLaunch(endpoint: String, message: JSONObject, recoverable: Boolean) {
-        val kind = PairKind.fromWire(message.getString("kind")) ?: return
-        val id = message.getString("id")
+        if (endpoint != server) return
+        val kind = PairKind.fromWire(message.optString("kind")) ?: return
+        val id = message.optString("id")
         if (lifecycle.isFinished(id) || joinedCallId == id || mutable.value.launch?.id == id) return
         val peerKey = consentPeer() ?: return
-        if (!callConsent.consume(peerKey, id, kind, SystemClock.elapsedRealtime())) return
+        val ticket = message.optJSONObject("ticket")?.takeIf { candidate ->
+            listOf("room", "member", "token", "invite").all { (candidate.opt(it) as? String)?.isNotBlank() == true }
+        } ?: return
+        if (!callConsent.consume(peerKey, id, kind, SystemClock.elapsedRealtime())) {
+            if (id == knownCallId || id == outgoingCallId || id == lastResolvedRing?.id) {
+                error("The call launch could not be verified against your local approval.")
+            }
+            return
+        }
+        if (outgoingCallId == id) outgoingCallId = null
         if (!recoverable && knownCallId == id) {
             callMonitor?.cancel()
             knownCallId = null
@@ -858,12 +875,20 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         }
         val estimatedAcceptanceAt = message.optLong("acceptedAgo", -1).takeIf { it in 0..60_000L }
             ?.let { (SystemClock.elapsedRealtime() - it).coerceAtLeast(1L) }
-        mutable.value = mutable.value.copy(launch = PairLaunch(id, endpoint, kind,
-            message.getJSONObject("ticket"), recoverable, estimatedAcceptanceAt))
+        mutable.value = mutable.value.copy(requesting = null,
+            ring = mutable.value.ring?.takeUnless { it.id == id },
+            launch = PairLaunch(id, endpoint, kind, ticket, recoverable, estimatedAcceptanceAt))
     }
 
     private suspend fun callCommand(endpoint: String, id: String, type: String, fields: JSONObject = JSONObject()) =
         post(endpoint, "call", fields.put("id", id).put("type", type))
+
+    private fun receiveCallReply(endpoint: String, id: String, response: JSONObject) {
+        if (endpoint != server || id != knownCallId || lifecycle.isFinished(id)) return
+        val legacy = response.optJSONObject("legacyLaunch")?.takeIf { it.optString("id") == id }
+        if (legacy != null) receiveLaunch(endpoint, legacy, recoverable = false)
+        else receiveCallState(endpoint, response.optJSONObject("call"))
+    }
 
     private fun identifyCall(id: String, kind: PairKind, phase: CallPhase) {
         knownCallId?.takeIf { it != id && !lifecycle.isFinished(it) }?.let { finishCall(it, "cancel") }
@@ -904,7 +929,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             while (knownCallId == id && server == endpoint && !lifecycle.isFinished(id)) {
                 try {
                     val response = callCommand(endpoint, id, "status")
-                    receiveCallState(endpoint, response.optJSONObject("call"))
+                    receiveCallReply(endpoint, id, response)
                     val phase = lifecycle.current?.phase
                     if (phase != null && phase >= CallPhase.Verifying && phase < CallPhase.Ending) {
                         val stage = localCallProgress
@@ -992,21 +1017,26 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         cancelPending = false
         val attempt = ++requestGeneration
         val id = ByteArray(8).also(random::nextBytes).joinToString("") { "%02x".format(it) }
-        outgoingCallId = id
         mutable.value = mutable.value.copy(requesting = kind, error = null)
         val payload = (room ?: JSONObject()).put("id", id)
             .put("kind", if (silent && kind != PairKind.WATCH) "${kind.wire}_silent" else kind.wire)
         val endpoint = server
         val peer = consentPeer()
-        if (kind != PairKind.WATCH && recoverableCalls && endpoint != null && peer != null) {
+        if (peer == null) {
+            error("The paired device could not be verified. Reconnect to Together and try again.")
+            return
+        }
+        if (kind != PairKind.WATCH && recoverableCalls && endpoint != null) {
             identifyCall(id, kind, CallPhase.Requesting)
+            // identifyCall may terminate a previous attempt and clear its grant.
             callConsent.allow(peer, id, kind, SystemClock.elapsedRealtime() + 92_000L)
             scope.launch {
                 for (retry in 0..2) {
                     if (knownCallId != id || lifecycle.isFinished(id)) return@launch
                     try {
-                        callCommand(endpoint, id, "ring", payload)
-                        monitorCall(endpoint, id, SystemClock.elapsedRealtime() + 90_000L)
+                        receiveCallReply(endpoint, id, callCommand(endpoint, id, "ring", payload))
+                        if (knownCallId == id && !lifecycle.isFinished(id))
+                            monitorCall(endpoint, id, SystemClock.elapsedRealtime() + 90_000L)
                         return@launch
                     } catch (failure: IOException) {
                         if (retry == 2) {
@@ -1018,8 +1048,11 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             }
             return
         }
+        outgoingCallId = id
+        callConsent.allow(peer, id, kind, SystemClock.elapsedRealtime() + 75_000L)
         if (!send("ring", payload)) {
             outgoingCallId = null
+            callConsent.clear()
             mutable.value = mutable.value.copy(requesting = null)
             return
         }
@@ -1049,15 +1082,16 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             }
             scope.launch {
                 for (retry in 0..2) {
-                    if (accepted && !busy && lifecycle.isFinished(id)) return@launch
+                    if (accepted && !busy && (knownCallId != id || lifecycle.isFinished(id))) return@launch
                     try {
-                        receiveCallState(endpoint, callCommand(endpoint, id, "answer",
-                            payload.put("recoverable", true)).optJSONObject("call"))
-                        if (accepted && !busy && !lifecycle.isFinished(id)) {
+                        receiveCallReply(endpoint, id, callCommand(endpoint, id, "answer",
+                            payload.put("recoverable", true)))
+                        if (accepted && !busy && knownCallId == id && !lifecycle.isFinished(id)) {
                             monitorCall(endpoint, id, SystemClock.elapsedRealtime() + 65_000L)
                         }
                         return@launch
                     } catch (failure: IOException) {
+                        if (accepted && !busy && (knownCallId != id || lifecycle.isFinished(id))) return@launch
                         if (retry == 2) {
                             if (knownCallId == id) finishCall(id, "fail")
                             error(failure.message ?: "The call answer could not be delivered.")

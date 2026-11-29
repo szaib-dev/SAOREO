@@ -118,7 +118,8 @@ class CallSessions:
     def terminal(self, device, identifier):
         row = self.db.execute('SELECT conversation,sender,kind,outcome FROM paired_call WHERE id=? AND ended IS NOT NULL',
                               (identifier,)).fetchone()
-        if row and row[0] == self.pairing.conversation(device):
+        # A legacy room records acceptance as a completed invitation, not an ended call.
+        if row and row[0] == self.pairing.conversation(device) and row[3] != 'accepted':
             return dict(id=identifier, phase='ended' if row[3] in ('ended', 'cancelled', 'declined') else 'failed',
                         outcome=row[3], incoming=row[1] != device, kind=row[2].removesuffix('_silent'))
         return None
