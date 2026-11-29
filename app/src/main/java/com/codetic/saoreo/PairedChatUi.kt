@@ -84,6 +84,7 @@ internal fun PartnerChatHeader(
     state: PairState, finish: () -> Unit, audio: () -> Unit, video: () -> Unit,
     settings: () -> Unit, canCall: Boolean, profile: () -> Unit = settings, photo: java.io.File? = null, photoRevision: Int = 0,
     selection: ChatSelectionState? = null,
+    activeCall: TogetherCallState? = null, videoCall: Boolean = false, restoreCall: () -> Unit = {},
 ) {
     val partner = state.partner ?: return
     val colors = MaterialTheme.colorScheme
@@ -109,11 +110,13 @@ internal fun PartnerChatHeader(
                     .border(1.dp, colors.surface, CircleShape))
             }
         }
-        TextButton(profile, Modifier.weight(1f), enabled = !selecting, contentPadding = PaddingValues(horizontal = 7.dp)) {
+        TextButton(if (activeCall != null) restoreCall else profile, Modifier.weight(1f), enabled = !selecting,
+            contentPadding = PaddingValues(horizontal = 7.dp)) {
             Column(Modifier.fillMaxWidth()) {
                 Text(partner, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurface,
                     style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp, letterSpacing = 0.sp))
-                Text(if (state.typing && state.connected) "Typing…" else if (state.online && state.connected) "Online" else "Offline",
+                if (activeCall != null) ActiveChatCallStatus(activeCall, videoCall)
+                else Text(if (state.typing && state.connected) "Typing…" else if (state.online && state.connected) "Online" else "Offline",
                     color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall.copy(
                         fontSize = 12.sp, lineHeight = 14.sp, letterSpacing = 0.sp))
             }
@@ -139,6 +142,24 @@ internal fun PartnerChatHeader(
     }
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+    }
+}
+
+@Composable
+private fun ActiveChatCallStatus(call: TogetherCallState, video: Boolean) {
+    var elapsed by remember(call.connectedAtMs) { mutableLongStateOf(0L) }
+    LaunchedEffect(call.connectedAtMs) {
+        while (call.connectedAtMs > 0L) {
+            elapsed = (android.os.SystemClock.elapsedRealtime() - call.connectedAtMs).coerceAtLeast(0L)
+            kotlinx.coroutines.delay(1000)
+        }
+    }
+    val label = if (video) "Video call" else "Audio call"
+    val timer = if (call.connectedAtMs > 0L) chatMediaDuration(elapsed) else "Connecting"
+    val accent = MaterialTheme.colorScheme.primary
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Icon(painterResource(if (video) R.drawable.ic_camera else R.drawable.ic_call), null, Modifier.size(12.dp), accent)
+        Text("$label · $timer", color = accent, style = MaterialTheme.typography.bodySmall, maxLines = 1)
     }
 }
 
@@ -178,14 +199,15 @@ private fun chatDate(instant: Instant): String {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun PairedChatThread(pairing: TogetherPairing, modifier: Modifier = Modifier, search: Boolean = false, allowRecording: Boolean = true,
-    showCallHistory: (() -> Unit)? = null, headerSelection: ChatSelectionState? = null, callSession: String? = null) {
+    showCallHistory: (() -> Unit)? = null, headerSelection: ChatSelectionState? = null, callSession: String? = null,
+    vanishExitRequest: Int = 0) {
     val theme by pairing.appearance.theme.collectAsStateWithLifecycle()
     PairedConversationTheme(theme) {
         val state by pairing.state.collectAsStateWithLifecycle()
         key(callSession) {
-            if (state.vanishAvailable && !search && callSession == null) {
-                VanishConversation(pairing, modifier, state.vanishSession) { child ->
-                    PairedChatContent(pairing, child, search, allowRecording, showCallHistory, headerSelection, null)
+            if (state.vanishAvailable && callSession == null) {
+                VanishConversation(pairing, modifier, state.vanishSession, vanishExitRequest, !search) { child, boundary ->
+                    PairedChatContent(pairing, child, search, allowRecording, showCallHistory, headerSelection, null, boundary)
                 }
             } else {
                 PairedChatContent(pairing, modifier, search, allowRecording, showCallHistory, headerSelection, callSession)
@@ -197,7 +219,8 @@ internal fun PairedChatThread(pairing: TogetherPairing, modifier: Modifier = Mod
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, search: Boolean, allowRecording: Boolean,
-    showCallHistory: (() -> Unit)?, headerSelection: ChatSelectionState?, callSession: String?) {
+    showCallHistory: (() -> Unit)?, headerSelection: ChatSelectionState?, callSession: String?,
+    vanishBoundary: ((Boolean) -> Unit)? = null) {
     val theme = LocalPairedTheme.current
     val wallpaper by pairing.appearance.wallpaper.collectAsStateWithLifecycle()
     val pairState by pairing.state.collectAsStateWithLifecycle()
@@ -415,6 +438,10 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
             }).sortedBy { it.time }
         }
     val list = rememberLazyListState()
+    LaunchedEffect(list, vanishBoundary, selection, search, reply, editing) {
+        snapshotFlow { !list.canScrollForward && selection.isEmpty() && !search && reply == null && editing == null }
+            .collect { vanishBoundary?.invoke(it) }
+    }
     val originals = remember(messages) { messages.associateBy { it.chatKey() } }
     val albums = remember(shown) {
         shown.filter { !it.deleted && it.attachment?.isVisualMedia == true && it.attachment.album != null }
@@ -952,7 +979,7 @@ private fun ChatReplyPreview(
 
 
 @Composable
-private fun ChatMessageField(value: String, change: (String) -> Unit, openCamera: () -> Unit, modifier: Modifier) {
+internal fun ChatMessageField(value: String, change: (String) -> Unit, openCamera: () -> Unit, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
     val fieldStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, letterSpacing = 0.sp)
     Surface(modifier, shape = RoundedCornerShape(22.dp), color = colors.surfaceVariant,

@@ -127,15 +127,42 @@ class TogetherActiveCallService : Service() {
     private fun watchNotice(owner: String, call: TogetherCall) {
         updates?.cancel()
         updates = scope.launch {
+            launch {
+                while (isActive && ownership.active?.id == owner) {
+                    ensureNotice(owner, call)
+                    delay(2500)
+                }
+            }
             combine(call.state, pairing.state, pairing.appearance.theme, pairing.appearance.photoRevision) { state, _, _, _ ->
                 if (state.active) presentation(state) else null
             }.distinctUntilChanged().collect { notice ->
-                if (notice != null && ownership.active?.id == owner && lastNotice != notice) {
-                    runCatching { manager.notify(NOTIFICATION_ID, notification(owner, notice)) }
-                        .onSuccess { lastNotice = notice }
-                }
+                if (notice != null) ensureNotice(owner, call)
             }
         }
+    }
+
+    private fun ensureNotice(owner: String, call: TogetherCall) {
+        if (!call.state.value.active || ownership.active?.id != owner) return
+        val issue = when {
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED ->
+                "Allow notifications to see the ongoing call."
+            !manager.areNotificationsEnabled() -> "SAOREO notifications are turned off."
+            manager.getNotificationChannel(notificationChannel)?.importance == NotificationManager.IMPORTANCE_NONE ->
+                "The Active Together calls notification channel is turned off."
+            else -> null
+        }
+        if (issue != null) {
+            noticeIssue.value = issue
+            return
+        }
+        val notice = presentation(call.state.value)
+        if (lastNotice != notice || manager.activeNotifications.none { it.id == NOTIFICATION_ID }) {
+            runCatching { manager.notify(NOTIFICATION_ID, notification(owner, notice)) }
+                .onSuccess { lastNotice = notice }
+                .onFailure { android.util.Log.w("TogetherCallNotice", "Could not post ongoing call", it) }
+        }
+        noticeIssue.value = if (manager.activeNotifications.any { it.id == NOTIFICATION_ID }) null
+            else "Android is withholding the ongoing call notification. Check notification settings."
     }
 
     private fun notification(owner: String, notice: Notice): Notification {
@@ -158,6 +185,7 @@ class TogetherActiveCallService : Service() {
         val builder = Notification.Builder(this, notificationChannel).setSmallIcon(icon)
             .setContentTitle(name).setContentText(body).setContentIntent(open)
             .setColor(notice.accent).setOnlyAlertOnce(true).setOngoing(true)
+            .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             .setShowWhen(notice.since > 0).setUsesChronometer(notice.since > 0)
             .setCategory(Notification.CATEGORY_CALL).setVisibility(Notification.VISIBILITY_PRIVATE)
             .setPublicVersion(publicNotice).setAllowSystemGeneratedContextualActions(false)
@@ -189,6 +217,7 @@ class TogetherActiveCallService : Service() {
 
     private fun removeNotification() {
         updates?.cancel()
+        noticeIssue.value = null
         dismissPending?.cancel()
         returnPending?.cancel()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -210,6 +239,8 @@ class TogetherActiveCallService : Service() {
 
     companion object {
         private const val NOTIFICATION_ID = 84
+        private val noticeIssue = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+        internal val notificationIssue: kotlinx.coroutines.flow.StateFlow<String?> = noticeIssue
         private val callInProgress = kotlinx.coroutines.flow.MutableStateFlow(false)
         internal val inCall: kotlinx.coroutines.flow.StateFlow<Boolean> = callInProgress
         internal fun microphoneReserved(): Boolean = ownership.pending != null || ownership.active != null

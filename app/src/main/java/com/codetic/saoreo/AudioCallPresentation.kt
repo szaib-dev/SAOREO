@@ -178,11 +178,11 @@ internal fun PremiumConnectedAudio(calling: TogetherCallState, call: TogetherCal
             Text(partner, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold, color = Color.White)
             Spacer(Modifier.height(7.dp))
             Text("Audio call", color = AudioMuted, style = MaterialTheme.typography.titleMedium)
-            if (calling.remoteBackground) Text("$partner is using other apps", color = AudioMuted, style = MaterialTheme.typography.labelMedium)
             Spacer(Modifier.height(26.dp))
             AudioWaveform(call)
             if (calling.retryAvailable) TextButton(call::retryConnection) { Text("Retry connection") }
             Spacer(Modifier.weight(1f))
+            PartnerActivityPill(calling)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 PremiumCallButton("Speaker", R.drawable.ic_speaker, {
                     val type = if (speaker) android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE else android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER

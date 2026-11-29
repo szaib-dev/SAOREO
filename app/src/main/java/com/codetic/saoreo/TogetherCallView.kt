@@ -127,9 +127,6 @@ internal fun TogetherCallView(
                 fill = !chatOpen && if (localMain) !calling.sharing else !calling.remoteSharing,
                 onFrameRendered = if (localMain) null else onRemoteFrame,
             )
-            if (calling.remoteBackground) Text("$peerName is using other apps",
-                Modifier.align(Alignment.Center).background(CallGlass, RoundedCornerShape(12.dp)).padding(12.dp),
-                color = Color.White)
             Box(Modifier.matchParentSize().clickable(
                 interactionSource = null, indication = null,
                 onClickLabel = if (showControls) "Hide call controls" else "Show call controls",
@@ -188,6 +185,7 @@ internal fun TogetherCallView(
                     .padding(top = 12.dp, bottom = if (chatOpen) 8.dp else 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    PartnerActivityPill(calling)
                     Row(Modifier.widthIn(max = 440.dp).fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
                         CallAction(if (calling.mic) R.drawable.ic_mic else R.drawable.ic_mic_off,

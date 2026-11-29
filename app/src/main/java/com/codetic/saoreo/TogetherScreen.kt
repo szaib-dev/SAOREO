@@ -215,8 +215,8 @@ class TogetherActivity : ComponentActivity() {
                         TogetherScreen(session, initialInvite, ::finish, pairing, pairLink, { pairLink = null },
                             notificationAnswer, { notificationAnswer = null }, pipMode,
                             notificationHistory, { notificationHistory = false }, notificationChat, { notificationChat = false })
-                        if (calling.active && floatingCall) FloatingTogetherCall(session.callController, calling,
-                            pair.partner ?: partner?.name ?: "Partner", video,
+                        FloatingTogetherCall(session.callController, calling,
+                            pair.partner ?: partner?.name ?: "Partner", calling.active && floatingCall && video && pair.vanishSession == null,
                             partner?.camera == true || calling.remoteSharing, ::expandFloatingCall)
                     } else {
                         var lockError by remember { mutableStateOf<String?>(null) }
@@ -241,6 +241,7 @@ class TogetherActivity : ComponentActivity() {
         if (!calling.active || (lockPreferences.getBoolean("enabled", false) && !unlocked) ||
             !(room.pairKind == PairKind.VIDEO || calling.videoUpgraded || calling.camera || calling.sharing ||
                 calling.remoteSharing || room.members.any { it.id != room.member && it.camera }) ||
+            pairing.state.value.vanishSession != null ||
             window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0) return false
         return runCatching { enterPictureInPictureMode(android.app.PictureInPictureParams.Builder()
             .setAspectRatio(android.util.Rational(9, 16)).build()) }.getOrDefault(false)
@@ -249,7 +250,7 @@ class TogetherActivity : ComponentActivity() {
     override fun onPictureInPictureModeChanged(inPictureInPictureMode: Boolean, config: Configuration) {
         super.onPictureInPictureModeChanged(inPictureInPictureMode, config)
         pipMode = inPictureInPictureMode
-        currentSession?.callController?.background(inPictureInPictureMode)
+        currentSession?.callController?.activity(if (inPictureInPictureMode) "pip" else if (lifecycle.currentState == Lifecycle.State.RESUMED) "foreground" else "background")
         if (!inPictureInPictureMode && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
             currentSession?.callController?.state?.value?.active == true) expandFloatingCall()
     }
@@ -268,6 +269,7 @@ class TogetherActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        currentSession?.callController?.background(false)
         pairing.visible(true)
     }
 
@@ -351,6 +353,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     val calling by call.state.collectAsStateWithLifecycle()
     val gameState by session.games.state.collectAsStateWithLifecycle()
     var partnerSettings by rememberSaveable { mutableStateOf(false) }
+    var vanishExitRequest by remember { mutableIntStateOf(0) }
     var pairedPage by rememberSaveable { mutableStateOf<PairedPage?>(null) }
     var returnPage by rememberSaveable { mutableStateOf<PairedPage?>(null) }
     val chatTheme by pairing.appearance.theme.collectAsStateWithLifecycle()
@@ -416,6 +419,11 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     var fullMovie by rememberSaveable { mutableStateOf(false) }
     val standalone = room.pairKind == PairKind.AUDIO || room.pairKind == PairKind.VIDEO
     var callViewOverride by rememberSaveable(room.room) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(conversationPage, activity?.floatingCall, pairedPage) {
+        if (lifecycle.lifecycle.currentState == Lifecycle.State.RESUMED) {
+            call.activity(if (conversationPage || activity?.floatingCall == true || pairedPage != null) "in_app" else "foreground")
+        }
+    }
     val callView = if (conversationPage || activity?.floatingCall == true) false else if (standalone) callViewOverride ?: true
         else calling.active && (callViewOverride ?: room.callFullscreen)
     fun showStream() {
@@ -644,15 +652,20 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
             finally { loadingFile = false }
         }
     }
+    LaunchedEffect(paired.vanishSession, calling.sharing) {
+        if (paired.vanishSession != null && calling.sharing) call.stopScreenShare()
+    }
     val projection = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         activity?.showingExternalPicker = false
         val data = result.data
-        if (result.resultCode == android.app.Activity.RESULT_OK && data != null &&
-            !TogetherActiveCallService.project(context, call, data)) session.error("Join the call before sharing your screen.")
+        if (result.resultCode == android.app.Activity.RESULT_OK && data != null) {
+            if (pairing.state.value.vanishSession != null) session.error("Exit Vanish Mode before sharing your screen.")
+            else if (!TogetherActiveCallService.project(context, call, data)) session.error("Join the call before sharing your screen.")
+        }
     }
     fun toggleScreenShare() {
         if (calling.sharing) call.stopScreenShare()
-        else if (calling.active) {
+        else if (calling.active && paired.vanishSession == null) {
             val manager = context.getSystemService(android.media.projection.MediaProjectionManager::class.java)
             activity?.showingExternalPicker = true
             projection.launch(manager.createScreenCaptureIntent())
@@ -662,13 +675,21 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         val error = room.error ?: calling.error
         if (error != null) { snackbar.showSnackbar(error); session.clearError() }
     }
+    val callNotificationIssue by TogetherActiveCallService.notificationIssue.collectAsStateWithLifecycle()
+    LaunchedEffect(callNotificationIssue) {
+        val issue = callNotificationIssue ?: return@LaunchedEffect
+        if (snackbar.showSnackbar(issue, actionLabel = "Settings") == SnackbarResult.ActionPerformed) {
+            context.startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName))
+        }
+    }
     LaunchedEffect(paired.error) {
         paired.error?.let { snackbar.showSnackbar(it); pairing.error(null) }
     }
     DisposableEffect(lifecycle, call) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
-                call.background(true)
+                call.activity(if (activity?.isInPictureInPictureMode == true) "pip" else "background")
                 if (!call.state.value.active && session.state.value.connected && session.state.value.media != null) {
                     session.playback("pause")
                 }
@@ -920,7 +941,13 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                         }, audio = { pairing.ring(PairKind.AUDIO) },
                             video = { pairing.ring(PairKind.VIDEO) }, settings = { partnerSettings = true },
                             canCall = canCallPartner, profile = { navigatePaired(PairedPage.Info) },
-                            photo = partnerPhoto, photoRevision = partnerPhotoRevision, selection = conversationSelection)
+                            photo = partnerPhoto, photoRevision = partnerPhotoRevision, selection = conversationSelection,
+                            activeCall = calling.takeIf { it.active }, videoCall = room.pairKind == PairKind.VIDEO || calling.videoUpgraded || calling.camera,
+                            restoreCall = {
+                                activity?.expandFloatingCall()
+                                conversationDuringCall = false
+                                callViewOverride = true
+                            })
                     }
                 }
             } else if (!homePage && !fullscreen && !callView) Row(
@@ -988,12 +1015,8 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                         Text("Return to incoming call")
                     }
                 }
-                if (calling.active && activity?.floatingCall != true) TextButton({
-                    conversationDuringCall = false
-                    callViewOverride = true
-                }, Modifier.align(Alignment.CenterHorizontally)) { Text("Return to call") }
                 PairedChatThread(pairing, Modifier.weight(1f), search = conversationSearch, allowRecording = !calling.active,
-                    showCallHistory = { navigatePaired(PairedPage.Calls) }, headerSelection = conversationSelection)
+                    showCallHistory = { navigatePaired(PairedPage.Calls) }, headerSelection = conversationSelection, vanishExitRequest = vanishExitRequest)
             }
             else if (room.room.isEmpty()) TogetherLobby(session, initialInvite, pairing, paired, manualRoom) { pastedPairLink = it }
             else Column(Modifier.fillMaxSize()) {
@@ -1331,7 +1354,10 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     }
     if (partnerSettings && paired.partner != null) ModalBottomSheet({ partnerSettings = false }) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp)) {
-            TextButton({ conversationSearch = !conversationSearch; partnerSettings = false }) { Text("Search conversation") }
+            if (paired.vanishAvailable) TextButton({ vanishExitRequest++; partnerSettings = false }) {
+                Text("Exit Vanish Mode")
+            }
+            if (paired.vanishSession == null) TextButton({ conversationSearch = !conversationSearch; partnerSettings = false }) { Text("Search conversation") }
             if (!calling.active && paired.connected) {
                 TextButton({ pairing.ring(PairKind.AUDIO, silent = true); partnerSettings = false }) { Text("Silent audio call") }
                 TextButton({ pairing.ring(PairKind.VIDEO, silent = true); partnerSettings = false }) { Text("Silent video call") }

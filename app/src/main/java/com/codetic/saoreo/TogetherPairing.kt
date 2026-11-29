@@ -440,6 +440,11 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         scope.launch { updateChatNotification() }
     }
 
+    internal fun localProfileName(): String = preferences.getString("local-profile-name", null)
+        ?.takeIf { it.isNotBlank() }
+        ?: application.getSharedPreferences("together", 0).getString("name", null)?.takeIf { it.isNotBlank() }
+        ?: "Guest"
+
     suspend fun saveMyName(name: String) {
         val peer = checkNotNull(chatPeer) { "Secure pairing is required." }
         check(chat.updateProfile(peer, "profile_name", name)) { "Couldn’t save your display name." }
@@ -810,6 +815,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         val secret = newCallPairingSecret()
         check(callIdentity.startPairing(secret)) { "Couldnâ€™t store the secure pairing key." }
         use(endpoint, null)
+        preferences.edit().putString("local-profile-name", name.trim()).apply()
         return Uri.parse("$endpoint/together/pair").buildUpon()
             .appendQueryParameter("code", reply.getString("code"))
             .fragment(secret).build().toString()
@@ -823,6 +829,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         val reply = post(link.server, "accept", JSONObject().put("code", link.code).put("name", name))
         check(callIdentity.startPairing(secret)) { "Couldnâ€™t store the secure pairing key." }
         use(link.server, reply.getString("name"))
+        preferences.edit().putString("local-profile-name", name.trim()).apply()
         TogetherMessagingService.register(application)
     }
 

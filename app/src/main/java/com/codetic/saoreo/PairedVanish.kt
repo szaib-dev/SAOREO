@@ -11,27 +11,35 @@ import androidx.activity.result.contract.ActivityResultContracts
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Velocity
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
@@ -51,8 +59,8 @@ private tailrec fun Context.vanishActivity(): Activity? = when (this) {
 }
 
 @Composable
-internal fun VanishConversation(pairing: TogetherPairing, modifier: Modifier, activeSession: String?,
-    regular: @Composable (Modifier) -> Unit) {
+internal fun VanishConversation(pairing: TogetherPairing, modifier: Modifier, activeSession: String?, exitRequest: Int, gestureEnabled: Boolean,
+    regular: @Composable (Modifier, (Boolean) -> Unit) -> Unit) {
     val scope = rememberCoroutineScope()
     val regularState = rememberSaveableStateHolder()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -67,11 +75,24 @@ internal fun VanishConversation(pairing: TogetherPairing, modifier: Modifier, ac
     var editing by remember { mutableStateOf(false) }
     var opened by remember { mutableStateOf<String?>(null) }
     var recording by remember { mutableStateOf<AtomicBoolean?>(null) }
+    var voiceStage by remember { mutableStateOf(VoiceStage.Idle) }
+    var recordStart by remember { mutableLongStateOf(0L) }
+    var cancelArmed by remember { mutableStateOf(false) }
+    val inCall by TogetherActiveCallService.inCall.collectAsState()
     var error by remember { mutableStateOf(false) }
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    val session = snapshot?.session ?: activeSession.takeIf { snapshot == null }
+    val session = snapshot?.let { if (it.expires > now) it.session else null }
+        ?: activeSession.takeIf { snapshot == null }
     val enabled = session != null
     val viewed = remember(session) { mutableSetOf<String>() }
+    val disappearingList = rememberLazyListState()
+    var regularBottom by remember { mutableStateOf(false) }
+    var progress by remember(session) { mutableFloatStateOf(0f) }
+    val displayedProgress by animateFloatAsState(progress, label = "Vanish overscroll")
+    val threshold = with(LocalDensity.current) { 100.dp.toPx() }
+    val keyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val readyToPull by rememberUpdatedState(gestureEnabled && foreground && !keyboardOpen && !editing &&
+        if (enabled) !disappearingList.canScrollBackward && opened == null else regularBottom)
     fun update(value: VanishSnapshot) {
         if (lifecycle.currentState == Lifecycle.State.RESUMED) snapshot = value
     }
@@ -86,6 +107,37 @@ internal fun VanishConversation(pairing: TogetherPairing, modifier: Modifier, ac
                 error = true
             } finally {
                 editing = false
+                progress = 0f
+            }
+        }
+    }
+    var handledExit by remember { mutableIntStateOf(exitRequest) }
+    LaunchedEffect(exitRequest) {
+        if (exitRequest != handledExit) {
+            handledExit = exitRequest
+            opened = null
+            if (enabled) change()
+        }
+    }
+    val changeNow by rememberUpdatedState { change() }
+    val overscroll = remember(session, threshold) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.UserInput || !readyToPull || available.y >= 0f ||
+                    kotlin.math.abs(available.x) > -available.y) {
+                    if (consumed.y != 0f || available.y > 0f) progress = 0f
+                    return Offset.Zero
+                }
+                if (progress < 1f) {
+                    progress = vanishPullProgress(progress, available.y, threshold)
+                    if (progress == 1f) changeNow()
+                }
+                return Offset(0f, available.y)
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                progress = 0f
+                return Velocity.Zero
             }
         }
     }
@@ -103,17 +155,17 @@ internal fun VanishConversation(pairing: TogetherPairing, modifier: Modifier, ac
             request?.cancel()
             recording?.set(false)
             recording = null
+            voiceStage = VoiceStage.Idle
             opened = null
             editing = false
             snapshot = snapshot?.copy(messages = emptyList())
             return@LaunchedEffect
         }
-        if (activeSession == null && snapshot?.session == null) return@LaunchedEffect
         while (true) {
             try {
                 val result = pairing.vanish("state")
                 if (!editing) update(result)
-                if (result.session == null) break
+                if (result.session == null && activeSession == null) break
             } catch (failure: java.io.IOException) {
                 // Locally enforced deadlines still apply when polling fails.
             }
@@ -126,9 +178,11 @@ internal fun VanishConversation(pairing: TogetherPairing, modifier: Modifier, ac
             delay(300)
         }
     }
-    fun captureVoice() {
-        val room = session ?: return
-        if (editing || !foreground || !secure) return
+    fun captureVoice(stage: VoiceStage): Boolean {
+        val room = session ?: return false
+        if (editing || !foreground || !secure || inCall) return false
+        voiceStage = stage
+        recordStart = SystemClock.elapsedRealtime()
         val stillRecording = AtomicBoolean(true)
         recording = stillRecording
         editing = true
@@ -149,14 +203,23 @@ internal fun VanishConversation(pairing: TogetherPairing, modifier: Modifier, ac
                 error = true
             } finally {
                 recording = null
+                voiceStage = VoiceStage.Idle
                 editing = false
             }
         }
+        return true
+    }
+    fun cancelVoice() {
+        request?.cancel()
+        recording?.set(false)
+    }
+    LaunchedEffect(inCall, session, enabled) {
+        if (recording != null && (inCall || !enabled)) cancelVoice()
     }
     val microphone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) scope.launch {
             lifecycle.currentStateFlow.first { it == Lifecycle.State.RESUMED }
-            captureVoice()
+            captureVoice(VoiceStage.Locked)
         }
     }
     val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -180,31 +243,37 @@ internal fun VanishConversation(pairing: TogetherPairing, modifier: Modifier, ac
             }
         }
     }
-    BackHandler(enabled) { if (opened != null) opened = null else change() }
-    Column(modifier.fillMaxWidth()) {
+    BackHandler(enabled && opened != null) { opened = null }
+    val theme = LocalPairedTheme.current
+    val accent = MaterialTheme.colorScheme.primary
+    Box(modifier.fillMaxWidth().nestedScroll(overscroll)) {
+      Column(Modifier.fillMaxSize()) {
         if (session == null) {
-            regularState.SaveableStateProvider("regular") { regular(Modifier.weight(1f)) }
+            regularState.SaveableStateProvider("regular") { regular(Modifier.weight(1f)) { regularBottom = it } }
         } else {
-            Column(Modifier.weight(1f).fillMaxWidth().background(Color(0xFF101114)).padding(12.dp)) {
-                Text("Vanish Mode", style = MaterialTheme.typography.titleMedium, color = Color.White)
-                Text("Text disappears 8 seconds after viewing and media after 30 seconds. Unopened messages expire after 5 minutes. Ending the session clears it. External recording may still be possible.",
-                    color = Color.LightGray, style = MaterialTheme.typography.bodySmall)
+            val secureTheme = theme.copy(mode = ChatMode.Dark)
+            PairedConversationTheme(secureTheme) {
+            val colors = MaterialTheme.colorScheme
+            Column(Modifier.weight(1f).fillMaxWidth().background(colors.background)
+                .semantics { customActions = listOf(CustomAccessibilityAction("Exit Vanish Mode") { change(); true }) }) {
+                Text("Vanish Mode · Disappearing messages",
+                    Modifier.align(Alignment.CenterHorizontally).padding(vertical = 7.dp),
+                    style = MaterialTheme.typography.labelSmall, color = colors.primary)
                 val visible = foreground && secure && (snapshot?.expires ?: Long.MAX_VALUE) > now
                 val messages = if (visible) snapshot?.messages.orEmpty().filter { it.expires > now } else emptyList()
-                LazyColumn(Modifier.weight(1f).fillMaxWidth(), reverseLayout = true) {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = disappearingList, reverseLayout = true,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(messages.asReversed(), key = { it.id }) { message ->
                         var shown by remember(message.id) { mutableStateOf(false) }
-                        Box(Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                        Box(Modifier.fillMaxWidth(),
                             contentAlignment = if (message.own) Alignment.CenterEnd else Alignment.CenterStart) {
-                            Surface(shape = RoundedCornerShape(14.dp),
-                                color = if (message.own) Color(0xFF343849) else Color(0xFF25262D)) {
+                            val bubble = if (message.own) Color(theme.bubble) else colors.surfaceVariant
+                            Surface(shape = RoundedCornerShape(theme.shape.radius.dp), color = bubble) {
                                 val media = message.media
                                 if (media == null) {
-                                    val bubble = if (message.own) Color(0xFF343849) else Color(0xFF25262D)
-                                    androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides Color.White) {
-                                        ChatLongMessage(message.text, MaterialTheme.typography.bodyMedium, Color(0xFFD4D8FF), bubble,
-                                            Modifier.widthIn(max = 300.dp).padding(10.dp))
-                                    }
+                                    ChatLongMessage(message.text, MaterialTheme.typography.bodyMedium, colors.primary, bubble,
+                                        Modifier.widthIn(max = 280.dp).padding(horizontal = 10.dp, vertical = 7.dp), interactive = false)
                                 } else {
                                     Column(Modifier.padding(horizontal = 6.dp)) {
                                         TextButton(onClick = { opened = if (opened == message.id) null else message.id }) {
@@ -249,21 +318,40 @@ internal fun VanishConversation(pairing: TogetherPairing, modifier: Modifier, ac
                 }
                 var text by remember(session, foreground) { mutableStateOf("") }
                 if (visible && snapshot?.session == session) {
-                    Row {
-                        TextButton(enabled = !editing, onClick = {
-                            gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                        }) { Text("Media") }
-                        TextButton(enabled = !editing || recording != null, onClick = {
-                            val running = recording
-                            if (running != null) running.set(false)
-                            else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) captureVoice()
-                            else microphone.launch(Manifest.permission.RECORD_AUDIO)
-                        }) { Text(if (recording == null) "Record voice" else "Send recording") }
+                    val openPicker = { gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }
+                    fun beginRecording(stage: VoiceStage): Boolean {
+                        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                            return captureVoice(stage)
+                        }
+                        microphone.launch(Manifest.permission.RECORD_AUDIO)
+                        return false
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(text, { if (it.encodeToByteArray().size <= 2000) text = it },
-                            Modifier.weight(1f), placeholder = { Text("Disappearing message") }, maxLines = 3)
-                        TextButton(enabled = text.isNotBlank() && !editing, onClick = {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.Bottom) {
+                        IconButton(openPicker, Modifier.size(44.dp), enabled = !editing) {
+                            Icon(androidx.compose.material.icons.Icons.Outlined.Add, "Attach disappearing media")
+                        }
+                        if (voiceStage == VoiceStage.Idle) ChatMessageField(text, { if (it.encodeToByteArray().size <= 2000) text = it },
+                            openPicker, Modifier.weight(1f))
+                        else ChatRecordingBar(voiceStage, (now - recordStart).coerceAtLeast(0), emptyList(), ::cancelVoice,
+                            Modifier.weight(1f), cancelArmed = cancelArmed)
+                        if (text.isBlank() || voiceStage != VoiceStage.Idle) {
+                            ChatVoiceControls(voiceStage, (!editing || recording != null) && !inCall,
+                                press = { beginRecording(VoiceStage.Held) },
+                                release = {
+                                    if (voiceStage == VoiceStage.Held) {
+                                        voiceStage = VoiceStage.Ready
+                                        recording?.set(false)
+                                    }
+                                },
+                                cancelHold = { if (voiceStage == VoiceStage.Held) cancelVoice() },
+                                lock = { if (voiceStage == VoiceStage.Held) voiceStage = VoiceStage.Locked },
+                                accessibleStart = { beginRecording(VoiceStage.Locked) },
+                                send = {
+                                    voiceStage = VoiceStage.Ready
+                                    recording?.set(false)
+                                }, cancelGesture = { cancelArmed = it })
+                        } else FilledIconButton(modifier = Modifier.size(44.dp), enabled = !editing, onClick = {
                             val pending = text
                             editing = true
                             request = scope.launch {
@@ -277,55 +365,22 @@ internal fun VanishConversation(pairing: TogetherPairing, modifier: Modifier, ac
                                     editing = false
                                 }
                             }
-                        }) { Text("Send") }
+                        }) { Icon(androidx.compose.material.icons.Icons.AutoMirrored.Outlined.Send, "Send disappearing message") }
                     }
                 }
+            }
             }
         }
         if (error) Text("Couldn’t complete the Vanish Mode action. Try again.",
             modifier = Modifier.padding(horizontal = 10.dp), style = MaterialTheme.typography.bodySmall)
-        VanishGesture(enabled, ::change)
-    }
-}
-
-@Composable
-private fun VanishGesture(active: Boolean, change: () -> Unit) {
-    val latest by rememberUpdatedState(change)
-    var progress by remember { mutableFloatStateOf(0f) }
-    val label = if (active) "Exit Vanish Mode" else "Enter Vanish Mode"
-    Box(Modifier.fillMaxWidth().height(28.dp)
-        .semantics { customActions = listOf(CustomAccessibilityAction(label) { latest(); true }) }
-        .pointerInput(active) {
-            coroutineScope {
-                val threshold = 54.dp.toPx()
-                var upward = 0f
-                var hold: Job? = null
-                var activated = false
-                fun reset() { hold?.cancel(); hold = null; progress = 0f; upward = 0f }
-                detectVerticalDragGestures(onDragStart = { reset(); activated = false },
-                    onDragEnd = ::reset, onDragCancel = ::reset) { change, amount ->
-                    change.consume()
-                    if (!activated) {
-                        upward = (upward - amount).coerceIn(0f, threshold * 1.5f)
-                        progress = (upward / threshold).coerceIn(0f, 1f)
-                        if (progress >= 1 && hold == null) hold = launch {
-                            delay(420)
-                            activated = true
-                            latest()
-                        } else if (progress < 1) {
-                            hold?.cancel()
-                            hold = null
-                        }
-                    }
-                }
-            }
-        }, contentAlignment = Alignment.Center) {
-        val color = if (active) Color.LightGray else MaterialTheme.colorScheme.onSurfaceVariant
-        if (progress == 0f) {
-            Text(if (active) "Swipe up and hold to exit" else "Swipe up and hold for Vanish Mode",
-                color = color, style = MaterialTheme.typography.labelSmall)
-        } else {
-            LinearProgressIndicator(progress = { progress }, modifier = Modifier.width(72.dp))
-        }
+      }
+      if (displayedProgress > 0f) Box(
+          Modifier.matchParentSize().zIndex(1f).background(
+              (if (enabled) MaterialTheme.colorScheme.surfaceVariant else Color(0xFF141820))
+                  .copy(alpha = displayedProgress * .55f)),
+          contentAlignment = Alignment.BottomCenter
+      ) {
+          LinearProgressIndicator(progress = { displayedProgress }, modifier = Modifier.width(64.dp).padding(bottom = 10.dp), color = accent)
+      }
     }
 }

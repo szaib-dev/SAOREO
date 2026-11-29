@@ -441,6 +441,11 @@ internal class TogetherCall(private val context: Context, private val session: T
                 }
                 diagnosticsState.value = "Camera capture: $capture\nOutgoing profile: $profileLabel\n${stats.diagnostic}\n\nRecent events:\n${journal.recent()}"
             } }
+            val activityNow = SystemClock.elapsedRealtime()
+            if (activityNow - lastActivityAnnouncementAt >= 8_000) announceActivity()
+            if (mutable.value.remoteBackground && activityNow - lastRemoteActivityAt >= 22_000) {
+                mutable.value = mutable.value.copy(remoteBackground = false)
+            }
             main.postDelayed(this, if (!firstAudioObserved && !wasConnected) 300 else 2000)
         }
     }
@@ -537,10 +542,20 @@ internal class TogetherCall(private val context: Context, private val session: T
         // Identity verification and signaling can progress before a slow camera opens.
         if (camera) camera(true)
     }
-    private var inBackground = false
-    fun background(enabled: Boolean) {
-        inBackground = enabled
-        sendAuthenticated(JSONObject().put("type", "background").put("enabled", enabled))
+    private var localActivity = "foreground"
+    private var lastRemoteActivityAt = 0L
+    private var lastActivityAnnouncementAt = 0L
+    fun background(enabled: Boolean) = activity(if (enabled) "background" else "foreground")
+
+    fun activity(value: String) {
+        localActivity = value
+        announceActivity()
+    }
+
+    private fun announceActivity() {
+        lastActivityAnnouncementAt = SystemClock.elapsedRealtime()
+        sendAuthenticated(JSONObject().put("type", "background")
+            .put("enabled", localActivity == "background").put("activity", localActivity))
     }
     fun muteRemote(enabled: Boolean) {
         mutable.value = mutable.value.copy(remoteMuted = enabled)
@@ -958,7 +973,7 @@ internal class TogetherCall(private val context: Context, private val session: T
             lastVideoHealth = null
             resendDescription()
             announceScreenShare()
-            background(inBackground)
+            announceActivity()
             if (recovering) scheduleRecovery(0)
         }
     }
@@ -1229,7 +1244,11 @@ internal class TogetherCall(private val context: Context, private val session: T
             "videoRefreshRequest" -> { record("PEER_VIDEO_REFRESH_REQUEST"); refreshVideoSender() }
             "screenShare" -> { mutable.value = mutable.value.copy(remoteSharing = payload.optBoolean("enabled")); updateProximity() }
             "videoUpgradeRequest", "videoUpgradeAnswer", "videoUpgradeConfirm", "videoUpgradeAck", "videoUpgradeCancel" -> receiveVideoUpgrade(payload)
-            "background" -> mutable.value = mutable.value.copy(remoteBackground = payload.optBoolean("enabled"))
+            "background" -> {
+                lastRemoteActivityAt = SystemClock.elapsedRealtime()
+                val remote = payload.optString("activity")
+                mutable.value = mutable.value.copy(remoteBackground = partnerIsAway(remote, payload.optBoolean("enabled")))
+            }
             "hangup" -> partnerEnded()
             "restartRequest" -> {
                 if (offerer && !recovering && SystemClock.elapsedRealtime() - lastPeerRestart >= 12_000) {
@@ -1414,7 +1433,7 @@ internal class TogetherCall(private val context: Context, private val session: T
             approval?.let(::sendSignal)
         }
         members(session.state.value)
-        background(inBackground)
+        announceActivity()
     }
 
     private fun resetAuthentication() {
