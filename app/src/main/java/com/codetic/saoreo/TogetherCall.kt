@@ -28,7 +28,7 @@ internal data class TogetherCallState(val active: Boolean = false, val mic: Bool
     val retryAvailable: Boolean = false, val connectedAtMs: Long = 0L,
     val qualityMode: CallQualityMode = CallQualityMode.SMART, val mediaWarning: String? = null,
     val outputDeviceId: Int? = null, val inputDeviceId: Int? = null, val audioDeviceRevision: Int = 0,
-    val videoUpgraded: Boolean = false, val videoUpgrade: VideoUpgrade? = null)
+    val videoUpgraded: Boolean = false, val videoUpgrade: VideoUpgrade? = null, val videoRenderRevision: Int = 0)
 
 /** One peer connection per private room; signaling travels through the authenticated room socket. */
 internal class TogetherCall(private val context: Context, private val session: TogetherSession, private val forceRelay: Boolean = false,
@@ -40,7 +40,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         it.name == qualityPreferences.getString("mode", null)
     } ?: CallQualityMode.SMART
     private val mutable = MutableStateFlow(TogetherCallState(qualityMode = initialQuality))
-    private val diagnosticsState = MutableStateFlow<String?>(null)
+    private val diagnosticsState = MutableStateFlow<String?>(context.getSharedPreferences("saoreo_call_diagnostics", Context.MODE_PRIVATE).getString("recent", null))
     val videoDiagnostics = diagnosticsState.asStateFlow()
     val state = mutable.asStateFlow()
     val egl: EglBase = EglBase.create()
@@ -134,6 +134,8 @@ internal class TogetherCall(private val context: Context, private val session: T
     private val checkCallFlags = Runnable { members(session.state.value) }
     private var recoveryAttempts = 0
     private var recovering = false
+    private var peerRestartRequested = false
+    private var lastPeerRestart = -30_000L
     private var wasConnected = false
     private var checkedNetwork: Network? = null
     private var monitoringNetwork = false
@@ -158,6 +160,97 @@ internal class TogetherCall(private val context: Context, private val session: T
         }
     }
     private var statsSampler = CallStatsSampler()
+    private val videoWatchdog = VideoFlowWatchdog()
+    private val journal = CallDiagnosticJournal()
+    private val diagnosticPrefs = context.getSharedPreferences("saoreo_call_diagnostics", Context.MODE_PRIVATE)
+    private var diagnosticStart = SystemClock.elapsedRealtime()
+    private var lastQualityEvent = ""
+    private var cameraRequested = false
+    private var cameraAttempts = 0
+    private var cameraRecovering = false
+    private var cameraFallback = false
+    private var cameraTeardown = false
+    private var recoveryLens: String? = null
+    @Volatile private var lastCaptureFrame = 0L
+    @Volatile private var captureHasFrame = false
+    @Volatile private var lastRemoteFrame = 0L
+    private var remoteVideoSending: Boolean? = null
+    private var lastVideoHealth: Boolean? = null
+    private var lastRefresh = -30_000L
+    private val remoteFrameSink = VideoSink { lastRemoteFrame = SystemClock.elapsedRealtime() }
+    private fun record(event: String, details: String = "") {
+        journal.record(SystemClock.elapsedRealtime() - diagnosticStart, event, details)
+        diagnosticPrefs.edit().putString("recent", journal.recent()).apply()
+    }
+    private val restartCamera = Runnable {
+        if (closed || !cameraRequested || !mutable.value.active || mutable.value.sharing) return@Runnable
+        if (cameraTeardown) return@Runnable
+        recoveryLens = cameraName ?: recoveryLens
+        val oldCamera = capturer
+        val oldTexture = texture
+        capturer = null
+        texture = null
+        switchingCamera = false
+        captureHasFrame = false
+        lastCaptureFrame = 0L
+        videoTrack.setEnabled(false)
+        cameraTeardown = true
+        // Camera2 stopCapture may wait on a camera handler. Keep audio, UI and ICE responsive.
+        Thread({
+            runCatching { oldCamera?.stopCapture() }
+            runCatching { oldCamera?.dispose() }
+            runCatching { oldTexture?.dispose() }
+            main.post {
+                cameraTeardown = false
+                if (closed) releaseNativeResources()
+                else if (cameraRequested && mutable.value.active && !mutable.value.sharing) setCamera(true, recovering = true)
+            }
+        }, "SAOREO-camera-recovery").start()
+    }
+    private fun requestCameraRecovery(reason: String) {
+        if (closed || !cameraRequested || !mutable.value.active || mutable.value.sharing) return
+        if (cameraTeardown || main.hasCallbacks(restartCamera)) return
+        if (context.checkSelfPermission(android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            record("CAMERA_PERMISSION_REVOKED")
+            setCamera(false)
+            reportError("Camera permission unavailable")
+            return
+        }
+        record(reason, "attempt=${cameraAttempts + 1}")
+        cameraRecovering = true
+        if (captureTargetHeight == 1440) cameraFallback = true
+        mutable.value = mutable.value.copy(mediaWarning = "Recovering camera…")
+        main.postDelayed(restartCamera, CameraRecoveryPolicy.backoff(cameraAttempts++))
+    }
+    private val cameraWatch = object : Runnable {
+        override fun run() {
+            if (closed || !mutable.value.active) return
+            val now = SystemClock.elapsedRealtime()
+            if (CameraRecoveryPolicy.stalled(cameraRequested, now, lastCaptureFrame)) requestCameraRecovery("CAMERA_FRAME_STALL")
+            else if (cameraRequested && captureHasFrame && now - lastCaptureFrame < 2500 && cameraRecovering && !main.hasCallbacks(restartCamera)) {
+                cameraRecovering = false
+                record("CAMERA_RECOVERED")
+            }
+            if (!cameraRecovering && cameraRequested && captureHasFrame && now - lastCaptureFrame < 2500) cameraAttempts = 0
+            main.postDelayed(this, 2000)
+        }
+    }
+    private fun refreshVideoSender() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastRefresh < 12_000 || !mutable.value.active || !mediaConnected()) return
+        val track = screenTrack ?: videoTrack
+        if (screenTrack == null && (!cameraRequested || cameraRecovering || videoQuality.profile.height == 0)) return
+        val sender = videoSender ?: return
+        lastRefresh = now
+        // Refresh the video pipeline only. Never enable a track or change camera consent.
+        runCatching {
+            if (sender.setTrack(null, false)) {
+                val restored = sender.setTrack(track, false)
+                record("VIDEO_SENDER_REFRESH", "restored=$restored")
+                configureVideoSender()
+            }
+        }.onFailure { record("VIDEO_SENDER_REFRESH_FAILED") }
+    }
     @Volatile private var capturedSize: Pair<Int, Int>? = null
     private var captureHeight = 720
     private var captureTargetHeight = 1080
@@ -193,8 +286,8 @@ internal class TogetherCall(private val context: Context, private val session: T
     private fun requestedCaptureHeight(): Int =
         if (mutable.value.qualityMode == CallQualityMode.MAXIMUM && qhdEncoderAvailable) 1440 else 1080
 
-    private fun resetVideoEnvelope() {
-        videoQuality = CallVideoQuality(mutable.value.qualityMode, captureHeight)
+    private fun resetVideoEnvelope(preserve: Boolean = false) {
+        videoQuality = CallVideoQuality(mutable.value.qualityMode, captureHeight, videoQuality.profile.takeIf { preserve })
         configureVideoSender()
     }
 
@@ -205,19 +298,20 @@ internal class TogetherCall(private val context: Context, private val session: T
             pc.getStats { report -> main.post {
                 if (run != peerGeneration || closed) return@post
                 val stats = statsSampler.read(report)
-                if (!negotiating && mediaConnected() && recovering && recoveryAttempts > 0) connected()
+                if (!negotiating && mediaConnected() && recovering) connected()
                 if (mutable.value.camera && screenTrack == null && mediaConnected()) {
                     capturedSize?.let { (width, height) ->
                         val actualHeight = minOf(width, height)
                         if (actualHeight != captureHeight) {
                             captureHeight = actualHeight
-                            resetVideoEnvelope()
+                            resetVideoEnvelope(preserve = true)
                         }
                     }
                     videoQuality.update(stats)
                     if (videoQuality.profile != appliedProfile) configureVideoSender()
                 }
                 val warning = when {
+                    cameraRecovering -> "Recovering camera…"
                     !mediaConnected() || !mutable.value.camera || screenTrack != null -> null
                     stats.encoderLimited -> "This device is limiting outgoing video"
                     stats.limitation == "bandwidth" || videoQuality.profile.height == 0 ->
@@ -235,7 +329,31 @@ internal class TogetherCall(private val context: Context, private val session: T
                     !mutable.value.camera -> "Camera off"
                     else -> appliedProfile?.label ?: "Awaiting sender settings"
                 }
-                diagnosticsState.value = "Camera capture: $capture\nOutgoing profile: $profileLabel\n${stats.diagnostic}"
+                val qualityEvent = "$profileLabel / ${stats.limitation ?: "none"}"
+                if (qualityEvent != lastQualityEvent) {
+                    lastQualityEvent = qualityEvent
+                    record("VIDEO_QUALITY", "$qualityEvent; bps=${stats.availableVideoBps?.toLong()}; rttMs=${stats.rttMs?.toLong()}; loss=${stats.loss}; route=${stats.flow.route}; ${stats.diagnostic.lineSequence().take(2).joinToString("; ")}")
+                }
+                val sending = screenTrack != null || cameraRequested && !cameraRecovering && videoQuality.profile.height > 0
+                if (lastVideoHealth != sending && sendAuthenticated(JSONObject().put("type", "videoHealth").put("sending", sending))) lastVideoHealth = sending
+                val now = SystemClock.elapsedRealtime()
+                val remote = session.state.value.members.firstOrNull { it.id != session.state.value.member }
+                videoWatchdog.sample(now, mediaConnected(), sending, now - lastCaptureFrame < 3000,
+                    remoteVideoSending != false && (remote?.camera == true || mutable.value.remoteSharing),
+                    now - lastRemoteFrame < 6000, stats.availableVideoBps, stats.flow).forEach { stall ->
+                    record("VIDEO_${stall.name}", "route=${stats.flow.route}")
+                    when (stall) {
+                        VideoStall.ENCODER -> refreshVideoSender()
+                        VideoStall.DECODER, VideoStall.INBOUND_SILENCE -> sendAuthenticated(JSONObject().put("type", "videoRefreshRequest"))
+                        VideoStall.TRACK_DELIVERY -> {
+                            mutable.value.remoteVideo?.let { track ->
+                                runCatching { track.removeSink(remoteFrameSink); track.addSink(remoteFrameSink) }
+                            }
+                            mutable.value = mutable.value.copy(videoRenderRevision = mutable.value.videoRenderRevision + 1)
+                        }
+                    }
+                }
+                diagnosticsState.value = "Camera capture: $capture\nOutgoing profile: $profileLabel\n${stats.diagnostic}\n\nRecent events:\n${journal.recent()}"
             } }
             main.postDelayed(this, 2000)
         }
@@ -295,6 +413,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         mutable.value = mutable.value.copy(localVideo = videoTrack)
         session.onSignal = ::signal
         session.onConnectionLost = ::networkLost
+        session.onSignalingDiagnostic = { event, details -> if (mutable.value.active) record(event, details) }
         session.callOnReconnect = { mutable.value.active }
     }
 
@@ -303,6 +422,11 @@ internal class TogetherCall(private val context: Context, private val session: T
         if (mutable.value.active) return
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         mutable.value = mutable.value.copy(active = true, mic = microphoneEnabled, connection = "Connecting…", error = null)
+        diagnosticStart = SystemClock.elapsedRealtime()
+        journal.clear()
+        lastQualityEvent = ""
+        record("CALL_STARTED")
+        main.post(cameraWatch)
         audioTrack.setEnabled(microphoneEnabled)
         if (speaker) selectedOutput = devices().firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }?.id
         if (camera) camera(true)
@@ -334,14 +458,32 @@ internal class TogetherCall(private val context: Context, private val session: T
 
     fun camera(enabled: Boolean) = setCamera(enabled)
 
-    private fun setCamera(enabled: Boolean, preview: Boolean = false) {
+    private fun setCamera(enabled: Boolean, preview: Boolean = false, recovering: Boolean = false) {
         if (enabled && !mutable.value.active && !preview) return
         if (enabled && !preview && session.state.value.pairKind == PairKind.AUDIO && !mutable.value.videoUpgraded) return
         if (enabled && mutable.value.sharing) stopScreenShare()
+        if (!recovering) {
+            cameraRequested = enabled
+            main.removeCallbacks(restartCamera)
+            cameraRecovering = false
+            cameraAttempts = 0
+            cameraFallback = false
+            recoveryLens = null
+        }
+        if (enabled && context.checkSelfPermission(android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            setCamera(false, preview = preview)
+            record("CAMERA_PERMISSION_DENIED")
+            mutable.value = mutable.value.copy(camera = false, error = "Camera permission unavailable")
+            return
+        }
+        if (enabled && cameraTeardown) {
+            mutable.value = mutable.value.copy(camera = true, mediaWarning = "Recovering camera…")
+            return
+        }
         try {
             if (enabled && capturer == null) {
                 val enumerator = Camera2Enumerator(context)
-                val name = enumerator.deviceNames.firstOrNull(enumerator::isFrontFacing) ?: enumerator.deviceNames.firstOrNull()
+                val name = recoveryLens?.takeIf { it in enumerator.deviceNames } ?: enumerator.deviceNames.firstOrNull(enumerator::isFrontFacing) ?: enumerator.deviceNames.firstOrNull()
                     ?: error("No camera is available")
                 releaseStandaloneTorch()
                 cameraName = name
@@ -352,16 +494,10 @@ internal class TogetherCall(private val context: Context, private val session: T
                     }
                     override fun onCameraOpening(cameraName: String) = Unit
                     override fun onCameraError(errorDescription: String) {
-                        main.post {
-                            if (capturer === capture && !closed && captureTargetHeight == 1440) {
-                                captureTargetHeight = 1080
-                                capturedSize = null
-                                capture.changeCaptureFormat(1920, 1080, 30)
-                            }
-                        }
+                        main.post { if (capturer === capture) requestCameraRecovery("CAMERA_ERROR") }
                     }
-                    override fun onCameraDisconnected() = Unit
-                    override fun onCameraFreezed(errorDescription: String) = Unit
+                    override fun onCameraDisconnected() { main.post { if (capturer === capture) requestCameraRecovery("CAMERA_DISCONNECTED") } }
+                    override fun onCameraFreezed(errorDescription: String) { main.post { if (capturer === capture) requestCameraRecovery("CAMERA_FREEZE") } }
                     override fun onCameraClosed() = Unit
                 }, flashCameras) {
                     main.post { if (capturer === capture && !closed) reportError("The camera couldn't change its flashlight.") }
@@ -370,7 +506,13 @@ internal class TogetherCall(private val context: Context, private val session: T
                 texture = SurfaceTextureHelper.create("SAOREO-camera", egl.eglBaseContext)
                 val observer = videoSource.capturerObserver
                 capture.initialize(requireNotNull(texture), context, object : CapturerObserver by observer {
+                    override fun onCapturerStarted(success: Boolean) {
+                        observer.onCapturerStarted(success)
+                        if (!success) main.post { if (capturer === capture) requestCameraRecovery("CAMERA_START_FAILED") }
+                    }
                     override fun onFrameCaptured(frame: VideoFrame) {
+                        captureHasFrame = true
+                        lastCaptureFrame = SystemClock.elapsedRealtime()
                         val width = frame.buffer.width
                         val height = frame.buffer.height
                         val size = capturedSize
@@ -384,7 +526,9 @@ internal class TogetherCall(private val context: Context, private val session: T
                 captureHeight = 720
                 capturedSize = null
                 resetVideoEnvelope()
-                captureTargetHeight = requestedCaptureHeight()
+                captureTargetHeight = if (cameraFallback) 1080 else requestedCaptureHeight()
+                captureHasFrame = false
+                lastCaptureFrame = SystemClock.elapsedRealtime()
                 capture.startCapture(if (captureTargetHeight == 1440) 2560 else 1920, captureTargetHeight, 30)
             } else if (!enabled && capturer != null) {
                 torch(false)
@@ -393,14 +537,19 @@ internal class TogetherCall(private val context: Context, private val session: T
                 texture?.dispose(); texture = null
                 cameraName = null
                 switchingCamera = false
+                captureHasFrame = false
+                lastCaptureFrame = 0L
             }
             videoTrack.setEnabled(enabled)
-            mutable.value = mutable.value.copy(camera = enabled, error = null, mediaWarning = null)
+            mutable.value = mutable.value.copy(camera = enabled || recovering && cameraRequested, error = null,
+                mediaWarning = if (cameraRecovering) "Recovering camera…" else null)
         } catch (e: Exception) {
             videoTrack.setEnabled(false)
-            mutable.value = mutable.value.copy(camera = false, mediaWarning = null, error = e.message ?: "Camera unavailable")
+            lastCaptureFrame = SystemClock.elapsedRealtime()
+            mutable.value = mutable.value.copy(camera = cameraRequested, error = "Camera unavailable")
+            requestCameraRecovery("CAMERA_EXCEPTION")
         }
-        if (!preview) announce()
+        if (!preview && !(recovering && !enabled)) announce()
     }
     private val cameraManager = context.getSystemService(CameraManager::class.java)
     private val flashCameras = runCatching {
@@ -567,6 +716,7 @@ internal class TogetherCall(private val context: Context, private val session: T
                 main.postDelayed(checkCallFlags, remaining)
                 return
             }
+            if (waitForCallFlagsUntil > 0 && wasConnected && mediaConnected()) return
         }
         if (other == null || !other.call) {
             if (peer != null && wasConnected) partnerEnded()
@@ -615,6 +765,8 @@ internal class TogetherCall(private val context: Context, private val session: T
         signalingOnline = true
         if (offerer && negotiationId == null && !negotiating) createOffer(restart = false)
         if (signalingRestored) {
+            record("SIGNALING_RESTORED")
+            lastVideoHealth = null
             resendDescription()
             announceScreenShare()
             background(inBackground)
@@ -643,6 +795,7 @@ internal class TogetherCall(private val context: Context, private val session: T
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
                 main.post {
                     if (run != peerGeneration || closed) return@post
+                    record("ICE_${state.name}")
                     when (state) {
                         PeerConnection.IceConnectionState.FAILED -> scheduleRecovery(0)
                         PeerConnection.IceConnectionState.DISCONNECTED -> scheduleRecovery()
@@ -656,6 +809,7 @@ internal class TogetherCall(private val context: Context, private val session: T
             override fun onConnectionChange(state: PeerConnection.PeerConnectionState) {
                 main.post {
                     if (run != peerGeneration || closed) return@post
+                    record("PEER_${state.name}")
                     when (state) {
                         PeerConnection.PeerConnectionState.CONNECTED -> if (mediaConnected()) connected()
                         PeerConnection.PeerConnectionState.DISCONNECTED -> scheduleRecovery()
@@ -690,7 +844,12 @@ internal class TogetherCall(private val context: Context, private val session: T
                         track.setEnabled(!mutable.value.remoteMuted)
                     }
                 }
-                if (track is VideoTrack) main.post { if (run == peerGeneration && !closed) mutable.value = mutable.value.copy(remoteVideo = track) }
+                if (track is VideoTrack) main.post { if (run == peerGeneration && !closed) {
+                    mutable.value.remoteVideo?.let { runCatching { it.removeSink(remoteFrameSink) } }
+                    lastRemoteFrame = SystemClock.elapsedRealtime()
+                    track.addSink(remoteFrameSink)
+                    mutable.value = mutable.value.copy(remoteVideo = track)
+                } }
             }
         }) ?: error("Unable to create call connection")
         peer?.addTrack(audioTrack, listOf("saoreo-call"))
@@ -726,6 +885,9 @@ internal class TogetherCall(private val context: Context, private val session: T
     internal fun diagnostics(callback: (String) -> Unit) {
         diagnosticsState.value?.let(callback)
     }
+    internal fun rendererRecovered() {
+        if (mutable.value.active) record("VIDEO_RENDERER_RECREATED")
+    }
 
     private fun mediaConnected(): Boolean = peer?.let {
         it.connectionState() == PeerConnection.PeerConnectionState.CONNECTED &&
@@ -737,6 +899,7 @@ internal class TogetherCall(private val context: Context, private val session: T
 
     private fun connected() {
         if (negotiating || recovering && offerer && peer?.signalingState() != PeerConnection.SignalingState.STABLE) return
+        if (!wasConnected || recovering) record(if (wasConnected) "MEDIA_RECOVERED" else "MEDIA_CONNECTED")
         if (mutable.value.connectedAtMs == 0L && firstMediaWallTime == 0L) {
             firstMediaWallTime = System.currentTimeMillis()
             firstMediaTick = android.os.SystemClock.elapsedRealtime()
@@ -774,7 +937,7 @@ internal class TogetherCall(private val context: Context, private val session: T
     private fun recoveryStep() {
         val pc = peer ?: return
         val signalingReady = session.state.value.connected && signalingOnline && connectivity.activeNetwork != null
-        when (CallRecoveryPolicy.action(mutable.value.active && !closed, mediaConnected() && !recovering, signalingReady)) {
+        when (CallRecoveryPolicy.action(mutable.value.active && !closed, mediaConnected() && !negotiating && !peerRestartRequested, signalingReady)) {
             CallRecoveryAction.STOP -> return
             CallRecoveryAction.CONNECTED -> { connected(); return }
             CallRecoveryAction.WAIT -> {
@@ -789,6 +952,8 @@ internal class TogetherCall(private val context: Context, private val session: T
         mutable.value = mutable.value.copy(connection = "Reconnecting…", mediaWarning = null,
             retryAvailable = recoveryAttempts >= CallRecoveryPolicy.lastBackoffIndex)
         val delayMs = CallRecoveryPolicy.delay(recoveryAttempts++)
+        peerRestartRequested = false
+        record("ICE_RECOVERY_ATTEMPT", "attempt=$recoveryAttempts; offerer=$offerer")
         if (offerer) {
             when {
                 pc.signalingState() == PeerConnection.SignalingState.STABLE && !negotiating -> createOffer(restart = true)
@@ -861,12 +1026,19 @@ internal class TogetherCall(private val context: Context, private val session: T
         val payload = exchange.open(data) ?: return
         val pc = peer ?: return
         when (payload.optString("type")) {
+            "videoHealth" -> remoteVideoSending = payload.optBoolean("sending")
+            "videoRefreshRequest" -> { record("PEER_VIDEO_REFRESH_REQUEST"); refreshVideoSender() }
             "screenShare" -> { mutable.value = mutable.value.copy(remoteSharing = payload.optBoolean("enabled")); updateProximity() }
             "videoUpgradeRequest", "videoUpgradeAnswer", "videoUpgradeConfirm", "videoUpgradeCancel" -> receiveVideoUpgrade(payload)
             "background" -> mutable.value = mutable.value.copy(remoteBackground = payload.optBoolean("enabled"))
             "hangup" -> partnerEnded()
             "restartRequest" -> {
-                if (offerer && !recovering) scheduleRecovery(0)
+                if (offerer && !recovering && SystemClock.elapsedRealtime() - lastPeerRestart >= 12_000) {
+                    lastPeerRestart = SystemClock.elapsedRealtime()
+                    peerRestartRequested = true
+                    record("PEER_ICE_RECOVERY_REQUEST")
+                    scheduleRecovery(0)
+                }
                 else if (offerer) resendDescription()
             }
             "offer", "answer" -> {
@@ -1032,7 +1204,7 @@ internal class TogetherCall(private val context: Context, private val session: T
             override fun onSetFailure(error: String) { failed(error) }
             private fun failed(error: String) { main.post {
                 if (run != peerGeneration || closed) return@post
-                android.util.Log.w("TogetherCall", "Call description negotiation failed: $error")
+                record("SDP_NEGOTIATION_FAILED")
                 remoteSdp = null
                 negotiating = false
                 scheduleRecovery()
@@ -1046,12 +1218,18 @@ internal class TogetherCall(private val context: Context, private val session: T
         main.removeCallbacks(checkCallFlags)
         callFlagsMayBeStale = false; waitForCallFlagsUntil = 0
         videoSender = null
+        mutable.value.remoteVideo?.let { runCatching { it.removeSink(remoteFrameSink) } }
+        videoWatchdog.reset()
+        remoteVideoSending = null
+        lastVideoHealth = null
         peerGeneration++; peer?.close(); peer?.dispose(); peer = null; remoteId = null
         negotiationId = null; negotiating = false; hasRemoteDescription = false
         remoteSdp = null; localSdp = null; remoteCandidates.clear(); localCandidates.clear()
         signalingOnline = false; recovering = false; wasConnected = false; recoveryAttempts = 0
+        peerRestartRequested = false
+        lastPeerRestart = -30_000L
         statsSampler = CallStatsSampler()
-        diagnosticsState.value = null
+        diagnosticsState.value = journal.recent().takeIf { it.isNotBlank() } ?: diagnosticPrefs.getString("recent", null)
         appliedProfile = null
         warningSamples = 0
         mutable.value = mutable.value.copy(remoteVideo = null, remoteSharing = false, retryAvailable = false,
@@ -1072,6 +1250,9 @@ internal class TogetherCall(private val context: Context, private val session: T
     }
 
     private fun stopCall(notifyPartner: Boolean) {
+        if (mutable.value.active) record(if (notifyPartner) "LOCAL_CALL_END" else "REMOTE_OR_REVOKED_CALL_END")
+        main.removeCallbacks(cameraWatch)
+        main.removeCallbacks(restartCamera)
         if (mutable.value.active) session.state.value.pairedCallId?.let { id ->
             val connected = firstMediaTick
             val duration = if (connected > 0) (android.os.SystemClock.elapsedRealtime() - connected).coerceAtLeast(0L) else 0L
@@ -1151,16 +1332,20 @@ internal class TogetherCall(private val context: Context, private val session: T
     }
     private fun networkLost() {
         if (closed) return
+        if (mutable.value.active) record("SIGNALING_LOST", "mediaConnected=${mediaConnected()}")
         signalingOnline = false
         callFlagsMayBeStale = true
         if (mutable.value.active && peer != null && !mediaConnected()) scheduleRecovery()
     }
     override fun close() {
         if (closed) return
-        stop(); closed = true; session.onSignal = null; session.onConnectionLost = null; session.callOnReconnect = null
+        stop(); closed = true; session.onSignal = null; session.onConnectionLost = null; session.onSignalingDiagnostic = null; session.callOnReconnect = null
         cameraManager.unregisterTorchCallback(torchCallback)
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
         audioManager.removeOnCommunicationDeviceChangedListener(routeListener)
+        if (!cameraTeardown) releaseNativeResources()
+    }
+    private fun releaseNativeResources() {
         audioTrack.dispose(); audioSource.dispose(); videoTrack.dispose(); videoSource.dispose()
         factory.dispose(); adm.release(); egl.release()
     }

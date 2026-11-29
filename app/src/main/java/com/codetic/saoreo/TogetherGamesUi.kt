@@ -483,7 +483,7 @@ private fun GameVideoStrip(call: TogetherCall, calling: TogetherCallState, peer:
                     current((px + delta.x / rangeX).coerceIn(0f, 1f), (py + delta.y / rangeY).coerceIn(0f, 1f))
                 }
             }, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            if (peer?.camera == true) CameraTile(peer.name, calling.remoteVideo, peer.online, call, false,
+            if (peer?.camera == true) CameraTile(peer.name, calling.remoteVideo, true, call, false,
                 Modifier.weight(1f).fillMaxHeight(), showLabel = false)
             if (local && (calling.camera || calling.sharing)) CameraTile("You", calling.localVideo, true, call, !calling.sharing,
                 Modifier.weight(1f).fillMaxHeight(), showLabel = false)

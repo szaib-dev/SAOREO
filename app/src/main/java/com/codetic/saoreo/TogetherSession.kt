@@ -74,6 +74,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
     var iceServers: JSONArray = JSONArray(); private set
     var onSignal: ((JSONObject) -> Unit)? = null
     var onConnectionLost: (() -> Unit)? = null
+    var onSignalingDiagnostic: ((String, String) -> Unit)? = null
     var callOnReconnect: (() -> Boolean)? = null
 
     fun serverNow(): Long = SystemClock.elapsedRealtime() + clockOffset
@@ -197,6 +198,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                     heartbeat = viewModelScope.launch {
                         while (isActive) {
                             if (SystemClock.elapsedRealtime() - lastPong >= 16_000) {
+                                onSignalingDiagnostic?.invoke("SIGNALING_HEARTBEAT_TIMEOUT", "")
                                 reconnectSocket()
                                 return@launch
                             }
@@ -213,11 +215,21 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                 viewModelScope.launch { if (run == generation && !leaving) receive(text) }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                viewModelScope.launch { if (run == generation) lost() }
+                viewModelScope.launch { if (run == generation) {
+                    onSignalingDiagnostic?.invoke("SIGNALING_SOCKET_FAILURE", "http=${response?.code ?: 0}; type=${when (t) {
+                        is java.net.SocketTimeoutException -> "timeout"
+                        is java.net.UnknownHostException -> "dns"
+                        is javax.net.ssl.SSLException -> "tls"
+                        is java.io.IOException -> "io"
+                        else -> "other"
+                    }}")
+                    lost()
+                } }
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 viewModelScope.launch {
                     if (run != generation || leaving) return@launch
+                    onSignalingDiagnostic?.invoke("SIGNALING_SOCKET_CLOSED", "code=$code")
                     if (code in setOf(4001, 4003, 4004)) {
                         heartbeat?.cancel()
                         if (ownedCall.isInitialized()) ownedCall.value.stop() else onConnectionLost?.invoke()

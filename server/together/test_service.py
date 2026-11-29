@@ -165,6 +165,23 @@ class RoomTests(unittest.IsolatedAsyncioTestCase):
         await wb.send_json(dict(type='call', active=False))
         await self.event(wa, 'state', lambda state: not state['members'][1]['call'])
 
+    async def test_repeated_abrupt_signaling_disconnect_keeps_active_call(self):
+        a, b, wa, wb = await self.pair()
+        for ws in (wa, wb):
+            await ws.send_json(dict(type='call', active=True, mic=True, camera=True))
+        await self.event(wa, 'state', lambda state: all(m['call'] for m in state['members']))
+        for _ in range(3):
+            # Simulate transport loss instead of sending a graceful close frame.
+            wb._response.connection.transport.abort()
+            offline = await self.event(wa, 'state', lambda state: not state['members'][1]['online'])
+            self.assertTrue(all(m['call'] and m['mic'] and m['camera'] for m in offline['members']))
+            wb = await self.attach(b)
+            restored = await self.event(wa, 'state', lambda state: all(m['online'] for m in state['members']))
+            self.assertEqual([a['member'], b['member']], [m['id'] for m in restored['members']])
+            self.assertTrue(all(m['call'] and m['camera'] for m in restored['members']))
+        await wb.send_json(dict(type='call', active=False))
+        await self.event(wa, 'state', lambda state: not state['members'][1]['call'])
+
     async def test_network_reports_identify_the_member_without_changing_playback(self):
         a, b, wa, wb = await self.pair()
         await wa.send_json(dict(type='ping', sent=12, slowConnection=True, member=b['member']))

@@ -17,7 +17,7 @@ internal data class CallVideoProfile(val height: Int, val fps: Int) {
 }
 
 /** An outgoing-only envelope. WebRTC still chooses the actual encoder bitrate below the cap. */
-internal class CallVideoQuality(private val mode: CallQualityMode, maxCaptureHeight: Int) {
+internal class CallVideoQuality(private val mode: CallQualityMode, maxCaptureHeight: Int, previousProfile: CallVideoProfile? = null) {
     private val tiers = listOf(
         CallVideoProfile(0, 0), CallVideoProfile(360, 8), CallVideoProfile(480, 12),
         CallVideoProfile(720, 18), CallVideoProfile(1080, 15),
@@ -25,7 +25,8 @@ internal class CallVideoQuality(private val mode: CallQualityMode, maxCaptureHei
     )
     private val bandwidth = listOf(0, 180_000, 400_000, 850_000, 1_650_000, 2_800_000, 4_000_000, 5_800_000)
     private val ceiling = tiers.indexOfLast { it.height <= minOf(mode.maxHeight, maxCaptureHeight) }.coerceAtLeast(1)
-    private var level = if (mode == CallQualityMode.AUTOMATIC) ceiling else minOf(3, ceiling)
+    private var level = if (mode == CallQualityMode.AUTOMATIC) ceiling else
+        previousProfile?.let { tiers.indexOf(it).takeIf { index -> index >= 0 }?.coerceAtMost(ceiling) } ?: minOf(3, ceiling)
     private var good = 0
     private var bad = 0
     private var unknown = 0
@@ -37,6 +38,11 @@ internal class CallVideoQuality(private val mode: CallQualityMode, maxCaptureHei
         // Probe with low-rate video if pausing caused the transport estimate to disappear.
         if (estimate == null && level == 0) {
             if (++unknown >= 5) { level = 1; unknown = 0 }
+            return profile
+        }
+        if (level == 0 && estimate != null && estimate < bandwidth[1] && (stats.loss ?: 0.0) < .03 && (stats.rttMs ?: 999.0) < 350) {
+            // A disabled sender cannot probe. Occasionally permit the lowest tier; WebRTC still controls bitrate.
+            if (++unknown >= 10) { level = 1; unknown = 0; bad = 0 }
             return profile
         }
         unknown = 0
@@ -71,6 +77,7 @@ internal class CallVideoQuality(private val mode: CallQualityMode, maxCaptureHei
 internal data class CallNetworkStats(
     val rttMs: Double?, val loss: Double?, val jitterMs: Double?, val availableVideoBps: Double?,
     val encoderLimited: Boolean, val limitation: String?, val diagnostic: String,
+    val flow: VideoFlowSample = VideoFlowSample(),
 )
 
 private fun RTCStats.value(key: String) = (members[key] as? Number)?.toDouble()
@@ -109,6 +116,10 @@ internal class CallStatsSampler {
         val jitter = feedback?.value("jitter")?.times(1000)
         val limitation = outbound?.members?.get("qualityLimitationReason") as? String
         val current = mutableMapOf<String, Counters>()
+        var encodedDelta: Double? = null
+        var decodedDelta: Double? = null
+        var sentDelta: Double? = null
+        var receivedDelta: Double? = null
 
         fun stream(rtp: RTCStats?, sending: Boolean): String {
             if (rtp == null) return "Unavailable"
@@ -117,6 +128,10 @@ internal class CallStatsSampler {
             val old = previous[rtp.id]
             current[rtp.id] = Counters(bytes, frames, rtp.timestampUs)
             val seconds = old?.let { (rtp.timestampUs - it.timestampUs) / 1_000_000 }?.takeIf { it > 0 }
+            fun delta(now: Double?, before: Double?): Double? =
+                if (now != null && before != null && now >= before && seconds != null) now - before else null
+            if (sending) { encodedDelta = delta(frames, old?.frames); sentDelta = delta(bytes, old?.bytes) }
+            else { decodedDelta = delta(frames, old?.frames); receivedDelta = delta(bytes, old?.bytes) }
             fun rate(now: Double?, before: Double?): Double? =
                 if (now != null && before != null && now >= before && seconds != null) (now - before) / seconds else null
             val bitrate = rate(bytes, old?.bytes)?.times(.008)
@@ -150,6 +165,7 @@ internal class CallStatsSampler {
             "Quality limit: ${limitation ?: "Unavailable"}",
         ).joinToString("\n")
         previous = current
-        return CallNetworkStats(rtt, loss, jitter, available, limitation == "cpu", limitation, summary)
+        return CallNetworkStats(rtt, loss, jitter, available, limitation == "cpu", limitation, summary,
+            VideoFlowSample(encodedDelta, decodedDelta, sentDelta, receivedDelta, route))
     }
 }

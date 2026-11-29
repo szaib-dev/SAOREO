@@ -1,6 +1,8 @@
 package com.codetic.saoreo
 
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.webrtc.RTCStats
 import org.webrtc.RTCStatsReport
@@ -30,5 +32,19 @@ class CallStatsSamplerTest {
         assertTrue(result.contains("Incoming: 1280×720 · 24.0 fps · 2000.0 kbps"))
         assertTrue(result.contains("TURN relay · UDP"))
         assertTrue(result.contains("Encoder: Unavailable"))
+    }
+
+    @Test fun frameDeltasDistinguishStallsFromCounterResets() {
+        val sampler = CallStatsSampler()
+        assertNull(sampler.read(report(1_000_000, 100, 100, 10)).flow.encodedFrames)
+        val moving = sampler.read(report(2_000_000, 500, 800, 24)).flow
+        assertEquals(14.0, moving.encodedFrames ?: Double.NaN, 0.0)
+        assertEquals(700.0, moving.receivedBytes ?: Double.NaN, 0.0)
+        val still = sampler.read(report(3_000_000, 500, 900, 24)).flow
+        assertEquals(0.0, still.decodedFrames ?: Double.NaN, 0.0)
+        assertEquals(100.0, still.receivedBytes ?: Double.NaN, 0.0)
+        val reset = sampler.read(report(4_000_000, 0, 0, 0)).flow
+        assertNull(reset.encodedFrames)
+        assertNull(reset.receivedBytes)
     }
 }

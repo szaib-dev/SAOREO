@@ -817,7 +817,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                                     .pointerInput(id) {
                                         detectTapGestures(onDoubleTap = { expandedCamera = if (expandedCamera == id) null else id })
                                     }
-                                CameraTile(peer?.name ?: "Partner", calling.remoteVideo, peer?.camera == true && peer.online,
+                                CameraTile(peer?.name ?: "Partner", calling.remoteVideo, peer?.camera == true,
                                     call, false, preview(peer?.id ?: "partner"), fill = !calling.remoteSharing, clipVideo = true)
                                 CameraTile(if (calling.sharing) "Your screen" else "You", calling.localVideo,
                                     calling.camera || calling.sharing, call, !calling.sharing, preview("self"),
@@ -999,7 +999,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 val tile = Modifier.weight(1f).heightIn(max = 210.dp).aspectRatio(4f / 5f)
-                                CameraTile(peer?.name ?: "Partner", calling.remoteVideo, peer?.camera == true && peer.online,
+                                CameraTile(peer?.name ?: "Partner", calling.remoteVideo, peer?.camera == true,
                                     call, false, tile, fill = !calling.remoteSharing, clipVideo = true)
                                 CameraTile(if (calling.sharing) "Your screen" else "You", calling.localVideo,
                                     calling.camera || calling.sharing, call, !calling.sharing, tile, fill = !calling.sharing, clipVideo = true)
@@ -1473,29 +1473,42 @@ internal fun CameraTile(name: String, track: VideoTrack?, enabled: Boolean, call
     chrome: @Composable BoxScope.() -> Unit = {},
 ) {
     val context = LocalContext.current
+    val callState by call.state.collectAsState()
+    val revision = if (track == callState.remoteVideo) callState.videoRenderRevision else 0
     Box(modifier.clip(RoundedCornerShape(if (rounded) 20.dp else 0.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh), contentAlignment = Alignment.Center) {
         if (enabled && track != null) {
             if (clipVideo) {
-                val renderer = remember(call, rounded) { RoundedCameraView(context, call.egl.eglBaseContext, rounded) }
+                var renderAttempt by remember(track) { mutableIntStateOf(0) }
+                val renderer = remember(call, rounded, revision, renderAttempt) { RoundedCameraView(context, call.egl.eglBaseContext, rounded) }
+                LaunchedEffect(renderer) {
+                    while (true) {
+                        kotlinx.coroutines.delay(7000)
+                        if (renderer.stalled()) { call.rendererRecovered(); renderAttempt++; break }
+                    }
+                }
+                key(renderer) {
                 DisposableEffect(renderer, track) {
                     runCatching { track.addSink(renderer) }
                     onDispose { runCatching { track.removeSink(renderer) } }
                 }
                 AndroidView(factory = { renderer }, update = { it.configure(fill, mirror) },
                     onRelease = { it.release() }, modifier = Modifier.fillMaxSize())
+                }
             } else {
-                val renderer = remember(call, fill, overlay) { SurfaceViewRenderer(context).apply {
+                val renderer = remember(call, fill, overlay, revision) { SurfaceViewRenderer(context).apply {
                     init(call.egl.eglBaseContext, null)
                     setScalingType(if (fill) RendererCommon.ScalingType.SCALE_ASPECT_FILL else RendererCommon.ScalingType.SCALE_ASPECT_FIT)
                     setEnableHardwareScaler(true)
                     setZOrderMediaOverlay(overlay)
                 } }
+                key(renderer) {
                 DisposableEffect(renderer, track) {
                     runCatching { track.addSink(renderer) }
                     onDispose { runCatching { track.removeSink(renderer) } }
                 }
                 AndroidView(factory = { renderer }, update = { it.setMirror(mirror) },
                     onRelease = { it.release() }, modifier = Modifier.fillMaxSize())
+                }
             }
         }
         else Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {

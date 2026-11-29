@@ -20,6 +20,8 @@ internal class RoundedCameraView(context: Context, eglContext: EglBase.Context, 
     private var fill = false
     private var released = false
     @Volatile private var sourceAspect = 0f
+    @Volatile private var lastFrame = 0L
+    private var lastSurfaceUpdate = 0L
 
     init {
         renderer.init(eglContext, EglBase.CONFIG_PLAIN, GlRectDrawer())
@@ -42,6 +44,7 @@ internal class RoundedCameraView(context: Context, eglContext: EglBase.Context, 
     }
 
     override fun onFrame(frame: VideoFrame) {
+        lastFrame = android.os.SystemClock.elapsedRealtime()
         val aspect = frame.rotatedWidth.toFloat() / frame.rotatedHeight.coerceAtLeast(1)
         if (aspect != sourceAspect) {
             sourceAspect = aspect
@@ -52,13 +55,21 @@ internal class RoundedCameraView(context: Context, eglContext: EglBase.Context, 
 
     override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
         if (!released) {
+            lastSurfaceUpdate = android.os.SystemClock.elapsedRealtime()
             updateLayout()
             renderer.createEglSurface(texture)
         }
     }
 
     override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = updateLayout()
-    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {
+        lastSurfaceUpdate = android.os.SystemClock.elapsedRealtime()
+    }
+    fun stalled(): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        return !released && isAvailable && isShown && lastFrame > 0 &&
+            now - lastFrame < 2000 && lastSurfaceUpdate > 0 && now - lastSurfaceUpdate >= 7000
+    }
 
     override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
         if (released) return true

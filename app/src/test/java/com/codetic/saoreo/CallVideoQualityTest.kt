@@ -81,4 +81,19 @@ class CallVideoQualityTest {
         repeat(2) { maximum.update(sample(4_500_000.0)) }
         assertEquals(CallVideoProfile(1080, 30), maximum.profile)
     }
+
+    @Test fun pausedVideoPeriodicallyProbesWithoutForcingHighBitrate() {
+        val quality = CallVideoQuality(CallQualityMode.MAXIMUM, 1440)
+        repeat(2) { quality.update(sample(100_000.0)) }
+        assertEquals(0, quality.profile.height)
+        repeat(10) { quality.update(sample(100_000.0)) }
+        assertEquals(CallVideoProfile(360, 8), quality.profile)
+    }
+
+    @Test fun captureSizeChangePreservesFeasibleAdaptiveTier() {
+        val original = CallVideoQuality(CallQualityMode.MAXIMUM, 1440)
+        repeat(20) { original.update(sample(7_500_000.0)) }
+        assertEquals(CallVideoProfile(1440, 24), original.profile)
+        assertEquals(CallVideoProfile(1080, 30), CallVideoQuality(CallQualityMode.MAXIMUM, 1080, original.profile).profile)
+    }
 }
