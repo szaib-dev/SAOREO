@@ -86,21 +86,34 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     private var localCallProgress: String? = null
     private val pendingEnds = app.getSharedPreferences("together-call-ends", Context.MODE_PRIVATE)
     private var outgoingCallId: String? = null
-    private var notificationGrant: Pair<String, String>? = null
+    private val notificationGrant = app.getSharedPreferences("together-ring-grant", Context.MODE_PRIVATE)
 
     private fun consentPeer(): String? = chatPeer?.let { "${server}:${it.conversation}:${it.partner}" }
 
-    fun notificationAnswerToken(id: String): String {
+    fun notificationAnswerToken(id: String): String? {
+        val now = SystemClock.elapsedRealtime()
+        val ring = state.value.ring?.takeIf { it.id == id && it.incoming && it.until > now } ?: return null
         val nonce = newCallPairingSecret()
-        notificationGrant = id to nonce
+        val secondsLeft = (ring.until - now).coerceAtMost(30_000L)
+        notificationGrant.edit().putString("id", id).putString("nonce", nonce)
+            .putLong("deadline", System.currentTimeMillis() + secondsLeft).apply()
         return nonce
     }
 
     fun consumeNotificationAnswer(id: String?, nonce: String?): String? {
-        if (id == null || nonce == null || notificationGrant != (id to nonce)) return null
-        notificationGrant = null
-        return id.takeIf { state.value.ring?.let { ring -> ring.id == id && ring.incoming && ring.until > SystemClock.elapsedRealtime() } == true }
+        if (id == null || nonce == null || notificationGrant.getString("id", null) != id ||
+            notificationGrant.getString("nonce", null) != nonce) return null
+        val remaining = notificationGrant.getLong("deadline", 0) - System.currentTimeMillis()
+        notificationGrant.edit().clear().apply()
+        if (remaining !in 1L..30_000L) return null
+        val snapshot = state.value
+        if (snapshot.connected && snapshot.ring?.let {
+                it.id == id && it.incoming && it.until > SystemClock.elapsedRealtime()
+            } != true) return null
+        // The activity only accepts once its authenticated pairing socket confirms this exact ring.
+        return id
     }
+
     val appearance = PairedAppearance(app)
     private val chatViewers = mutableSetOf<Any>()
     private val presentedCallMessages = linkedSetOf<String>()
@@ -186,7 +199,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             if (chatPeer != null) TogetherActiveCallService.revokePairedCall()
             callConsent.clear()
             outgoingCallId = null
-            notificationGrant = null
+            notificationGrant.edit().clear().apply()
             presentedCallMessages.clear()
             callMonitor?.cancel()
             knownCallId = null
@@ -233,7 +246,10 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         chat.sync(peer, { route, body -> chatRequest(endpoint, route, body) },
             { request -> transferAttachment(endpoint, peer, request) }, mediaOnly = false,
             reconcileReceipts = reconcile || !socketChat,
-            onInboxPage = { updateChatNotification(peer, state.value.partner.orEmpty()) })
+            onInboxPage = {
+                TogetherMessagingService.scheduleVoiceDownloads(application)
+                updateChatNotification(peer, state.value.partner.orEmpty())
+            })
     }
 
     private suspend fun syncMedia(endpoint: String, peer: ChatPeer) = mediaSync.withLock {
@@ -300,6 +316,13 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         chat.activate(peer)
         syncChat(endpoint, peer)
         notifyUnread(peer, state.optString("partner", "Your partner"))
+    }
+
+    suspend fun refreshVoiceDownloads() = withContext(Dispatchers.Main.immediate) {
+        val endpoint = server ?: return@withContext
+        val peer = chatPeer ?: return@withContext
+        chat.activate(peer)
+        chat.autoDownload(peer, voiceOnly = true) { request -> transferAttachment(endpoint, peer, request) }
     }
 
     suspend fun refreshMedia() = withContext(Dispatchers.Main.immediate) {
@@ -621,9 +644,15 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                     val switched = networkWasLost || activeNetwork?.let { it != network } == true
                     activeNetwork = network
                     networkWasLost = false
-                    if (switched && listening) {
-                        stop()
-                        connect()
+                    if (switched) {
+                        if (listening) {
+                            stop()
+                            connect()
+                        }
+                        if (server != null && state.value.partner != null) {
+                            TogetherMessagingService.scheduleInbox(application)
+                            TogetherMessagingService.scheduleVoiceDownloads(application)
+                        }
                     }
                 }
             }
@@ -653,6 +682,12 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         val ring = result.optJSONObject("ring")
         if (ring == null || ring.optString("id") != id || !ring.optBoolean("incoming") ||
             ring.optLong("remaining") <= 0) {
+            withContext(Dispatchers.Main.immediate) {
+                if (server == endpoint) {
+                    TogetherIncomingNotifications.clear(application, id)
+                    if (mutable.value.ring?.id == id) mutable.value = mutable.value.copy(ring = null)
+                }
+            }
             if (notify) TogetherMessagingService.scheduleInbox(application)
             return
         }
@@ -977,7 +1012,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 val ring = mutable.value.ring
                 if (ring?.id == message.getString("id")) {
                     lastResolvedRing = ring
-                    if (ring.incoming) TogetherIncomingNotifications.clear(application)
+                    if (ring.incoming) TogetherIncomingNotifications.clear(application, ring.id)
                     val accepted = message.optString("outcome") == "accepted"
                     if (!accepted) callConsent.clear()
                     mutable.value = mutable.value.copy(ring = null,

@@ -3,6 +3,7 @@ package com.codetic.saoreo
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
@@ -22,7 +23,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
@@ -59,6 +60,8 @@ internal fun ChatVoiceControls(
     var discardDirection by remember { mutableIntStateOf(0) }
     var dropFrom by remember { mutableStateOf(Offset.Zero) }
     val drop = remember { Animatable(0f) }
+    val holdScale by animateFloatAsState(if (stage == VoiceStage.Held) 1.25f else 1f,
+        tween(145), label = "Recording button scale")
     LaunchedEffect(discardDirection) {
         if (discardDirection != 0) {
             drop.snapTo(0f)
@@ -141,8 +144,7 @@ internal fun ChatVoiceControls(
                 exit = fadeOut(),
             ) {
                 val progress = with(density) { (-drag.y / lockTravel.toPx()).coerceIn(0f, 1f) }
-                Column(Modifier.shadow(5.dp, RoundedCornerShape(22.dp))
-                    .background(colors.surface, RoundedCornerShape(22.dp))
+                Column(Modifier.background(colors.surface, RoundedCornerShape(22.dp))
                     .border(1.dp, colors.primary.copy(alpha = .22f + progress * .78f), RoundedCornerShape(22.dp))
                     .width(42.dp).padding(vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(painterResource(R.drawable.ic_chat_lock), "Slide up to lock recording",
@@ -154,7 +156,7 @@ internal fun ChatVoiceControls(
                 val lid = if (discardDirection != 0) (1f - (drop.value - .64f) / .36f).coerceIn(0f, 1f)
                 else with(density) { (abs(drag.x) / 34.dp.toPx()).coerceIn(.25f, 1f) }
                 Box(Modifier.absoluteOffset(x = targetX, y = targetY).size(43.dp)
-                    .shadow(4.dp, CircleShape).background(colors.errorContainer, CircleShape),
+                    .background(colors.errorContainer, CircleShape),
                     contentAlignment = Alignment.Center) {
                     ChatDiscardBin(lid, colors.onErrorContainer)
                 }
@@ -172,13 +174,10 @@ internal fun ChatVoiceControls(
                 }.size(44.dp).alpha(1f - dropFraction),
                 contentAlignment = Alignment.Center,
             ) {
-                val holding = stage == VoiceStage.Held || disappearing
-                val scale = 1f - .65f * dropFraction
-                Box(Modifier.size(44.dp * scale).shadow(if (holding) 5.dp else 0.dp, CircleShape)
-                    .background(if (holding) colors.primaryContainer else colors.primary, CircleShape),
-                    contentAlignment = Alignment.Center) {
-                    Icon(painterResource(R.drawable.ic_mic), null, Modifier.size(18.dp * scale),
-                        tint = if (holding) colors.onPrimaryContainer else colors.onPrimary)
+                val scale = holdScale * (1f - .65f * dropFraction)
+                Box(Modifier.size(44.dp).graphicsLayer { scaleX = scale; scaleY = scale }
+                    .background(colors.primary, CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(painterResource(R.drawable.ic_mic), null, Modifier.size(18.dp), tint = colors.onPrimary)
                 }
             }
         }

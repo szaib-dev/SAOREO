@@ -249,7 +249,10 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
     fun startRecording(stage: VoiceStage): Boolean {
         if (!allowRecording || sending || voiceStage != VoiceStage.Idle) return false
         return try {
-            recorder.start()
+            recorder.start {
+                voiceStage = VoiceStage.Idle
+                error = "Voice recording stopped."
+            }
             recordTime = 0L
             voiceStage = stage
             error = null
@@ -259,9 +262,9 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
             false
         }
     }
-    fun discardRecording() {
-        recorder.cancel()
-        voiceDraft?.file?.delete()
+    fun discardRecording(feedback: Boolean = false) {
+        recorder.cancel(playFeedback = feedback)
+        if (voiceDraft?.file?.delete() == true && feedback) recorder.discardCue()
         voiceDraft = null
         voiceStage = VoiceStage.Idle
     }
@@ -505,7 +508,12 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
         }
         while (recordTime < 300_000) {
             delay(50)
-            recorder.sample()
+            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
+                runCatching { recorder.sample() }.isFailure) {
+                discardRecording()
+                error = "Microphone is unavailable."
+                return@LaunchedEffect
+            }
             liveLevels = recorder.liveLevels()
             recordTime = recorder.elapsed
         }
@@ -643,9 +651,14 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                             }
                             if (item.attachment == null) Row(verticalAlignment = Alignment.Bottom,
                                 horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                                Text(item.body, Modifier.weight(1f, fill = false),
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 19.sp, letterSpacing = 0.sp),
-                                    fontStyle = if (item.deleted) androidx.compose.ui.text.font.FontStyle.Italic else null)
+                                ChatLongMessage(item.body,
+                                    MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 19.sp, letterSpacing = 0.sp,
+                                        fontStyle = if (item.deleted) androidx.compose.ui.text.font.FontStyle.Italic else null),
+                                    colors.primary, bubbleColor, Modifier.weight(1f, fill = false),
+                                    interactive = selection.isEmpty() && !item.deleted, collapse = !search,
+                                    onSelect = { toggleSelection(item) },
+                                    onReact = { action(item, ChatAction.REACT, if (item.ownReaction == "👍") "" else "👍") },
+                                    onExpansion = { anchored = false })
                                 ChatMessageMetadata(item, bubbleColor, LocalContentColor.current)
                             }
                             else ChatAttachmentBubble(pairing, item, compact = true, interactive = selection.isEmpty(),
@@ -654,8 +667,10 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                             } else null)
                             if (item.attachment != null && !item.attachment.voice &&
                                 item.body.isNotBlank() && item.body != item.attachment.name) {
-                                Text(item.body, Modifier.padding(horizontal = if (visual) 9.dp else 0.dp, vertical = 4.dp),
-                                    style = MaterialTheme.typography.bodyMedium)
+                                ChatLongMessage(item.body, MaterialTheme.typography.bodyMedium, colors.primary, bubbleColor,
+                                    Modifier.padding(horizontal = if (visual) 9.dp else 0.dp, vertical = 4.dp),
+                                    interactive = selection.isEmpty(), collapse = !search, onSelect = { toggleSelection(item) },
+                                    onExpansion = { anchored = false })
                             }
                             if (item.reactions.isNotEmpty()) Text(item.reactions.joinToString(" "),
                                 modifier = if (visual) Modifier.padding(5.dp) else Modifier,
@@ -717,7 +732,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                     alpha = if (voiceStage == VoiceStage.Idle) 1f else 0f
                 })
                 if (voiceStage != VoiceStage.Idle) ChatRecordingBar(voiceStage, voiceDraft?.duration ?: recordTime,
-                    liveLevels, ::discardRecording, Modifier.fillMaxWidth(), cancelArmed = voiceCancelArmed)
+                    liveLevels, { discardRecording(feedback = true) }, Modifier.fillMaxWidth(), cancelArmed = voiceCancelArmed)
             }
 
             if (voiceStage == VoiceStage.Idle && draft.isNotBlank()) FilledIconButton({
@@ -747,7 +762,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                         if (recorder.elapsed < 250) discardRecording() else sendRecording()
                     }
                 },
-                cancelHold = { if (voiceStage == VoiceStage.Held) discardRecording() },
+                cancelHold = { if (voiceStage == VoiceStage.Held) discardRecording(feedback = true) },
                 lock = { if (voiceStage == VoiceStage.Held) voiceStage = VoiceStage.Locked },
                 accessibleStart = { beginVoice(VoiceStage.Locked) },
                 send = ::sendRecording,

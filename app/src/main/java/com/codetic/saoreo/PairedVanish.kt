@@ -200,7 +200,11 @@ internal fun VanishConversation(pairing: TogetherPairing, modifier: Modifier, ac
                                 color = if (message.own) Color(0xFF343849) else Color(0xFF25262D)) {
                                 val media = message.media
                                 if (media == null) {
-                                    Text(message.text, Modifier.widthIn(max = 300.dp).padding(10.dp), color = Color.White)
+                                    val bubble = if (message.own) Color(0xFF343849) else Color(0xFF25262D)
+                                    androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides Color.White) {
+                                        ChatLongMessage(message.text, MaterialTheme.typography.bodyMedium, Color(0xFFD4D8FF), bubble,
+                                            Modifier.widthIn(max = 300.dp).padding(10.dp))
+                                    }
                                 } else {
                                     Column(Modifier.padding(horizontal = 6.dp)) {
                                         TextButton(onClick = { opened = if (opened == message.id) null else message.id }) {

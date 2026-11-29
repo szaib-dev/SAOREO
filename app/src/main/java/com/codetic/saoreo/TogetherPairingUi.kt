@@ -153,13 +153,8 @@ internal fun TogetherPairDialogs(pairing: TogetherPairing, state: PairState, lin
     val incoming = ring?.takeIf { it.incoming && !expired && state.visible }
     DisposableEffect(incoming?.id) {
         incoming?.let { pairing.acknowledgeIncomingAlert(it.id) }
-        val ringtone = incoming?.takeIf { !it.silent && togetherCallAlertsAllowed(context) }?.let {
-            runCatching {
-                RingtoneManager.getRingtone(context, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
-                    ?.apply { isLooping = true; play() }
-            }.getOrNull()
-        }
-        onDispose { ringtone?.stop() }
+        val stop = incoming?.let { startForegroundRing(context, it) }
+        onDispose { stop?.invoke() }
     }
     if (ring == null || expired) return
     val partner = state.partner ?: "Your partner"
@@ -183,15 +178,49 @@ internal fun IncomingCallAlert(ring: PairRing, alertActive: () -> Unit) {
         val alert = !ring.silent && togetherCallAlertsAllowed(context)
         activity?.setShowWhenLocked(alert)
         activity?.setTurnScreenOn(alert)
-        val ringtone = if (alert) runCatching {
-            RingtoneManager.getRingtone(context, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
-                ?.apply { isLooping = true; play() }
-        }.getOrNull() else null
-        onDispose {
-            ringtone?.stop()
+        val stop = startForegroundRing(context, ring) {
             activity?.setShowWhenLocked(false)
             activity?.setTurnScreenOn(false)
         }
+        onDispose {
+            stop()
+            activity?.setShowWhenLocked(false)
+            activity?.setTurnScreenOn(false)
+        }
+    }
+}
+
+private fun startForegroundRing(context: android.content.Context, ring: PairRing, onMuted: () -> Unit = {}): () -> Unit {
+    if (ring.silent || ring.until <= SystemClock.elapsedRealtime() || !togetherCallAlertsAllowed(context)) return {}
+    val ringtone = runCatching {
+        RingtoneManager.getRingtone(context, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
+            ?.apply {
+                audioAttributes = android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build()
+                isLooping = true
+                play()
+            }
+    }.getOrNull() ?: return {}
+    val receiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(receiverContext: android.content.Context, intent: android.content.Intent) {
+            if (!togetherCallAlertsAllowed(receiverContext)) {
+                ringtone.stop()
+                onMuted()
+            }
+        }
+    }
+    val changes = android.content.IntentFilter().apply {
+        addAction(android.app.NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED)
+        addAction(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION)
+    }
+    context.registerReceiver(receiver, changes, android.content.Context.RECEIVER_NOT_EXPORTED)
+    val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    val timeout = Runnable { ringtone.stop(); onMuted() }
+    handler.postDelayed(timeout, (ring.until - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+    return {
+        handler.removeCallbacks(timeout)
+        context.unregisterReceiver(receiver)
+        ringtone.stop()
     }
 }
 

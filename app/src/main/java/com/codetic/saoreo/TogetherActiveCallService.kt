@@ -11,13 +11,42 @@ import android.content.pm.ServiceInfo
 import android.os.IBinder
 import android.os.Handler
 import android.os.Looper
+import android.os.Build
+import android.os.SystemClock
+import android.os.Bundle
+import android.net.Uri
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import java.util.UUID
 import androidx.core.content.ContextCompat
+
+internal const val EXTRA_RESTORE_ACTIVE_CALL = "com.codetic.saoreo.RESTORE_ACTIVE_CALL"
+
+internal class CallNoticeClock {
+    private var connectedWallTime = 0L
+
+    fun eventTime(verifiedAt: Long, nowElapsed: Long, nowWall: Long): Long {
+        if (verifiedAt <= 0) return connectedWallTime
+        if (connectedWallTime == 0L) connectedWallTime = nowWall - (nowElapsed - verifiedAt).coerceAtLeast(0L)
+        return connectedWallTime
+    }
+}
 
 /** Keeps the accepted call eligible to capture audio when another Android activity is visible. */
 class TogetherActiveCallService : Service() {
     private var cameraAllowed = false
     private var notificationOwner: String? = null
+    private var startingVideo = false
+    private var notificationClock = CallNoticeClock()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var updates: Job? = null
+    private var dismissPending: PendingIntent? = null
+    private var returnPending: PendingIntent? = null
+    private var lastNotice: Notice? = null
+
+    private data class Notice(val video: Boolean, val state: String, val since: Long,
+        val name: String, val accent: Int, val photoRevision: Int)
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -33,14 +62,20 @@ class TogetherActiveCallService : Service() {
             }
             cameraAllowed = intent.getBooleanExtra("cameraAllowed", false)
             notificationOwner = request.id
+            startingVideo = intent.getBooleanExtra("video", false)
+            notificationClock = CallNoticeClock()
+            lastNotice = null
             try {
-                promote(false)
-                request.call.start(intent.getBooleanExtra("video", false),
+                ChatRecorder.interruptForCall()
+                promote(false, request.call)
+                request.call.start(startingVideo,
                     !intent.getBooleanExtra("muted", false), intent.getBooleanExtra("speaker", false))
                 check(request.call.state.value.active)
                 check(ownership.promote(request))
                 activeService = this
                 callInProgress.value = true
+                request.call.notificationRingId()?.let { TogetherIncomingNotifications.clear(this, it) }
+                watchNotice(request.id, request.call)
             } catch (_: RuntimeException) {
                 ownership.discard(request)
                 notificationOwner = null
@@ -50,17 +85,20 @@ class TogetherActiveCallService : Service() {
             return START_NOT_STICKY
         }
 
-        val claim = ownership.active ?: return START_NOT_STICKY
+        val claim = ownership.active ?: run {
+            if (ownership.pending == null) stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if (intent.getStringExtra("owner") != claim.id) return START_NOT_STICKY
         val call = claim.call
         if (intent.action == "hangup") {
-            call.hangUp()
+            if (intent.data == Uri.fromParts("saoreo-call", claim.id, null) && call.state.value.active) call.hangUp()
             return START_NOT_STICKY
         }
         val projection = intent.getParcelableExtra("projection", Intent::class.java)
         cameraAllowed = cameraAllowed || intent.getBooleanExtra("cameraAllowed", false)
         try {
-            promote(projection != null || call.state.value.sharing)
+            promote(projection != null || call.state.value.sharing, call)
             if (projection != null) call.shareScreen(projection)
         } catch (_: RuntimeException) {
             if (projection != null) call.reportError("Couldn’t start screen sharing. Open the call and try again.")
@@ -69,34 +107,96 @@ class TogetherActiveCallService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun promote(sharing: Boolean) {
-        val channel = "together-active-call"
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(channel, "Active Together calls", NotificationManager.IMPORTANCE_LOW)
-        )
+    private val manager get() = getSystemService(NotificationManager::class.java)
+    private val pairing get() = (application as SaoreoApp).pairing
+    private val notificationChannel = "together-active-call"
+
+    private fun presentation(state: TogetherCallState): Notice {
+        val now = notificationClock.eventTime(state.connectedAtMs, SystemClock.elapsedRealtime(), System.currentTimeMillis())
+        val connection = when {
+            now == 0L -> "Connecting"
+            state.connection == "Connected" -> ""
+            else -> "Reconnecting"
+        }
+        val protectName = getSharedPreferences("together-lock", MODE_PRIVATE).getBoolean("enabled", false)
+        return Notice(startingVideo || state.videoUpgraded, connection, now,
+            if (protectName) "" else pairing.state.value.partner.orEmpty(),
+            pairing.appearance.theme.value.accent, if (protectName) 0 else pairing.appearance.photoRevision.value)
+    }
+
+    private fun watchNotice(owner: String, call: TogetherCall) {
+        updates?.cancel()
+        updates = scope.launch {
+            combine(call.state, pairing.state, pairing.appearance.theme, pairing.appearance.photoRevision) { state, _, _, _ ->
+                if (state.active) presentation(state) else null
+            }.distinctUntilChanged().collect { notice ->
+                if (notice != null && ownership.active?.id == owner && lastNotice != notice) {
+                    runCatching { manager.notify(NOTIFICATION_ID, notification(owner, notice)) }
+                        .onSuccess { lastNotice = notice }
+                }
+            }
+        }
+    }
+
+    private fun notification(owner: String, notice: Notice): Notification {
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val open = PendingIntent.getActivity(this, 0, Intent(this, TogetherActivity::class.java)
+            .setAction(EXTRA_RESTORE_ACTIVE_CALL).setData(Uri.fromParts("saoreo-open-call", owner, null))
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP), flags)
-        val session = notificationOwner ?: return
         val hangup = PendingIntent.getService(this, 1, Intent(this, javaClass).setAction("hangup")
-            .setData(android.net.Uri.fromParts("saoreo-call", session, null)).putExtra("owner", session), flags)
-        val pairing = (application as SaoreoApp).pairing
-        val notice = Notification.Builder(this, channel).setSmallIcon(R.drawable.ic_call_ongoing_notification)
-            .setContentTitle(if (sharing) "Sharing your screen" else "Together call in progress")
-            .setColor(pairing.appearance.theme.value.accent)
-            .setContentIntent(open).setOngoing(true).setCategory(Notification.CATEGORY_CALL)
-            .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setStyle(Notification.CallStyle.forOngoingCall(
-                PairedChatNotifications.partner(this, pairing.state.value.partner ?: "Together call"),
-                hangup).setDeclineButtonColorHint(0xffff4f51.toInt()))
-            .build()
+            .setData(Uri.fromParts("saoreo-call", owner, null)).putExtra("owner", owner), flags)
+        dismissPending = hangup
+        returnPending = open
+        val icon = ongoingCallIcon(notice.video)
+        val type = if (notice.video) "Video call" else "Audio call"
+        val body = if (notice.state.isBlank()) type else "$type · ${notice.state}"
+        val publicNotice = Notification.Builder(this, notificationChannel).setSmallIcon(icon)
+            .setContentTitle("SAOREO").setContentText(body).build()
+        val name = notice.name.ifBlank { "SAOREO" }
+        val person = if (notice.name.isBlank()) android.app.Person.Builder().setName(name).build()
+            else PairedChatNotifications.partner(this, name)
+        val builder = Notification.Builder(this, notificationChannel).setSmallIcon(icon)
+            .setContentTitle(name).setContentText(body).setContentIntent(open)
+            .setColor(notice.accent).setOnlyAlertOnce(true).setOngoing(true)
+            .setShowWhen(notice.since > 0).setUsesChronometer(notice.since > 0)
+            .setCategory(Notification.CATEGORY_CALL).setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotice).setAllowSystemGeneratedContextualActions(false)
+            .setStyle(Notification.CallStyle.forOngoingCall(person, hangup).setIsVideo(notice.video)
+                .setDeclineButtonColorHint(0xffff4f51.toInt()))
+        if (notice.since > 0) {
+            builder.setWhen(notice.since)
+            if (Build.VERSION.SDK_INT >= 36 && manager.canPostPromotedNotifications()) {
+                builder.addExtras(Bundle().apply { putBoolean("android.requestPromotedOngoing", true) })
+            }
+        }
+        return builder.build()
+    }
+
+    private fun promote(sharing: Boolean, call: TogetherCall) {
+        val owner = notificationOwner ?: return
+        manager.createNotificationChannel(NotificationChannel(
+            notificationChannel, "Active Together calls", NotificationManager.IMPORTANCE_LOW).apply {
+            setSound(null, null)
+            enableVibration(false)
+        })
+        val notice = presentation(call.state.value)
         val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
             (if (cameraAllowed) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0) or
             (if (sharing) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0)
-        startForeground(84, notice, types)
+        startForeground(NOTIFICATION_ID, notification(owner, notice), types)
+        lastNotice = notice
+    }
+
+    private fun removeNotification() {
+        updates?.cancel()
+        dismissPending?.cancel()
+        returnPending?.cancel()
+        stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     override fun onDestroy() {
+        scope.cancel()
+        removeNotification()
         if (activeService === this) {
             activeService = null
             ownership.active?.call?.let { call ->
@@ -109,8 +209,10 @@ class TogetherActiveCallService : Service() {
     }
 
     companion object {
+        private const val NOTIFICATION_ID = 84
         private val callInProgress = kotlinx.coroutines.flow.MutableStateFlow(false)
         internal val inCall: kotlinx.coroutines.flow.StateFlow<Boolean> = callInProgress
+        internal fun microphoneReserved(): Boolean = ownership.pending != null || ownership.active != null
         internal fun activeChatSession(): String? = ownership.active?.call?.activeChatSession()
         internal fun revokePairedCall() {
             (ownership.active ?: ownership.pending)?.call?.revokePairedSession()
@@ -157,11 +259,12 @@ class TogetherActiveCallService : Service() {
         }
 
         internal fun projectionEnded(call: TogetherCall) {
-            if (ownership.active?.call === call) runCatching { activeService?.promote(false) }
+            if (ownership.active?.call === call) runCatching { activeService?.promote(false, call) }
         }
 
         internal fun end(context: Context, call: TogetherCall) {
             if (ownership.release(call)) {
+                activeService?.removeNotification()
                 callInProgress.value = false
                 context.stopService(Intent(context, TogetherActiveCallService::class.java))
             }

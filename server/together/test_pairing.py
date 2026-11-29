@@ -288,6 +288,28 @@ class PairingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent['queued'], (await request(a, 'chat-send', 2, id=message, envelope=envelope))['queued'])
         self.assertEqual([], (await request(b, 'chat-sync', 6))['inbox'])
 
+    async def test_cancelled_ring_wakes_background_recipient_without_marking_it_missed(self):
+        await self.pair()
+        token = secrets.token_urlsafe(32)
+        async with self.client.post('/together/api/pair/push', headers=self.auth(self.b),
+                                    json=dict(token=token, enabled=True)) as registration:
+            self.assertEqual(200, registration.status)
+        caller = await self.socket(self.a)
+        try:
+            with patch.object(self.service.pairing.fcm, 'resolve_ring', return_value=PushResult(PushStatus.SENT)) as wake:
+                await caller.send_json(dict(type='ring', kind='audio'))
+                ringing = await self.event(caller, 'pairState', lambda event: event.get('ring') is not None)
+                ring_id = ringing['ring']['id']
+                await caller.send_json(dict(type='cancel', id=ring_id))
+                self.assertEqual('cancelled', (await self.event(caller, 'ringResult'))['outcome'])
+                wake.assert_awaited_once_with(token, ring_id)
+                _, state = await self.post('state', self.b)
+                self.assertIsNone(state['ring'])
+                _, history = await self.post('chat-sync', self.b, conversation=state['conversation'])
+                self.assertEqual(['cancelled'], [call['outcome'] for call in history['calls']])
+        finally:
+            await caller.close()
+
     async def test_two_offline_calls_keep_times_and_never_replay_ringing(self):
         await self.pair()
         sender = hashlib.sha256(self.a.encode()).hexdigest()

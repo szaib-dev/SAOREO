@@ -262,6 +262,8 @@ class TogetherActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         readLink(intent)
+        if (intent.action == EXTRA_RESTORE_ACTIVE_CALL && currentSession?.callController?.state?.value?.active == true)
+            expandFloatingCall()
     }
 
     override fun onResume() {
@@ -278,8 +280,12 @@ class TogetherActivity : ComponentActivity() {
 
     private fun readLink(intent: Intent) {
         val ringing = (intent.getBooleanExtra(EXTRA_SHOW_RING, false) || intent.hasExtra(EXTRA_PAIR_ANSWER)) &&
-            pairing.state.value.ring?.let { it.incoming && !it.silent } == true && togetherCallAlertsAllowed(this)
-        if (ringing) { setShowWhenLocked(true); setTurnScreenOn(true) }
+            pairing.state.value.ring?.let { ring ->
+                ring.incoming && !ring.silent && ring.until > SystemClock.elapsedRealtime() &&
+                    intent.data?.takeIf { it.scheme == "saoreo-ring" }?.schemeSpecificPart == ring.id
+            } == true && togetherCallAlertsAllowed(this)
+        setShowWhenLocked(ringing)
+        setTurnScreenOn(ringing)
         val uri = intent.data?.let { data ->
             val secret = intent.getStringExtra("callSecret")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{43}")) }
             if (data.fragment == null && secret != null) data.buildUpon().fragment(secret).build() else data
@@ -489,7 +495,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     }
     LaunchedEffect(notificationAnswer, paired.ring?.id, paired.connected) {
         val id = notificationAnswer ?: return@LaunchedEffect
-        val ring = paired.ring?.takeIf { it.incoming && it.id == id }
+        val ring = paired.ring?.takeIf { it.incoming && it.id == id && it.until > SystemClock.elapsedRealtime() }
         if (paired.connected && ring != null) {
             val sent = if (ring.kind == PairKind.VIDEO) answerIncomingVideo(ring) else pairing.answer(id, true)
             if (sent || acceptingVideoId == id) clearNotificationAnswer()

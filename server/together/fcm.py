@@ -48,6 +48,13 @@ class FcmSender:
         self.lock = asyncio.Lock()
 
     async def send(self, token, identifier, ttl):
+        data = {'type': 'chat_wake'} if identifier is None else {'type': 'call_wake', 'ring': identifier}
+        return await self.send_data(token, data, min(ttl, 86400 if identifier is None else 30), 'HIGH')
+
+    async def resolve_ring(self, token, identifier):
+        return await self.send_data(token, {'type': 'call_resolved', 'ring': identifier}, 30, 'NORMAL')
+
+    async def send_data(self, token, data, ttl, priority):
         if self.credentials is None or ttl <= 0:
             return PushResult(PushStatus.FAILED)
         try:
@@ -59,8 +66,8 @@ class FcmSender:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as http:
                 async with http.post(f'https://fcm.googleapis.com/v1/projects/{self.project}/messages:send',
                         headers={'Authorization': f'Bearer {access}'}, json={'message': {
-                            'token': token, 'data': {'type': 'chat_wake'} if identifier is None else {'type': 'call_wake', 'ring': identifier},
-                            'android': {'priority': 'HIGH', 'ttl': f'{max(1, min(ttl, 86400 if identifier is None else 30))}s',
+                            'token': token, 'data': data,
+                            'android': {'priority': priority, 'ttl': f'{ttl}s',
                                         'restricted_package_name': 'com.codetic.saoreo'}}}) as response:
                     if response.status == 200:
                         return PushResult(PushStatus.SENT)

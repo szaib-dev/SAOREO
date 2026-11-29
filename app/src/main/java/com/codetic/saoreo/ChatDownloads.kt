@@ -55,3 +55,13 @@ internal class ChatDownloads(private val scope: CoroutineScope) {
         mutable.value = mutable.value.filterKeys { prefix != null && it.startsWith(prefix) }
     }
 }
+
+internal fun retryableVoiceTransfer(error: java.io.IOException): Boolean = when (error) {
+    is ChatHttpError -> error.code == 404 || error.code == 408 || error.code == 429 || error.code in 500..599
+    is java.io.InterruptedIOException, is java.net.SocketException, is java.net.UnknownHostException,
+    is java.io.EOFException -> true
+    else -> false
+}
+
+internal fun voiceDownloadFraction(bytes: Long?, total: Long): Float? =
+    bytes?.takeIf { total > 0 }?.let { it.coerceIn(0, total).toFloat() / total.toFloat() }

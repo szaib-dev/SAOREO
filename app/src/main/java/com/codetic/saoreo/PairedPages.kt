@@ -428,8 +428,9 @@ internal fun SharedContentPage(pairing: TogetherPairing, back: () -> Unit) {
             select(item)
             return
         }
-        val url = if (tab == SharedChatTab.Links) chatUrl.find(item.body)?.value else null
-        if (url != null) runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+        val url = if (tab == SharedChatTab.Links) chatWebLinks(item.body).firstOrNull()?.destination else null
+        if (url != null) runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url).normalizeScheme())
+            .apply { selector = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_BROWSER) }) }
             .onFailure { status = "Couldn’t open this link." }
         else active = item
     }
@@ -449,7 +450,7 @@ internal fun SharedContentPage(pairing: TogetherPairing, back: () -> Unit) {
                     sharing = true
                     status = null
                     try {
-                        val links = chosen.flatMap { message -> chatUrl.findAll(message.body).map { it.value }.toList() }
+                        val links = chosen.flatMap { message -> chatWebLinks(message.body).map { it.destination } }
                         if (tab == SharedChatTab.Links) shareTogetherLink(context, links.joinToString("\n"), "Share links")
                         else {
                             val urls = ArrayList<Uri>()
@@ -488,7 +489,7 @@ internal fun SharedContentPage(pairing: TogetherPairing, back: () -> Unit) {
             LazyColumn {
                 items(entries, key = { "${it.outgoing}:${it.id}" }) { item ->
                     val info = item.attachment
-                    val url = if (tab == SharedChatTab.Links) chatUrl.find(item.body)?.value else null
+                    val url = if (tab == SharedChatTab.Links) chatWebLinks(item.body).firstOrNull()?.destination else null
                     ListItem(headlineContent = {
                         Text(info?.name ?: url ?: item.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }, supportingContent = {
@@ -509,7 +510,6 @@ internal fun SharedContentPage(pairing: TogetherPairing, back: () -> Unit) {
     }
 }
 
-private val chatUrl = Regex("https?://[^\\s<>]+", RegexOption.IGNORE_CASE)
 
 @Composable
 private fun SharedThumbnail(pairing: TogetherPairing, message: PairedMessage) {

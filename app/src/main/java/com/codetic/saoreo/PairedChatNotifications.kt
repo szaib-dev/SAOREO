@@ -43,7 +43,9 @@ internal object PairedChatNotifications {
     fun partner(context: Context, name: String, peer: String? = null): Person {
         val person = Person.Builder().setName(name).setImportant(true)
         if (peer != null) person.setKey(peer)
-        partnerPhoto(context)?.let { person.setIcon(android.graphics.drawable.Icon.createWithBitmap(it)) }
+        val accent = (context.applicationContext as? SaoreoApp)?.pairing?.appearance?.theme?.value?.accent
+            ?: TOGETHER_NOTIFY_LIME
+        person.setIcon(android.graphics.drawable.Icon.createWithBitmap(avatar(context, name, accent)))
         return person.build()
     }
 
@@ -234,8 +236,11 @@ internal object PairedChatNotifications {
             .putExtra("openCallHistory", true).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
         val originalTime = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT)
             .format(java.util.Date(call.time))
-        manager.notify(call.id, 76, Notification.Builder(context, channel).setSmallIcon(R.drawable.ic_call_incoming_notification)
-            .setColor(TOGETHER_NOTIFY_LIME).setCategory(Notification.CATEGORY_MISSED_CALL)
+        val accent = (context.applicationContext as SaoreoApp).pairing.appearance.theme.value.accent
+        manager.notify(call.id, 76, Notification.Builder(context, channel).setSmallIcon(missedCallIcon(call.kind))
+            .setPublicVersion(Notification.Builder(context, channel).setSmallIcon(missedCallIcon(call.kind))
+                .setContentTitle("SAOREO").setContentText("Missed ${call.kind.title.lowercase()}").build())
+            .setColor(accent).setCategory(Notification.CATEGORY_MISSED_CALL)
             .setContentTitle("Missed ${call.kind.title.lowercase()}").setContentText("$name · $originalTime")
             .setWhen(call.time).setShowWhen(true).setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(open).setAutoCancel(true).build())

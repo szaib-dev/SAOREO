@@ -1531,6 +1531,8 @@ internal class TogetherCall(private val context: Context, private val session: T
         adm.setPreferredInputDevice(null)
         audioManager.clearCommunicationDevice(); audioManager.mode = oldMode
     }
+    internal fun notificationRingId(): String? = session.state.value.pairedCallId
+
     fun hangUp() {
         stop()
         if (session.state.value.pairKind in setOf(PairKind.AUDIO, PairKind.VIDEO) && session.state.value.media == null) session.leave()

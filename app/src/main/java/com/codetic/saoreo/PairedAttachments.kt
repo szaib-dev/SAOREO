@@ -125,6 +125,7 @@ internal class PairedAttachments(private val context: Context) {
     private val root = File(context.filesDir, "paired-media")
     private val downloads = Semaphore(2)
     private val previewDownloads = Semaphore(2)
+    private val voiceDownloads = Semaphore(1)
     private val cacheClear = Mutex()
     private val downloadLocks = Array(16) { Mutex() }
     private val mutableProgress = kotlinx.coroutines.flow.MutableStateFlow<Map<String, ChatTransferProgress>>(emptyMap())
@@ -341,7 +342,7 @@ internal class PairedAttachments(private val context: Context) {
 
     fun size(peer: ChatPeer): Pair<Long, Long> = directorySize(File(root, peer.conversation)) to directorySize(cache)
 
-    suspend fun clearCache() = cacheClear.withLock { downloads.withPermit { downloads.withPermit { withContext(Dispatchers.IO) { cache.deleteRecursively() } } } }
+    suspend fun clearCache() = cacheClear.withLock { downloads.withPermit { downloads.withPermit { voiceDownloads.withPermit { withContext(Dispatchers.IO) { cache.deleteRecursively() } } } } }
 
     fun cached(peer: ChatPeer, author: String, item: ChatAttachment): File =
         File(File(cache, folder(peer, author, item.id).relativeTo(root).path), item.storedName)
@@ -352,7 +353,7 @@ internal class PairedAttachments(private val context: Context) {
 
     suspend fun open(peer: ChatPeer, author: String, item: ChatAttachment, key: ByteArray,
         preview: Boolean = false, transfer: suspend (AttachmentRequest) -> String): File = downloadLocks[(item.id.hashCode() and Int.MAX_VALUE) % downloadLocks.size].withLock {
-        (if (preview) previewDownloads else downloads).withPermit {
+        (if (preview) previewDownloads else if (item.voice) voiceDownloads else downloads).withPermit {
         withContext(Dispatchers.IO) {
             val dir = folder(peer, author, item.id).apply { mkdirs() }
             val viewDir = File(cache, dir.relativeTo(root).path).apply { mkdirs() }

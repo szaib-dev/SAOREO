@@ -480,28 +480,34 @@ internal class PairedChat(private val context: Context, private val databaseName
 
     suspend fun clearMediaCache() { ChatThumbnailCache.clear(); attachments.clearCache() }
 
-    suspend fun autoDownload(peer: ChatPeer, transfer: suspend (AttachmentRequest) -> String) {
+    suspend fun autoDownload(peer: ChatPeer, voiceOnly: Boolean = false, transfer: suspend (AttachmentRequest) -> String) {
         val recent = onDatabase {
-            if (active != peer) emptyList() else readMessages(peer, 32).takeLast(24).asReversed()
+            if (active != peer) emptyList() else readMessages(peer, if (voiceOnly) 150 else 32)
+                .takeLast(if (voiceOnly) 150 else 24).asReversed()
         }
         val candidates = recent.filter { message ->
             val item = message.attachment
-            !message.outgoing && item != null && message.remoteTransferState !in setOf("cancelled", "failed") &&
-                "${peer.conversation}:${item.id}" !in pausedDownloads.value && !attachments.contains(peer, peer.partner, item)
-        }.sortedBy { it.attachment?.size }.take(20)
-        val slots = Semaphore(if (BulkTransferBudget.realtime()) 1 else 2)
-        val deferred = coroutineScope {
+            val downloadKey = item?.let { "${peer.conversation}:${it.id}" }
+            !message.outgoing && item != null && item.voice == voiceOnly &&
+                message.remoteTransferState !in setOf("cancelled", "failed") &&
+                downloadKey !in pausedDownloads.value &&
+                (!voiceOnly || downloadStates.value[downloadKey] != ChatDownloads.State.Failed) &&
+                !attachments.contains(peer, peer.partner, item)
+        }.sortedBy { it.attachment?.size }.let { if (voiceOnly) it else it.take(20) }
+        val slots = Semaphore(if (voiceOnly) 4 else if (BulkTransferBudget.realtime()) 1 else 2)
+        val results = coroutineScope {
             candidates.map { message -> async {
                 slots.withPermit {
                     try { openAttachment(peer, message, transfer = transfer); false }
                     catch (cancel: CancellationException) { throw cancel }
                     catch (_: AttachmentDownloadPaused) { false }
-                    catch (error: ChatHttpError) { error.code != 410 }
-                    catch (_: java.io.IOException) { true }
+                    catch (error: ChatHttpError) { !voiceOnly && error.code != 410 }
+                    catch (_: java.io.IOException) { !voiceOnly }
+                    catch (_: com.nimbusds.jose.JOSEException) { false }
                 }
             } }.awaitAll()
         }
-        if (deferred.any { it }) throw java.io.IOException("Some attachments are still transferring")
+        if (results.any { it }) throw java.io.IOException("Some attachments are still transferring")
     }
 
     suspend fun exportBackup(peer: ChatPeer, uri: Uri, password: CharArray) = onDatabase {
@@ -680,7 +686,7 @@ internal class PairedChat(private val context: Context, private val databaseName
             AND NOT EXISTS (SELECT 1 FROM message e WHERE e.conversation=m.conversation AND e.target=m.id
                 AND e.target_outgoing=m.outgoing AND e.outgoing=m.outgoing AND e.status>=0 AND e.event='delete')
             AND ((m.attachment IS NOT NULL AND json_extract(m.attachment,'$.voice')=0)
-                OR (m.attachment IS NULL AND ($body LIKE '%https://%' OR $body LIKE '%http://%')))""",
+                OR (m.attachment IS NULL AND ($body LIKE '%https://%' OR $body LIKE '%http://%' OR $body LIKE '%www.%')))""",
             arrayOf(peer.conversation)).use { cursor ->
             if (cursor.moveToFirst()) cursor.getLong(0) else 0L
         }
@@ -708,16 +714,20 @@ internal class PairedChat(private val context: Context, private val databaseName
     fun startDownload(peer: ChatPeer, message: PairedMessage, transfer: suspend (AttachmentRequest) -> String): kotlinx.coroutines.Deferred<File> {
         val item = requireNotNull(message.attachment)
         return downloads.start("${peer.conversation}:${item.id}") {
-            suspend fun download(attempt: Int): File {
-                return try {
-                    openAttachmentFile(peer, message, false, transfer)
-                } catch (failure: ChatHttpError) {
-                    if (failure.code != 404 || attempt == 4) throw failure
+            var attempt = 0
+            while (true) {
+                try {
+                    return@start openAttachmentFile(peer, message, false, transfer)
+                } catch (failure: java.io.IOException) {
+                    val retryable = if (item.voice) retryableVoiceTransfer(failure)
+                        else failure is ChatHttpError && failure.code == 404
+                    if (!retryable || attempt == 4) throw failure
                     kotlinx.coroutines.delay(1500L shl attempt)
-                    download(attempt + 1)
+                    attempt++
                 }
             }
-            download(0)
+            @Suppress("UNREACHABLE_CODE")
+            error("Download loop exited")
         }
     }
 
@@ -1180,7 +1190,7 @@ internal class PairedChat(private val context: Context, private val databaseName
             SharedChatTab.Media -> "m.attachment IS NOT NULL AND (json_extract(m.attachment,'$.mime') LIKE 'image/%' OR json_extract(m.attachment,'$.mime') LIKE 'video/%')"
             SharedChatTab.Voice -> "json_extract(m.attachment,'$.voice')=1"
             SharedChatTab.Files -> "m.attachment IS NOT NULL AND json_extract(m.attachment,'$.voice')=0 AND json_extract(m.attachment,'$.mime') NOT LIKE 'image/%' AND json_extract(m.attachment,'$.mime') NOT LIKE 'video/%'"
-            SharedChatTab.Links -> "m.attachment IS NULL AND (coalesce($edit,m.body) LIKE '%https://%' OR coalesce($edit,m.body) LIKE '%http://%')"
+            SharedChatTab.Links -> "m.attachment IS NULL AND (coalesce($edit,m.body) LIKE '%https://%' OR coalesce($edit,m.body) LIKE '%http://%' OR coalesce($edit,m.body) LIKE '%www.%')"
             null -> ""
         }.let { if (it.isEmpty()) "" else "AND NOT ($deleted) AND ($it)" }
         val target = if (reference == null) "" else "AND m.id=? AND m.outgoing=?"

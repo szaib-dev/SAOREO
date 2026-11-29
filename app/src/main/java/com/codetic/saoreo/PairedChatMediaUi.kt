@@ -38,6 +38,8 @@ import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
 internal class PairedMediaProvider : FileProvider()
@@ -46,11 +48,19 @@ internal class ChatRecorder(private val context: Context) {
     private var recorder: MediaRecorder? = null
     private var file: File? = null
     private var start = 0L
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var cue: MediaPlayer? = null
+    private var cueTimeout: Runnable? = null
+    private var discardScheduled: Runnable? = null
+    private var feedbackPausedAt: Long? = null
+    private var pausedFor = 0L
+    private var routedDevice: android.media.AudioDeviceInfo? = null
     private val levels = ArrayList<Int>()
-    val elapsed get() = (SystemClock.elapsedRealtime() - start).coerceAtLeast(0)
+    val elapsed get() = ((feedbackPausedAt ?: SystemClock.elapsedRealtime()) - start - pausedFor).coerceAtLeast(0)
 
-    fun start() {
-        check(recorder == null)
+    fun start(onInterrupted: () -> Unit) {
+        check(recorder == null && active == null && !TogetherActiveCallService.microphoneReserved())
+        cueOwner?.stopCue()
         val output = File.createTempFile("voice-", ".m4a", context.cacheDir)
         val input = MediaRecorder(context)
         try {
@@ -62,6 +72,7 @@ internal class ChatRecorder(private val context: Context) {
             input.setAudioEncodingBitRate(64000)
             input.setOutputFile(output.absolutePath)
             input.prepare()
+            input.setOnErrorListener { failed, _, _ -> if (recorder === failed) { cancel(); onInterrupted() } }
             input.start()
         } catch (failure: Exception) {
             input.release()
@@ -69,14 +80,42 @@ internal class ChatRecorder(private val context: Context) {
             throw failure
         }
         recorder = input
+        active = this to onInterrupted
         file = output
         start = SystemClock.elapsedRealtime()
+        pausedFor = 0
+        routedDevice = null
         levels.clear()
+        input.addOnRoutingChangedListener({ routing ->
+            if (recorder === input && feedbackPausedAt == null) {
+                val previous = routedDevice
+                val current = routing.routedDevice
+                routedDevice = current
+                if (previous != null && previous.id != current?.id && previous.type in bluetoothInputs) {
+                    cancel()
+                    onInterrupted()
+                }
+            }
+        }, handler)
+        if (feedbackAllowed() && runCatching { input.pause() }.isSuccess) {
+            feedbackPausedAt = SystemClock.elapsedRealtime()
+            playCue(R.raw.voice_record_start) {
+                // Wait for the speaker tail before re-enabling capture.
+                handler.postDelayed({
+                    if (recorder === input) {
+                        pausedFor += SystemClock.elapsedRealtime() - (feedbackPausedAt ?: SystemClock.elapsedRealtime())
+                        feedbackPausedAt = null
+                        if (runCatching { input.resume() }.isFailure) { cancel(); onInterrupted() }
+                    }
+                }, 85L)
+            }
+        }
     }
 
     fun liveLevels(): List<Int> = levels.takeLast(160)
 
     fun sample() {
+        if (feedbackPausedAt != null) return
         val amplitude = recorder?.maxAmplitude ?: return
         levels.add(amplitude.coerceIn(0, 32767))
     }
@@ -85,7 +124,10 @@ internal class ChatRecorder(private val context: Context) {
         val input = recorder ?: return null
         val output = checkNotNull(file)
         recorder = null
+        if (active?.first === this) active = null
         file = null
+        feedbackPausedAt = null
+        stopCue()
         try {
             input.stop()
         } catch (_: RuntimeException) {
@@ -115,11 +157,74 @@ internal class ChatRecorder(private val context: Context) {
         return RecordedNote(output, duration, waveform)
     }
 
-    fun cancel() {
-        recorder?.let { runCatching { it.stop() }; it.release() }
+    fun cancel(playFeedback: Boolean = false) {
+        val input = recorder
+        val discarded = file != null
         recorder = null
+        if (active?.first === this) active = null
+        feedbackPausedAt = null
+        stopCue()
+        input?.let { runCatching { it.stop() }; it.release() }
         file?.delete()
         file = null
+        if (discarded && playFeedback) discardCue(190L)
+    }
+
+    fun discardCue(delay: Long = 0L) {
+        if (!feedbackAllowed()) return
+        cueOwner?.stopCue()
+        cueOwner = this
+        discardScheduled = Runnable {
+            discardScheduled = null
+            if (feedbackAllowed()) playCue(R.raw.voice_record_discard) {} else stopCue()
+        }.also { handler.postDelayed(it, delay) }
+    }
+
+    private fun feedbackAllowed() = !TogetherActiveCallService.microphoneReserved() && togetherCallAlertsAllowed(context)
+
+    private fun stopCue() {
+        discardScheduled?.let(handler::removeCallbacks)
+        discardScheduled = null
+        if (cueOwner === this) cueOwner = null
+        cueTimeout?.let(handler::removeCallbacks)
+        cueTimeout = null
+        cue?.release()
+        cue = null
+    }
+
+    private fun playCue(resource: Int, finished: () -> Unit) {
+        stopCue()
+        val attributes = android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+        val player = runCatching { MediaPlayer.create(context, resource, attributes, 0) }.getOrNull()
+        if (player == null) { finished(); return }
+        cue = player
+        cueOwner = this
+        fun complete() {
+            if (cue !== player) return
+            stopCue()
+            finished()
+        }
+        player.setVolume(.35f, .35f)
+        player.setOnCompletionListener { complete() }
+        player.setOnErrorListener { _, _, _ -> complete(); true }
+        cueTimeout = Runnable { complete() }.also { handler.postDelayed(it, 650L) }
+        if (runCatching { player.start() }.isFailure) complete()
+    }
+
+    companion object {
+        private var active: Pair<ChatRecorder, () -> Unit>? = null
+        private var cueOwner: ChatRecorder? = null
+        private val bluetoothInputs = setOf(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            android.media.AudioDeviceInfo.TYPE_BLE_HEADSET)
+
+        fun interruptForCall() {
+            cueOwner?.stopCue()
+            val (recorder, interrupted) = active ?: return
+            recorder.cancel()
+            interrupted()
+        }
     }
 }
 
@@ -170,12 +275,13 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
     var position by remember(item.id) { mutableFloatStateOf(0f) }
     var scrubPosition by remember(item.id) { mutableStateOf<Float?>(null) }
     var receiptSent by remember(item.id) { mutableStateOf(false) }
-    LaunchedEffect(playing, player, message.id) {
+    var seeking by remember(item.id) { mutableStateOf(false) }
+    LaunchedEffect(playing, player, message.id, seeking) {
         var previous = runCatching { player?.currentPosition ?: 0 }.getOrDefault(0)
-        while (playing) {
+        while (playing && !seeking) {
             kotlinx.coroutines.delay(90)
             val actual = runCatching { player?.currentPosition ?: previous }.getOrDefault(previous)
-            if (!message.outgoing && !receiptSent && actual > previous && player?.isPlaying == true) {
+            if (!message.outgoing && !receiptSent && actual > previous && !seeking && actual - previous <= 350 && player?.isPlaying == true) {
                 pairing.markVoicePlayed(message)
                 receiptSent = true
             }
@@ -191,53 +297,55 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
             playing = false
         }
     }
-    DisposableEffect(item.id) { onDispose { player?.release() } }
     fun open(file: File) {
         val uri = FileProvider.getUriForFile(context, context.packageName + ".pairedmedia", file)
         context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, item.mime)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
     }
-    fun play(file: File) {
-        val existing = player
-        if (existing != null && playing) {
-            existing.pause()
-            playing = false
-        } else if (existing != null) {
-            if (position >= item.duration) { existing.seekTo(0); position = 0f }
-            existing.start()
-            playing = true
-        } else {
-            val audio = MediaPlayer()
-            try {
-                audio.setDataSource(file.absolutePath)
-                audio.setOnPreparedListener {
-                    if (player == it) {
-                        prepared = true
-                        opening = false
-                        if (lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED) {
-                            it.start()
-                            playing = true
-                        }
-                    }
-                }
-                audio.setOnCompletionListener { playing = false; position = item.duration.toFloat() }
-                audio.setOnErrorListener { _, _, _ ->
-                    error = "Couldn’t play this voice note"
+    var prepareAttempt by remember(item.id) { mutableIntStateOf(0) }
+    var invalidAudio by remember(item.id) { mutableStateOf(false) }
+    LaunchedEffect(item.id, local, prepareAttempt) {
+        val file = local ?: return@LaunchedEffect
+        if (!item.voice) return@LaunchedEffect
+        prepared = false
+        invalidAudio = false
+        opening = true
+        val audio = MediaPlayer()
+        player = audio
+        try {
+            withContext(Dispatchers.IO) {
+                file.inputStream().use { audio.setDataSource(it.fd) }
+            }
+            audio.setOnPreparedListener {
+                if (player === it) {
+                    prepared = it.duration > 0
+                    invalidAudio = !prepared
                     opening = false
+                }
+            }
+            audio.setOnCompletionListener {
+                if (player === it) { playing = false; position = item.duration.toFloat() }
+            }
+            audio.setOnSeekCompleteListener { if (player === it) seeking = false }
+            audio.setOnErrorListener { failed, _, _ ->
+                if (player === failed) {
+                    invalidAudio = true
                     playing = false
                     prepared = false
-                    player?.release()
-                    player = null
-                    true
+                    opening = false
                 }
-                player = audio
-                opening = true
-                audio.prepareAsync()
-            } catch (failure: Exception) {
-                audio.release()
-                player = null
-                throw failure
+                true
             }
+            audio.prepareAsync()
+            kotlinx.coroutines.awaitCancellation()
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { invalidAudio = true }
+        finally {
+            if (player === audio) {
+                opening = false
+                player = null
+            }
+            audio.release()
         }
     }
 
@@ -300,28 +408,58 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
             }
         }
         val receiving by pairing.chat.downloadStates.collectAsState()
-        val receivingState = receiving["${pairing.conversationId}:${item.id}"]
-        val downloading = !message.outgoing && local == null &&
-            (opening || receivingState == ChatDownloads.State.Downloading)
+        val progress by pairing.chat.transferProgress.collectAsState()
+        val paused by pairing.chat.pausedDownloads.collectAsState()
+        val key = "${pairing.conversationId}:${item.id}"
+        val receivingState = receiving[key]
+        val failed = invalidAudio || message.status in setOf(-1, -3) && message.outgoing && local == null ||
+            !message.outgoing && local == null && (key in paused || receivingState == ChatDownloads.State.Failed ||
+                message.remoteTransferState in setOf("failed", "cancelled"))
+        LaunchedEffect(item.id, message.status, message.remoteTransferState, receivingState, prepareAttempt) {
+            if (local?.isFile != true) local = pairing.cachedAttachment(message)
+            if (local == null && !failed && !message.outgoing) pairing.downloadAttachment(message)
+            if (local == null && !failed && message.outgoing && message.status >= 0) {
+                try { local = pairing.openAttachment(message) }
+                catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) { invalidAudio = true }
+            }
+        }
+        val ready = prepared && !failed
+        val actual = voiceDownloadFraction(progress[item.id]?.bytes, item.size)
+        val displayedProgress by androidx.compose.animation.core.animateFloatAsState(actual ?: 0f, label = "Voice transfer")
         Column(Modifier.width(if (compact) 214.dp else 228.dp)) {
             Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = {
-                    scope.launch {
-                        opening = true
-                        error = null
-                        try {
-                            val file = local?.takeIf(File::isFile) ?: pairing.openAttachment(message).also { local = it }
-                            play(file)
-                        } catch (cancel: CancellationException) { throw cancel }
-                        catch (failure: Exception) { error = attachmentFailure(failure) }
-                        finally { if (player == null || prepared) opening = false }
+                    if (failed) {
+                        when {
+                            invalidAudio -> { invalidAudio = false; prepareAttempt++ }
+                            message.outgoing -> pairing.retryMessage(message.id)
+                            else -> pairing.downloadAttachment(message, retry = true)
+                        }
+                    } else if (ready) {
+                        runCatching {
+                            val activePlayer = checkNotNull(player)
+                            if (playing) { activePlayer.pause(); playing = false }
+                            else {
+                                if (position >= item.duration) {
+                                    seeking = true
+                                    activePlayer.seekTo(0)
+                                }
+                                activePlayer.start()
+                                playing = true
+                            }
+                        }.onFailure { invalidAudio = true; playing = false }
                     }
                 }, modifier = Modifier.size(40.dp),
-                    enabled = !opening && !downloading && interactive && message.status != -2) {
-                    if (downloading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp,
-                        color = playedAccent)
-                    else Icon(painterResource(if (playing) R.drawable.ic_media_pause else R.drawable.ic_media_play),
-                        if (playing) "Pause voice note" else "Play voice note", Modifier.size(21.dp), tint = foreground)
+                    enabled = interactive && (ready || failed && message.remoteTransferState !in setOf("cancelled", "failed"))) {
+                    when {
+                        failed -> Icon(painterResource(R.drawable.ic_chat_retry), "Retry voice note", Modifier.size(20.dp), tint = foreground)
+                        ready -> Icon(painterResource(if (playing) R.drawable.ic_media_pause else R.drawable.ic_media_play),
+                            if (playing) "Pause voice note" else "Play voice note", Modifier.size(21.dp), tint = foreground)
+                        actual != null -> CircularProgressIndicator(progress = { displayedProgress }, modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp, color = playedAccent)
+                        else -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = playedAccent)
+                    }
                 }
                 Slider(fraction, { scrubPosition = it * item.duration },
                     Modifier.weight(1f).height(32.dp).semantics { contentDescription = "Voice note playback position" },
@@ -331,11 +469,13 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
                         scrubPosition = null
                         if (target != null) {
                             position = target
+                            seeking = true
                             runCatching { player?.seekTo(target.toLong(), MediaPlayer.SEEK_CLOSEST) }
+                                .onFailure { seeking = false }
                         }
                     }, thumb = { Box(Modifier.size(0.dp)) }, track = {
                         ChatWaveform(item.waveform, foreground, Modifier.fillMaxWidth(), fraction,
-                            playedColor = playedAccent, unplayedAlpha = .67f)
+                            playedColor = playedAccent, unplayedAlpha = if (ready) .67f else .43f)
                     })
                 Text(chatMediaDuration(item.duration), Modifier.padding(start = 8.dp, end = 4.dp),
                     style = MaterialTheme.typography.bodyMedium)

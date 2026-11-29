@@ -790,6 +790,19 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
                 return
             await asyncio.sleep(delay)
 
+    async def wake_cancelled_recipient(self, recipient, identifier):
+        for attempt in range(2):
+            token = self.db.execute('SELECT token FROM push_token WHERE device=?', (recipient,)).fetchone()
+            if not token:
+                return
+            result = await self.fcm.resolve_ring(token[0], identifier)
+            if result.status is PushStatus.INVALID_TOKEN:
+                self.invalidate_push_token(token[0])
+                return
+            if result.status is not PushStatus.RETRY or attempt or result.retry_after > 5:
+                return
+            await asyncio.sleep(max(1, result.retry_after))
+
     def next_call_end(self):
         latest = self.db.execute('SELECT max(ended) FROM paired_call').fetchone()[0]
         return max(timestamp(), (latest or 0) + 1)
@@ -811,6 +824,10 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
                 self.launches[member] = (timestamp() + 45_000, dict(
                     type='pairLaunch', id=ring.id, kind=ring.kind.removesuffix('_silent'), ticket=ticket,
                     incoming=member == ring.recipient, started=ring.expires - 30_000))
+        if outcome == 'cancelled' and not self.online(ring.recipient):
+            wake = asyncio.create_task(self.wake_cancelled_recipient(ring.recipient, ring.id))
+            self.push_tasks.add(wake)
+            wake.add_done_callback(self.push_tasks.discard)
         sender_outcome = 'unavailable' if outcome == 'missed' and not alerted else outcome
         if not durable:
             with self.db:

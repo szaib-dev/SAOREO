@@ -66,12 +66,15 @@ internal object TogetherIncomingNotifications {
                 AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build())
             enableVibration(true)
         })
-        val quiet = ring.silent || pairing.state.value.visible || !togetherCallAlertsAllowed(context)
+        // Let SystemUI apply DND and priority exceptions to the regular ringtone channel.
+        val quiet = ring.silent || pairing.state.value.visible ||
+            context.getSystemService(AudioManager::class.java).ringerMode == AudioManager.RINGER_MODE_SILENT
         val channel = if (quiet) SILENT_RING else RING
         if (notifications.getNotificationChannel(channel).importance == NotificationManager.IMPORTANCE_NONE) return false
         val accent = pairing.appearance.theme.value.accent
         val presentation = Presentation(ring.id, ring.kind, partner, quiet, accent)
-        if (displayed == presentation && isPosted(notifications, ring.id)) return true
+        val alreadyPosted = isPosted(notifications, ring.id)
+        if (displayed == presentation && alreadyPosted) return true
         val decline = PendingIntent.getBroadcast(context, 3, Intent(context, TogetherRingActionReceiver::class.java)
             .setAction("com.codetic.saoreo.DECLINE_RING").setData(Uri.fromParts("saoreo-ring", ring.id, null))
             .putExtra("id", ring.id), pendingFlags)
@@ -85,9 +88,13 @@ internal object TogetherIncomingNotifications {
         val answer = openTogether(4, ring.id)
         val builder = Notification.Builder(context, channel)
             .addExtras(android.os.Bundle().apply { putString(RING_KEY, ring.id) })
-            .setSmallIcon(R.drawable.ic_call_incoming_notification)
+            .setSmallIcon(incomingCallIcon(ring.kind))
+            .setPublicVersion(Notification.Builder(context, channel)
+                .setSmallIcon(incomingCallIcon(ring.kind)).setContentTitle("SAOREO")
+                .setContentText(if (ring.kind == PairKind.WATCH) "Together invitation" else "Incoming ${ring.kind.title.lowercase()}")
+                .build())
             .setColor(accent)
-            .setOnlyAlertOnce(displayed?.id == ring.id)
+            .setOnlyAlertOnce(alreadyPosted || displayed?.id == ring.id)
             .setContentTitle(if (ring.kind == PairKind.WATCH) ring.kind.title else partner)
             .setContentText(if (ring.kind == PairKind.WATCH) partner else "Incoming ${ring.kind.title.lowercase()}")
             .setCategory(if (ring.kind == PairKind.WATCH) Notification.CATEGORY_EVENT else Notification.CATEGORY_CALL)
@@ -95,6 +102,7 @@ internal object TogetherIncomingNotifications {
             .setContentIntent(openTogether(5, showRing = ring.kind != PairKind.WATCH))
             .setTimeoutAfter((ring.until - SystemClock.elapsedRealtime()).coerceAtLeast(1))
         if (quiet) builder.setGroup(SILENT_RING).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
+            .setSound(null).setVibrate(null)
         if (ring.kind == PairKind.WATCH) {
             builder.addAction(Notification.Action.Builder(null, "Decline", decline).build())
                 .addAction(Notification.Action.Builder(null, "Accept", answer).build())
@@ -102,7 +110,9 @@ internal object TogetherIncomingNotifications {
             builder.setStyle(Notification.CallStyle.forIncomingCall(PairedChatNotifications.partner(context, partner), decline, answer)
                 .setIsVideo(ring.kind == PairKind.VIDEO).setAnswerButtonColorHint(accent)
                 .setDeclineButtonColorHint(0xffff4f51.toInt()))
-            if (!quiet && (Build.VERSION.SDK_INT < 34 || notifications.canUseFullScreenIntent())) {
+            if (!quiet && !alreadyPosted && togetherCallAlertsAllowed(context) &&
+                notifications.getNotificationChannel(channel).importance >= NotificationManager.IMPORTANCE_HIGH &&
+                (Build.VERSION.SDK_INT < 34 || notifications.canUseFullScreenIntent())) {
                 builder.setFullScreenIntent(openTogether(6, showRing = true), true)
             }
         }
@@ -124,3 +134,15 @@ internal object TogetherIncomingNotifications {
     private const val RING_ID = 83
     private const val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 }
+
+internal fun incomingCallIcon(kind: PairKind): Int = when (kind) {
+    PairKind.AUDIO -> R.drawable.ic_notification_call_received
+    PairKind.VIDEO -> R.drawable.ic_notification_call_video
+    PairKind.WATCH -> R.drawable.ic_together_notification
+}
+
+internal fun missedCallIcon(kind: PairKind): Int =
+    if (kind == PairKind.VIDEO) R.drawable.ic_notification_call_video_missed else R.drawable.ic_notification_call_missed
+
+internal fun ongoingCallIcon(video: Boolean): Int =
+    if (video) R.drawable.ic_notification_call_video else R.drawable.ic_call_ongoing_notification

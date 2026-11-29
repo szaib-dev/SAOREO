@@ -18,9 +18,14 @@ class TogetherMessagingService : FirebaseMessagingService() {
             scheduleInbox(applicationContext, expedite = message.priority == RemoteMessage.PRIORITY_HIGH)
             return
         }
-        if (message.data["type"] != "call_wake") return
+        val type = message.data["type"]
+        if (type !in setOf("call_wake", "call_resolved")) return
         val id = message.data["ring"]?.takeIf { it.matches(Regex("[a-f0-9]{16}")) } ?: return
         val pairing = (application as SaoreoApp).pairing
+        if (type == "call_resolved") {
+            scheduleWake(applicationContext, id, expedite = false, resolved = true)
+            return
+        }
         if (!pairing.resumeAvailabilityAtBoot) return
         scheduleWake(applicationContext, id, expedite = message.priority == RemoteMessage.PRIORITY_HIGH)
     }
@@ -33,8 +38,8 @@ class TogetherMessagingService : FirebaseMessagingService() {
             scheduleChatSync(context)
         }
 
-        internal fun scheduleWake(context: android.content.Context, id: String, expedite: Boolean = true, decline: Boolean = false) {
-            WorkManager.getInstance(context).enqueueUniqueWork("call-${if (decline) "decline" else "wake"}-$id", ExistingWorkPolicy.KEEP,
+        internal fun scheduleWake(context: android.content.Context, id: String, expedite: Boolean = true, decline: Boolean = false, resolved: Boolean = false) {
+            WorkManager.getInstance(context).enqueueUniqueWork("call-${if (decline) "decline" else if (resolved) "resolved" else "wake"}-$id", ExistingWorkPolicy.KEEP,
                 OneTimeWorkRequestBuilder<CallPushWakeWorker>()
                     .setInputData(workDataOf("ring" to id, "decline" to decline))
                     .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
@@ -52,6 +57,12 @@ class TogetherMessagingService : FirebaseMessagingService() {
                 OneTimeWorkRequestBuilder<CallEndWorker>()
                     .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS).build())
+        }
+
+        internal fun scheduleVoiceDownloads(context: android.content.Context) {
+            WorkManager.getInstance(context).enqueueUniqueWork("paired-chat-voice", ExistingWorkPolicy.APPEND_OR_REPLACE,
+                OneTimeWorkRequestBuilder<PairedVoiceDownloadWorker>()
+                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build())
         }
 
         internal fun scheduleMediaSync(context: android.content.Context) {
@@ -138,6 +149,13 @@ class PairedChatWakeWorker(context: android.content.Context, params: WorkerParam
     }
 }
 
+
+class PairedVoiceDownloadWorker(context: android.content.Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        (applicationContext as SaoreoApp).pairing.refreshVoiceDownloads()
+        return Result.success()
+    }
+}
 
 class PairedMediaWorker(context: android.content.Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = try {
