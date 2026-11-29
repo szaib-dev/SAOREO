@@ -55,6 +55,7 @@ internal data class PairedCallEntry(
 internal class PairedChat(private val context: Context, private val databaseName: String = "paired-chat-v1.db",
     private val deriveKey: ((ChatPeer, String, String) -> ByteArray)? = null) {
     private val attachments = PairedAttachments(context)
+    private val activeUploads = java.util.concurrent.ConcurrentHashMap<Pair<String, String>, java.util.concurrent.atomic.AtomicBoolean>()
     val transferProgress get() = attachments.progress
     private val database = object : SQLiteOpenHelper(context, databaseName, null, 6) {
         override fun onCreate(db: SQLiteDatabase) {
@@ -550,6 +551,17 @@ internal class PairedChat(private val context: Context, private val databaseName
         publish()
     }
 
+    suspend fun cancelUpload(peer: ChatPeer, id: String) {
+        activeUploads[peer.conversation to id]?.set(true)
+        onDatabase {
+            // Catch an upload registered while cancellation was waiting for the database lock.
+            activeUploads[peer.conversation to id]?.set(true)
+            database.writableDatabase.execSQL("UPDATE message SET status=-1 WHERE conversation=? AND id=? AND outgoing=1 AND status=0 AND attachment IS NOT NULL",
+                arrayOf(peer.conversation, id))
+            publish()
+        }
+    }
+
     suspend fun seen(ids: List<String>): Boolean = onDatabase {
         val peer = active ?: return@onDatabase false
         val values = ContentValues().apply { put("seen", 1) }
@@ -591,11 +603,19 @@ internal class PairedChat(private val context: Context, private val databaseName
                 ).use { cursor -> buildList { while (cursor.moveToNext()) add(Triple(cursor.getString(0), cursor.getString(1), cursor.getString(2))) } }
             }
             for ((id, envelope, descriptor) in pending) {
+                val uploadKey = peer.conversation to id
+                val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+                if (descriptor != null && activeUploads.putIfAbsent(uploadKey, cancelled) != null) continue
                 try {
                     if (descriptor != null) {
                         val item = ChatAttachment.parse(JSONObject(descriptor)) ?: error("Invalid stored attachment")
-                        attachments.upload(peer, item, transfer)
+                        val stillPending = onDatabase {
+                            database.readableDatabase.rawQuery("SELECT status FROM message WHERE conversation=? AND id=? AND outgoing=1",
+                                arrayOf(peer.conversation, id)).use { it.moveToFirst() && it.getInt(0) == 0 }
+                        }
+                        if (!stillPending || cancelled.get() || !attachments.upload(peer, item, transfer) { !cancelled.get() }) continue
                     }
+                    if (cancelled.get()) continue
                     val ack = post("chat-send", JSONObject().put("conversation", peer.conversation).put("id", id)
                         .put("envelope", envelope).put("attachment", descriptor != null))
                     updateStatus(peer, id, ack)
@@ -611,6 +631,8 @@ internal class PairedChat(private val context: Context, private val databaseName
                         descriptor != null && error.code in listOf(401, 403, 404, 405, 415, 422)
                     if (!permanent) throw error
                     failPending(peer, id)
+                } finally {
+                    if (descriptor != null) activeUploads.remove(uploadKey, cancelled)
                 }
             }
 

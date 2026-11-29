@@ -56,10 +56,14 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -154,15 +158,7 @@ class TogetherActivity : ComponentActivity() {
                     else {
                         var lockError by remember { mutableStateOf<String?>(null) }
                         LaunchedEffect(Unit) { authenticateTogether({ unlocked = true }, { lockError = it }) }
-                        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center) {
-                            Icon(painterResource(R.drawable.ic_chat_lock), null, Modifier.size(42.dp), tint = MaterialTheme.colorScheme.primary)
-                            Spacer(Modifier.height(16.dp))
-                            Text("Unlock Together", style = MaterialTheme.typography.headlineSmall)
-                            Text("Use your fingerprint to open your conversation.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            lockError?.let { Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                            TextButton({ authenticateTogether({ unlocked = true }, { lockError = it }) }) { Text("Unlock") }
-                        }
+                        TogetherUnlockScreen(lockError) { authenticateTogether({ unlocked = true }, { lockError = it }) }
                     }
                     if (pipMode && (!lockPreferences.getBoolean("enabled", false) || unlocked)) {
                         val calling by session.callController.state.collectAsState()
@@ -227,6 +223,35 @@ class TogetherActivity : ComponentActivity() {
         notificationAnswer = pairing.consumeNotificationAnswer(intent.getStringExtra(EXTRA_PAIR_ANSWER), intent.getStringExtra("pairAnswerNonce"))
         notificationHistory = intent.getBooleanExtra("openCallHistory", false)
         notificationChat = intent.getBooleanExtra(EXTRA_OPEN_PAIRED_CHAT, false)
+    }
+}
+
+@Composable
+internal fun TogetherUnlockScreen(message: String?, unlock: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Box(Modifier.fillMaxSize().background(colors.background).safeDrawingPadding().padding(horizontal = 32.dp),
+        contentAlignment = Alignment.Center) {
+        Column(Modifier.widthIn(max = 340.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(buildAnnotatedString {
+                append("Unlock ")
+                withStyle(SpanStyle(color = colors.primary)) { append("Together") }
+            }, style = MaterialTheme.typography.headlineMedium, color = colors.onBackground, textAlign = TextAlign.Center)
+            Spacer(Modifier.height(12.dp))
+            Text("Use your fingerprint to open your conversation.", color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center)
+            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.size(24.dp, 3.dp).clip(RoundedCornerShape(2.dp)).background(colors.primary))
+            Spacer(Modifier.height(56.dp))
+            Text(message ?: "Tap Unlock when you’re ready.", color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+            Spacer(Modifier.height(20.dp))
+            OutlinedButton(unlock, Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                shape = RoundedCornerShape(28.dp), border = androidx.compose.foundation.BorderStroke(1.dp, colors.primary.copy(alpha = .6f)),
+                colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.primary.copy(alpha = .08f), contentColor = colors.primary)) {
+                Text("Unlock", style = MaterialTheme.typography.labelLarge)
+            }
+        }
     }
 }
 

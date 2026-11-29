@@ -73,8 +73,10 @@ class ChatCameraMediaTest {
             assertTrue(resolver.openAssetFileDescriptor(photo, "r")!!.use { it.length } > 0)
 
             picked.set(emptyList())
+            val recordCenter = compose.onNodeWithContentDescription("Record video").fetchSemanticsNode().boundsInRoot.center
             compose.onNodeWithContentDescription("Record video").performClick()
             waitForAction("Stop recording")
+            assertEquals(recordCenter, compose.onNodeWithContentDescription("Stop recording").fetchSemanticsNode().boundsInRoot.center)
             compose.waitUntil(10_000) { compose.onAllNodes(androidx.compose.ui.test.hasText("0:01")).fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithContentDescription("Stop recording").performClick()
             compose.waitUntil(20_000) { picked.get().isNotEmpty() }

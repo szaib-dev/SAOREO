@@ -27,6 +27,8 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,6 +50,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -246,21 +250,25 @@ internal fun TogetherChatCamera(close: () -> Unit, openPicker: () -> Unit, onPic
             AndroidView(factory = { preview }, modifier = Modifier.fillMaxSize())
             if (!streaming && !expanded && error == null && recording == null)
                 CircularProgressIndicator(Modifier.align(Alignment.Center), color = Color.White)
-            Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                CameraAction(if (expanded) "Back to camera" else "Close camera", R.drawable.ic_chat_down) {
-                    if (expanded) closeGallery() else close()
+            Box(Modifier.fillMaxWidth().padding(12.dp)) {
+                Box(Modifier.align(Alignment.CenterStart)) {
+                    CameraAction(if (expanded) "Back to camera" else "Close camera", R.drawable.ic_chat_down) {
+                        if (expanded) closeGallery() else close()
+                    }
                 }
-                Spacer(Modifier.weight(1f))
-                if (recording != null) Surface(color = Color(0xffa93645), shape = CircleShape) {
-                    Text(chatMediaDuration(recordingTime), Modifier.padding(horizontal = 14.dp, vertical = 7.dp), color = Color.White)
+                if (recording != null) Surface(Modifier.align(Alignment.Center), color = Color.Black.copy(alpha = .62f), shape = CircleShape) {
+                    Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Box(Modifier.size(8.dp).background(Color(0xffef4444), CircleShape))
+                        Text(chatMediaDuration(recordingTime), color = Color.White, style = MaterialTheme.typography.labelLarge)
+                    }
                 }
-                Spacer(Modifier.weight(1f))
-                if (!expanded && recording == null) CameraAction("Switch camera", R.drawable.ic_camera_flip,
+                if (!expanded && recording == null) Box(Modifier.align(Alignment.CenterEnd)) { CameraAction("Switch camera", R.drawable.ic_camera_flip,
                     enabled = streaming && recordRequest == null) {
                     val selector = if (front) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
                     try { if (controller.hasCamera(selector)) { controller.cameraSelector = selector; front = !front } }
                     catch (_: Exception) { error = "Camera is still starting." }
-                }
+                } }
             }
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .background(Color.Black.copy(alpha = .72f)).padding(bottom = 16.dp),
@@ -289,17 +297,15 @@ internal fun TogetherChatCamera(close: () -> Unit, openPicker: () -> Unit, onPic
                         }
                     }
                 }
-                if (!expanded) Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    CameraAction("Gallery", R.drawable.ic_profile_image, enabled = recording == null, action = ::showGallery)
-                    FilledIconButton(::photo, Modifier.size(66.dp).border(2.dp, Color.White, CircleShape).padding(5.dp),
+                if (!expanded) Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp).height(72.dp)) {
+                    Box(Modifier.align(Alignment.CenterStart)) { CameraAction("Gallery", R.drawable.ic_profile_image, enabled = recording == null, action = ::showGallery) }
+                    VideoRecordButton(recording != null, !pending && recordRequest == null && (recording != null || streaming),
+                        Modifier.align(Alignment.Center), ::video)
+                    FilledIconButton(::photo, Modifier.align(Alignment.CenterEnd).size(46.dp),
                         enabled = recording == null && !pending && recordRequest == null && streaming,
                         colors = IconButtonDefaults.filledIconButtonColors(containerColor = Color.White, contentColor = Color.Black)) {
                         Icon(painterResource(R.drawable.ic_chat_photo), "Take photo")
                     }
-                    CameraAction(if (recording == null) "Record video" else "Stop recording",
-                        if (recording == null) R.drawable.ic_camera else R.drawable.ic_chat_stop,
-                        enabled = !pending && recordRequest == null && (recording != null || streaming), action = ::video)
                 }
             }
             AnimatedVisibility(expanded, Modifier.fillMaxSize().padding(top = 68.dp),
@@ -329,6 +335,17 @@ internal fun TogetherChatCamera(close: () -> Unit, openPicker: () -> Unit, onPic
             }
             }
         }
+    }
+}
+
+@Composable
+internal fun VideoRecordButton(recording: Boolean, enabled: Boolean, modifier: Modifier = Modifier, action: () -> Unit) {
+    val size by animateDpAsState(if (recording) 30.dp else 54.dp, tween(160), label = "record size")
+    val radius by animateDpAsState(if (recording) 7.dp else 27.dp, tween(160), label = "record shape")
+    IconButton(action, modifier.size(72.dp).border(2.dp, Color.White.copy(alpha = if (enabled) 1f else .5f), CircleShape),
+        enabled = enabled) {
+        Box(Modifier.size(size).background(Color(0xffef4444).copy(alpha = if (enabled) 1f else .5f), RoundedCornerShape(radius))
+            .then(Modifier.semantics { contentDescription = if (recording) "Stop recording" else "Record video" }))
     }
 }
 

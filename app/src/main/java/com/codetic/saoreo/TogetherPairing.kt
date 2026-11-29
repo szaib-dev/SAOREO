@@ -417,6 +417,11 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         }
     }
 
+    fun cancelUpload(id: String) {
+        val peer = chatPeer ?: return
+        scope.launch { chat.cancelUpload(peer, id) }
+    }
+
     init {
         scope.launch {
             chat.photos.collect { photos ->

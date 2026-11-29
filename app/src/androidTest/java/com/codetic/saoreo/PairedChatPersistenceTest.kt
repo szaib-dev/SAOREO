@@ -25,6 +25,42 @@ class PairedChatPersistenceTest {
     private fun newChat() = PairedChat(context, databaseName) { _, sender, scope -> testKey(sender, scope) }
     private fun testKey(sender: String, scope: String) = MessageDigest.getInstance("SHA-256").digest("$sender/$scope".encodeToByteArray())
 
+    @Test fun cancelledUploadStopsBeforeNextPartAndCanResume() = runBlocking {
+        val input = File.createTempFile("paired-cancel", ".bin", context.cacheDir).apply { writeBytes(ByteArray(80_000)) }
+        val chat = newChat()
+        try {
+            chat.activate(peer)
+            assertTrue(chat.enqueueAttachment(peer, Uri.fromFile(input), 0, emptyList()))
+            val id = chat.messages.value.single().id
+            val parts = mutableListOf<Int>()
+            val sent = mutableListOf<String>()
+            val post: suspend (String, JSONObject) -> JSONObject = { _, payload -> sent += payload.getString("id"); JSONObject() }
+            chat.sync(peer, post, { request ->
+                if (request.method == "HEAD") "0" else {
+                    parts += request.part
+                    chat.cancelUpload(peer, id)
+                    ""
+                }
+            }, mediaOnly = true)
+            assertEquals(listOf(0), parts)
+            assertTrue(sent.isEmpty())
+            assertEquals(-1, chat.messages.value.single().status)
+            assertTrue(chat.transferProgress.value.isEmpty())
+            chat.retry(id)
+            chat.sync(peer, post, { request ->
+                if (request.method == "HEAD") "1" else { parts += request.part; "" }
+            }, mediaOnly = true)
+            assertEquals(listOf(0, 1), parts)
+            assertEquals(listOf(id), sent)
+            assertEquals(1, chat.messages.value.single().status)
+        } finally {
+            chat.activate(null)
+            input.delete()
+            context.deleteDatabase(databaseName)
+        }
+        Unit
+    }
+
     @Test fun queuesAndRestoresMessageActionsAndAttachments() = runBlocking {
         val input = File.createTempFile("paired-file", ".bin", context.cacheDir).apply {
             writeBytes(ByteArray(101_201) { (it % 217).toByte() })

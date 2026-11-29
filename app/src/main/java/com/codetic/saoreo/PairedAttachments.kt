@@ -80,14 +80,26 @@ private fun safeAttachmentName(value: String): String =
 internal data class AttachmentRequest(val method: String, val id: String, val part: Int = 0,
     val total: Int = 0, val envelope: String? = null)
 
+internal data class ChatTransferProgress(val bytes: Long, val initialBytes: Long, val startedAt: Long, val updatedAt: Long) {
+    fun remainingSeconds(total: Long): Long? {
+        val transferred = bytes - initialBytes
+        val elapsed = updatedAt - startedAt
+        if (transferred <= 0 || elapsed <= 0 || bytes >= total) return null
+        return kotlin.math.ceil((total - bytes).toDouble() * elapsed / transferred / 1000.0).toLong().coerceAtLeast(1)
+    }
+}
+
 internal class PairedAttachments(private val context: Context) {
     private val root = File(context.filesDir, "paired-media")
     private val downloads = Mutex()
-    private val mutableProgress = kotlinx.coroutines.flow.MutableStateFlow<Map<String, Long>>(emptyMap())
-    val progress: kotlinx.coroutines.flow.StateFlow<Map<String, Long>> = mutableProgress
+    private val mutableProgress = kotlinx.coroutines.flow.MutableStateFlow<Map<String, ChatTransferProgress>>(emptyMap())
+    val progress: kotlinx.coroutines.flow.StateFlow<Map<String, ChatTransferProgress>> = mutableProgress
     private fun report(id: String, bytes: Long?) {
         synchronized(mutableProgress) {
-            mutableProgress.value = if (bytes == null) mutableProgress.value - id else mutableProgress.value + (id to bytes)
+            val now = android.os.SystemClock.elapsedRealtime()
+            val previous = mutableProgress.value[id]
+            mutableProgress.value = if (bytes == null) mutableProgress.value - id else mutableProgress.value +
+                (id to (previous?.copy(bytes = bytes, updatedAt = now) ?: ChatTransferProgress(bytes, bytes, now, now)))
         }
     }
     private val cache = File(context.cacheDir, "paired-media")
@@ -173,17 +185,21 @@ internal class PairedAttachments(private val context: Context) {
         }
     }
 
-    suspend fun upload(peer: ChatPeer, item: ChatAttachment, transfer: suspend (AttachmentRequest) -> String) {
+    suspend fun upload(peer: ChatPeer, item: ChatAttachment, transfer: suspend (AttachmentRequest) -> String,
+        keepUploading: () -> Boolean): Boolean {
         val dir = folder(peer, peer.self, item.id)
         val stored = transfer(AttachmentRequest("HEAD", item.id)).toIntOrNull()
             ?.takeIf { it in 0..item.parts } ?: throw IOException("Invalid attachment upload status")
         report(item.id, minOf(item.size, stored.toLong() * PART_BYTES))
         try {
-        for (part in stored until item.parts) {
-            val envelope = withContext(Dispatchers.IO) { File(dir, part.toString()).readText(Charsets.US_ASCII) }
-            transfer(AttachmentRequest("PUT", item.id, part, item.parts, envelope))
-            report(item.id, minOf(item.size, (part + 1L) * PART_BYTES))
-        }
+            for (part in stored until item.parts) {
+                if (!keepUploading()) return false
+                val envelope = withContext(Dispatchers.IO) { File(dir, part.toString()).readText(Charsets.US_ASCII) }
+                if (!keepUploading()) return false
+                transfer(AttachmentRequest("PUT", item.id, part, item.parts, envelope))
+                report(item.id, minOf(item.size, (part + 1L) * PART_BYTES))
+            }
+            return keepUploading()
         } finally { report(item.id, null) }
     }
 

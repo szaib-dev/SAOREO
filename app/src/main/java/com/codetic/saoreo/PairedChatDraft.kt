@@ -20,6 +20,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -33,10 +34,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
@@ -59,21 +64,67 @@ internal fun chatDraftFile(context: Context, extension: String): Pair<File, Uri>
 internal fun ChatTransferStatus(pairing: TogetherPairing, item: ChatAttachment,
     compact: Boolean = false, fallback: Boolean = false) {
     val stats by pairing.chat.transferProgress.collectAsStateWithLifecycle()
-    val done = stats[item.id]
+    val done = stats[item.id]?.bytes
     if (done == null && !fallback) return
     ChatTransferBadge(item.size, done, compact)
 }
 
 @Composable
-internal fun ChatAlbumTransfer(pairing: TogetherPairing, items: List<PairedMessage>) {
+internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<PairedMessage>,
+    interactive: Boolean, modifier: Modifier = Modifier, metadata: (@Composable () -> Unit)? = null) {
     val stats by pairing.chat.transferProgress.collectAsStateWithLifecycle()
     val attachments = items.mapNotNull { message -> message.attachment?.let { it to message } }
-    if (attachments.none { (item, _) -> item.id in stats }) return
+    val pending = attachments.filter { (_, message) -> message.outgoing && message.status == 0 }
+    val failed = attachments.filter { (_, message) -> message.outgoing && message.status == -1 }
+    val transferring = attachments.filter { (item, message) -> item.id in stats && (!message.outgoing || message.status == 0) }
+    val showProgress = pending.isNotEmpty() || transferring.isNotEmpty()
+    val showRetry = !showProgress && failed.isNotEmpty()
+    if (!showProgress && !showRetry) {
+        if (metadata != null) Box(modifier, contentAlignment = Alignment.CenterEnd) {
+            Surface(shape = CircleShape, color = Color(0xb317171a), contentColor = Color.White) {
+                Box(Modifier.padding(horizontal = 7.dp, vertical = 4.dp)) { metadata() }
+            }
+        }
+        return
+    }
     val total = attachments.sumOf { (item, _) -> item.size }.coerceAtLeast(1)
     val done = attachments.sumOf { (item, message) ->
-        stats[item.id] ?: if (message.outgoing && message.status > 0) item.size else 0L
+        stats[item.id]?.bytes ?: if (message.outgoing && message.status > 0) item.size else 0L
     }
-    ChatTransferBadge(total, done, compact = false)
+    val fraction = (done.toDouble() / total).coerceIn(0.0, 1.0).toFloat()
+    val estimate = transferring.firstOrNull()?.let { (item, _) ->
+        stats[item.id]?.let { sample -> sample.remainingSeconds(sample.bytes + (total - done).coerceAtLeast(0)) }
+    }
+    val themeAccent = Color(LocalPairedTheme.current.bubble)
+    val accent = if (themeAccent.luminance() < .3f) lerp(themeAccent, Color.White, .4f) else themeAccent
+    Surface(modifier, shape = RoundedCornerShape(24.dp), color = Color(0xcc17171a), contentColor = Color.White) {
+        Row(Modifier.padding(horizontal = 6.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            if (showProgress || showRetry) {
+                val cancellable = interactive && pending.isNotEmpty() && done < total
+                val retryable = interactive && showRetry
+                Box(Modifier.size(32.dp).clip(CircleShape).then(if (cancellable || retryable) Modifier.clickable {
+                    if (retryable) failed.forEach { (_, message) -> pairing.retryMessage(message.id) }
+                    else pending.forEach { (_, message) -> pairing.cancelUpload(message.id) }
+                } else Modifier), contentAlignment = Alignment.Center) {
+                    if (showProgress) CircularProgressIndicator(progress = { fraction }, modifier = Modifier.size(28.dp),
+                        color = accent, strokeWidth = 2.5.dp, trackColor = Color.White.copy(alpha = .25f))
+                    if (showRetry) Icon(painterResource(R.drawable.ic_chat_retry), "Retry upload", Modifier.size(17.dp), Color.White)
+                    else if (cancellable) Icon(Icons.Outlined.Close, "Cancel upload", Modifier.size(17.dp), Color.White)
+                }
+                val text = when {
+                    showRetry -> "Retry upload"
+                    transferring.isEmpty() -> "Waiting…"
+                    estimate != null -> "${(fraction * 100).toInt()}% (${estimate}s left)"
+                    else -> "${(fraction * 100).toInt()}%"
+                }
+                Text(text, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (metadata != null) Box(Modifier.width(1.dp).height(17.dp).background(Color.White.copy(alpha = .3f)))
+            }
+            metadata?.invoke()
+        }
+    }
 }
 
 @Composable

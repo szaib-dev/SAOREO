@@ -1023,6 +1023,9 @@ private fun ChatAlbum(pairing: TogetherPairing, items: List<PairedMessage>, outg
                         ChatTilePreview(pairing, item, Modifier.fillMaxSize())
                         if (item.attachment?.mime?.startsWith("video/") == true)
                             Icon(painterResource(R.drawable.ic_media_play), "Video", tint = Color.White)
+                        item.attachment?.takeIf { it.mime.startsWith("video/") && it.duration > 0 }?.let {
+                            VideoDurationChip(it.duration, Modifier.align(Alignment.TopEnd).padding(4.dp))
+                        }
                         if (index == 3 && items.size > 4) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)),
                             contentAlignment = Alignment.Center) { Text("+${items.size - 4}", color = Color.White) }
                         if (item.chatKey() in selection) {
@@ -1033,14 +1036,13 @@ private fun ChatAlbum(pairing: TogetherPairing, items: List<PairedMessage>, outg
                 }
             }
             }
-            ChatAlbumTransfer(pairing, items)
-            if (selection.isEmpty()) ChatRetryUploads(pairing, items, Modifier.align(Alignment.BottomCenter))
+            ChatThumbnailTransferFooter(pairing, items, selection.isEmpty(),
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(5.dp)) {
+                ChatMessageMetadata(items.last(), Color(0xff17171a), Color.White)
+            }
             }
             val first = items.first()
             if (first.body != first.attachment?.name) Text(first.body, Modifier.padding(8.dp))
-            Box(Modifier.align(Alignment.End).padding(6.dp)) {
-                ChatMessageMetadata(items.last(), MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurface)
-            }
         }
     }
     if (current >= 0) {

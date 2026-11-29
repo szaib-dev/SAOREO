@@ -256,7 +256,7 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
         val ratio = (preview?.let { it.width.toFloat() / it.height } ?: if (video) 1.6f else .82f)
             .coerceIn(.58f, 1.85f)
         val height = (218f / ratio).coerceIn(112f, 248f)
-        val width = (height * ratio).coerceAtMost(218f)
+        val width = (height * ratio).coerceIn(if (message.outgoing) 200f else 112f, 218f)
         Box(Modifier.width(width.dp).height(height.dp).background(Color(0xff191b1e))
             .combinedClickable(enabled = interactive, role = Role.Button, onClickLabel = if (video) "Open video" else "Open image",
                 onClick = ::openMedia, onLongClick = onSelect), contentAlignment = Alignment.Center) {
@@ -268,19 +268,9 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
                         if (video) "Play video" else "Open image", Modifier.size(19.dp), Color.White)
                 }
             }
-            ChatTransferStatus(pairing, item)
-            if (interactive) ChatRetryUploads(pairing, listOf(message))
-            if (mediaFooter != null || video && item.duration > 0) {
-                Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(
-                    androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .74f))))
-                    .padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    if (video && item.duration > 0) Text(chatMediaDuration(item.duration), color = Color.White,
-                        style = MaterialTheme.typography.labelSmall)
-                    Spacer(Modifier.weight(1f))
-                    mediaFooter?.invoke()
-                }
-            }
+            if (video && item.duration > 0) VideoDurationChip(item.duration, Modifier.align(Alignment.TopEnd).padding(6.dp))
+            ChatThumbnailTransferFooter(pairing, listOf(message), interactive,
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(5.dp), mediaFooter)
         }
         if (viewing) ChatMediaViewer(pairing, message, onLoaded = { local = pairing.cachedAttachment(message) },
             album = gallery, initialIndex = gallery.indexOfFirst { it.id == message.id && it.outgoing == message.outgoing }.coerceAtLeast(0)) { viewing = false }
@@ -350,6 +340,17 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
     if (opening && item.voice) LinearProgressIndicator(if (compact) Modifier.width(180.dp) else Modifier.fillMaxWidth())
     if (interactive) ChatRetryUploads(pairing, listOf(message))
     error?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
+}
+
+@Composable
+internal fun VideoDurationChip(duration: Long, modifier: Modifier = Modifier) {
+    Surface(modifier, color = Color.Black.copy(alpha = .65f), contentColor = Color.White, shape = CircleShape) {
+        Row(Modifier.padding(horizontal = 7.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Icon(painterResource(R.drawable.ic_camera), null, Modifier.size(13.dp))
+            Text(chatMediaDuration(duration), style = MaterialTheme.typography.labelSmall)
+        }
+    }
 }
 
 internal val ChatAttachment.isVisualMedia: Boolean
