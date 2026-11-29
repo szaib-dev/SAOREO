@@ -78,6 +78,7 @@ internal data class CallNetworkStats(
     val rttMs: Double?, val loss: Double?, val jitterMs: Double?, val availableVideoBps: Double?,
     val encoderLimited: Boolean, val limitation: String?, val diagnostic: String,
     val flow: VideoFlowSample = VideoFlowSample(),
+    val receivedAudio: Boolean = false,
 )
 
 private fun RTCStats.value(key: String) = (members[key] as? Number)?.toDouble()
@@ -87,10 +88,31 @@ private fun Double?.metric(unit: String = "") =
 
 internal class CallStatsSampler {
     private data class Counters(val bytes: Double?, val frames: Double?, val timestampUs: Double)
+    private data class PacketCounter(val packets: Double, val timestampUs: Double)
     private var previous = emptyMap<String, Counters>()
+    private var previousAudio = emptyMap<String, PacketCounter>()
 
     fun read(report: RTCStatsReport): CallNetworkStats {
         val all = report.statsMap
+        val currentAudio = mutableMapOf<String, PacketCounter>()
+        var receivedAudio = false
+        fun audioRate(type: String, counter: String): Double? {
+            var rate: Double? = null
+            for (stat in all.values) {
+                if (stat.type != type || (stat.members["kind"] ?: stat.members["mediaType"]) != "audio") continue
+                val packets = stat.value(counter) ?: continue
+                if (type == "inbound-rtp" && packets > 0) receivedAudio = true
+                currentAudio[stat.id] = PacketCounter(packets, stat.timestampUs)
+                val old = previousAudio[stat.id] ?: continue
+                if (packets < old.packets || stat.timestampUs <= old.timestampUs) continue
+                val elapsed = (stat.timestampUs - old.timestampUs) / 1_000_000
+                rate = (rate ?: 0.0) + (packets - old.packets) / elapsed
+            }
+            return rate
+        }
+        val sentAudioRate = audioRate("outbound-rtp", "packetsSent")
+        val receivedAudioRate = audioRate("inbound-rtp", "packetsReceived")
+        previousAudio = currentAudio
         // Repair streams may also report kind=video. Select the actual camera/screen RTP stream.
         val video = all.values.filter { it.video() && it.type in setOf("inbound-rtp", "outbound-rtp") }
         val outbound = video.filter { it.type == "outbound-rtp" }.maxByOrNull { it.value("framesEncoded") ?: -1.0 }
@@ -155,6 +177,7 @@ internal class CallStatsSampler {
         val summary = listOf(
             "Outgoing: ${stream(outbound, true)}",
             "Incoming: ${stream(inbound, false)}",
+            "Audio packets/s (send / receive): ${sentAudioRate.metric()} / ${receivedAudioRate.metric()}",
             "Encoder: $encoder",
             "Route: $route · ${protocol.uppercase(java.util.Locale.ROOT)}",
             "Available send / receive: ${available?.div(1000).metric(" kbps")} / ${pair?.value("availableIncomingBitrate")?.div(1000).metric(" kbps")}",
@@ -166,6 +189,6 @@ internal class CallStatsSampler {
         ).joinToString("\n")
         previous = current
         return CallNetworkStats(rtt, loss, jitter, available, limitation == "cpu", limitation, summary,
-            VideoFlowSample(encodedDelta, decodedDelta, sentDelta, receivedDelta, route))
+            VideoFlowSample(encodedDelta, decodedDelta, sentDelta, receivedDelta, route), receivedAudio)
     }
 }

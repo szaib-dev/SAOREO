@@ -341,10 +341,7 @@ internal class TogetherCall(private val context: Context, private val session: T
             pc.getStats { report -> main.post {
                 if (run != peerGeneration || closed) return@post
                 val stats = statsSampler.read(report)
-                if (!firstAudioObserved && report.statsMap.values.any {
-                    it.type == "inbound-rtp" && (it.members["kind"] ?: it.members["mediaType"]) == "audio" &&
-                        ((it.members["packetsReceived"] as? Number)?.toLong() ?: 0L) > 0L
-                }) {
+                if (!firstAudioObserved && stats.receivedAudio) {
                     firstAudioObserved = true
                     record("FIRST_AUDIO_RTP_OBSERVED", timeSinceAcceptance(SystemClock.elapsedRealtime()))
                 }

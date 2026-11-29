@@ -47,4 +47,21 @@ class CallStatsSamplerTest {
         assertNull(reset.encodedFrames)
         assertNull(reset.receivedBytes)
     }
+
+    @Test fun audioPacketRatesDistinguishMissingStatsFromIdleStreams() {
+        fun audioReport(us: Long, sent: Long, received: Long): RTCStatsReport {
+            val outbound = RTCStats(us, "outbound-rtp", "send", mapOf("kind" to "audio", "packetsSent" to sent))
+            val inbound = RTCStats(us, "inbound-rtp", "receive", mapOf("mediaType" to "audio", "packetsReceived" to received))
+            return RTCStatsReport(us, mapOf(outbound.id to outbound, inbound.id to inbound))
+        }
+        val sampler = CallStatsSampler()
+        val first = sampler.read(audioReport(1_000_000, 0, 0))
+        assertTrue(!first.receivedAudio)
+        assertTrue(first.diagnostic.contains("Audio packets/s (send / receive): Unavailable / Unavailable"))
+        val flowing = sampler.read(audioReport(2_000_000, 40, 25))
+        assertTrue(flowing.receivedAudio)
+        assertTrue(flowing.diagnostic.contains("Audio packets/s (send / receive): 40.0 / 25.0"))
+        assertTrue(sampler.read(audioReport(3_000_000, 40, 0)).diagnostic
+            .contains("Audio packets/s (send / receive): 0.0 / Unavailable"))
+    }
 }
