@@ -90,6 +90,88 @@ class PairingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone((await self.event(a, 'pairState', lambda s: s['partner'] is None))['partner'])
         self.assertEqual(404, (await self.post('accept', self.b, code=code, name='Sam'))[0])
 
+    async def test_vanish_is_pair_scoped_and_never_enters_chat_or_survives_restart(self):
+        await self.pair()
+        session, ident = secrets.token_hex(16), secrets.token_hex(16)
+        envelope = 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..AAAAAAAAAAAAAAAA.AAAA.AAAAAAAAAAAAAAAAAAAAAA'
+        route = 'vanish-v1'
+        self.assertIn((await self.post(route, self.stranger, operation='state'))[0], (401, 403))
+        nonce = session
+        status, room = await self.post(route, self.a, operation='start', session=nonce)
+        self.assertEqual(200, status)
+        session = room['session']
+        self.assertNotEqual(nonce, session)
+        _, pair_state = await self.post('state', self.b)
+        self.assertTrue(pair_state['vanishV1'])
+        self.assertEqual(session, pair_state['vanishSession'])
+        args = dict(operation='message', session=session, id=ident, envelope=envelope)
+        self.assertEqual(400, (await self.post(route, self.a, **(args | {'envelope': 'plaintext'})))[0])
+        for _ in range(2):
+            self.assertEqual(200, (await self.post(route, self.a, **args))[0])
+        _, visible = await self.post(route, self.b, operation='state')
+        self.assertEqual([(ident, False, envelope)], [(row['id'], row['own'], row['envelope']) for row in visible['messages']])
+        _, history = await self.post('chat-sync', self.b, conversation=pair_state['conversation'])
+        self.assertEqual([], history['inbox'])
+        await self.client.close()
+        self.assertNotIn(envelope.encode(), self.database.read_bytes())
+        await self.start_server()
+        self.assertEqual((200, {'session': None, 'messages': []}), await self.post(route, self.b, operation='state'))
+        self.assertEqual(409, (await self.post(route, self.a, **args))[0])
+        _, new_room = await self.post(route, self.a, operation='start', session=nonce)
+        self.assertNotEqual(session, new_room['session'])
+        self.assertEqual(409, (await self.post(route, self.a, **args))[0])
+
+    async def test_vanish_view_expiry_and_end_reject_replays(self):
+        await self.pair()
+        session, ident = secrets.token_hex(16), secrets.token_hex(16)
+        envelope = 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..AAAAAAAAAAAAAAAA.AAAA.AAAAAAAAAAAAAAAAAAAAAA'
+        route = 'vanish-v1'
+        initial = self.service.pairing.vanish.clock()
+        with patch.object(self.service.pairing.vanish, 'clock', return_value=initial) as clock:
+            nonce = session
+            _, started = await self.post(route, self.a, operation='start', session=nonce)
+            session = started['session']
+            message = dict(operation='message', session=session, id=ident, envelope=envelope)
+            await self.post(route, self.a, **message)
+            _, own = await self.post(route, self.a, operation='viewed', session=session, id=ident)
+            self.assertEqual(300000, own['messages'][0]['remaining'])
+            _, viewed = await self.post(route, self.b, operation='viewed', session=session, id=ident)
+            self.assertEqual(8000, viewed['messages'][0]['remaining'])
+            clock.return_value = initial + 8001
+            self.assertEqual([], (await self.post(route, self.b, operation='state'))[1]['messages'])
+            self.assertEqual(409, (await self.post(route, self.a, **message))[0])
+            self.assertEqual(200, (await self.post(route, self.b, operation='end', session=session))[0])
+            self.assertEqual(409, (await self.post(route, self.a, operation='start', session=nonce))[0])
+
+    async def test_vanish_media_upload_is_private_and_expires_after_opening(self):
+        await self.pair()
+        session, ident = secrets.token_hex(16), secrets.token_hex(16)
+        prefix = 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..AAAAAAAAAAAAAAAA.'
+        metadata = prefix + 'AAAA.AAAAAAAAAAAAAAAAAAAAAA'
+        media = prefix + ('A' * 98_000) + '.AAAAAAAAAAAAAAAAAAAAAA'
+        _, started = await self.post('vanish-v1', self.a, operation='start', session=session)
+        session = started['session']
+        route = '/together/api/pair/vanish-v1/' + session + '/' + ident
+        for _ in range(2):
+            async with self.client.put(route, headers=self.auth(self.a) | {'X-Vanish-Envelope': metadata}, data=media) as result:
+                self.assertEqual(200, result.status)
+        async with self.client.get(route, headers=self.auth(self.stranger)) as result:
+            self.assertIn(result.status, (401, 403))
+        _, listing = await self.post('vanish-v1', self.b, operation='state')
+        self.assertEqual(metadata, listing['messages'][0]['envelope'])
+        self.assertTrue(listing['messages'][0]['media'])
+        async with self.client.get(route, headers=self.auth(self.b)) as result:
+            self.assertEqual(200, result.status)
+            self.assertEqual(media, await result.text())
+            self.assertEqual('no-store', result.headers['Cache-Control'])
+        initial = self.service.pairing.vanish.clock()
+        with patch.object(self.service.pairing.vanish, 'clock', return_value=initial) as clock:
+            _, opened = await self.post('vanish-v1', self.b, operation='viewed', session=session, id=ident)
+            self.assertEqual(30_000, opened['messages'][0]['remaining'])
+            clock.return_value = initial + 30_001
+            async with self.client.get(route, headers=self.auth(self.b)) as result:
+                self.assertEqual(404, result.status)
+
     async def test_chat_queue_survives_restart_with_idempotent_delivery_and_read_ack(self):
         await self.pair()
         _, state = await self.post('state', self.a)

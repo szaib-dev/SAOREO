@@ -130,17 +130,17 @@ internal fun chatMediaDuration(milliseconds: Long): String =
 
 @Composable
 internal fun ChatWaveform(levels: List<Int>, color: Color, modifier: Modifier = Modifier,
-    fraction: Float = 1f, compact: Boolean = true) {
+    fraction: Float = 1f, compact: Boolean = true, playedColor: Color = color, unplayedAlpha: Float = .38f) {
     Canvas(modifier.height(if (compact) 17.dp else 24.dp)) {
         if (levels.isEmpty()) {
-            drawLine(color.copy(alpha = .34f), Offset(0f, center.y), Offset(size.width, center.y), 1.dp.toPx())
-            drawLine(color, Offset(0f, center.y), Offset(size.width * fraction, center.y), 1.dp.toPx())
+            drawLine(color.copy(alpha = color.alpha * unplayedAlpha), Offset(0f, center.y), Offset(size.width, center.y), 1.dp.toPx())
+            drawLine(playedColor, Offset(0f, center.y), Offset(size.width * fraction, center.y), 1.dp.toPx())
         } else {
             val interval = size.width / levels.size
             levels.forEachIndexed { index, value ->
                 val x = interval * (index + .5f)
                 val amplitude = size.height * (.045f + value * .004f)
-                val tint = color.copy(alpha = if (x <= size.width * fraction) color.alpha else color.alpha * .38f)
+                val tint = if (x <= size.width * fraction) playedColor else color.copy(alpha = color.alpha * unplayedAlpha)
                 drawLine(tint, Offset(x, center.y - amplitude), Offset(x, center.y + amplitude),
                     strokeWidth = (if (compact) 1.25.dp else 2.dp).toPx(), cap = StrokeCap.Round)
             }
@@ -166,12 +166,21 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
     var error by remember(item.id) { mutableStateOf<String?>(null) }
     var player by remember(item.id) { mutableStateOf<MediaPlayer?>(null) }
     var playing by remember(item.id) { mutableStateOf(false) }
+    var prepared by remember(item.id) { mutableStateOf(false) }
     var position by remember(item.id) { mutableFloatStateOf(0f) }
     var scrubPosition by remember(item.id) { mutableStateOf<Float?>(null) }
-    LaunchedEffect(playing, player) {
+    var receiptSent by remember(item.id) { mutableStateOf(false) }
+    LaunchedEffect(playing, player, message.id) {
+        var previous = runCatching { player?.currentPosition ?: 0 }.getOrDefault(0)
         while (playing) {
-            position = runCatching { player?.currentPosition?.toFloat() ?: 0f }.getOrDefault(0f)
             kotlinx.coroutines.delay(90)
+            val actual = runCatching { player?.currentPosition ?: previous }.getOrDefault(previous)
+            if (!message.outgoing && !receiptSent && actual > previous && player?.isPlaying == true) {
+                pairing.markVoicePlayed(message)
+                receiptSent = true
+            }
+            position = actual.toFloat()
+            previous = actual
         }
     }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
@@ -181,9 +190,6 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
             player?.pause()
             playing = false
         }
-    }
-    LaunchedEffect(playing, message.id) {
-        if (playing && !message.outgoing) pairing.markVoicePlayed(message)
     }
     DisposableEffect(item.id) { onDispose { player?.release() } }
     fun open(file: File) {
@@ -206,6 +212,7 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
                 audio.setDataSource(file.absolutePath)
                 audio.setOnPreparedListener {
                     if (player == it) {
+                        prepared = true
                         opening = false
                         if (lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED) {
                             it.start()
@@ -215,7 +222,10 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
                 }
                 audio.setOnCompletionListener { playing = false; position = item.duration.toFloat() }
                 audio.setOnErrorListener { _, _, _ ->
-                    error = "Couldn’t play this voice note"; opening = false; playing = false
+                    error = "Couldn’t play this voice note"
+                    opening = false
+                    playing = false
+                    prepared = false
                     player?.release()
                     player = null
                     true
@@ -276,62 +286,69 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
             album = gallery, initialIndex = gallery.indexOfFirst { it.id == message.id && it.outgoing == message.outgoing }.coerceAtLeast(0)) { viewing = false }
         return
     }
-    val voiceRow = if (compact) Modifier.width(180.dp) else Modifier.widthIn(min = 206.dp)
-    Row(if (item.voice) voiceRow else Modifier, verticalAlignment = Alignment.CenterVertically) {
-        if (item.voice) {
-            IconButton(onClick = {
-                scope.launch {
-                    opening = true
-                    error = null
-                    try {
-                        val file = local?.takeIf(File::isFile) ?: pairing.openAttachment(message).also { local = it }
-                        play(file)
-                    } catch (cancel: CancellationException) { throw cancel }
-                    catch (failure: Exception) { error = attachmentFailure(failure) }
-                    finally { opening = false }
-                }
-            }, modifier = if (compact) Modifier.size(36.dp) else Modifier, enabled = !opening && interactive) {
-                val glyph = painterResource(if (playing) R.drawable.ic_media_pause else R.drawable.ic_media_play)
-                val label = if (playing) "Pause voice note" else "Play voice note"
-                if (compact) {
-                    val foreground = LocalContentColor.current
-                    val lightControl = foreground.luminance() > .43f
-                    Box(Modifier.size(26.dp).background(foreground.copy(alpha = if (lightControl) .14f else .88f),
-                        CircleShape), contentAlignment = Alignment.Center) {
-                        Icon(glyph, label, Modifier.size(13.dp), tint = Color.White)
-                    }
-                } else Icon(glyph, label)
+    if (item.voice) {
+        val foreground = LocalContentColor.current
+        val selectedAccent = Color(LocalPairedTheme.current.accent)
+        val playedAccent = if (foreground.luminance() > .43f && selectedAccent.luminance() > .3f)
+            selectedAccent else foreground
+        val displayedPosition = scrubPosition ?: position
+        val fraction = (displayedPosition / item.duration.coerceAtLeast(1)).coerceIn(0f, 1f)
+        LaunchedEffect(error) {
+            error?.let {
+                android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_SHORT).show()
+                error = null
             }
-            val color = LocalContentColor.current
-            val displayedPosition = scrubPosition ?: position
-            val fraction = (displayedPosition / item.duration.coerceAtLeast(1)).coerceIn(0f, 1f)
-            Slider(fraction, { scrubPosition = it * item.duration }, Modifier.weight(1f).height(30.dp)
-                .semantics { contentDescription = "Voice note playback position" },
-                enabled = interactive && player != null && !opening && item.duration > 0,
-                onValueChangeFinished = {
-                    val target = scrubPosition
-                    scrubPosition = null
-                    if (target != null) {
-                        position = target
-                        runCatching { player?.seekTo(target.toLong(), MediaPlayer.SEEK_CLOSEST) }
+        }
+        val receiving by pairing.chat.downloadStates.collectAsState()
+        val receivingState = receiving["${pairing.conversationId}:${item.id}"]
+        val downloading = !message.outgoing && local == null &&
+            (opening || receivingState == ChatDownloads.State.Downloading)
+        Column(Modifier.width(if (compact) 214.dp else 228.dp)) {
+            Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = {
+                    scope.launch {
+                        opening = true
+                        error = null
+                        try {
+                            val file = local?.takeIf(File::isFile) ?: pairing.openAttachment(message).also { local = it }
+                            play(file)
+                        } catch (cancel: CancellationException) { throw cancel }
+                        catch (failure: Exception) { error = attachmentFailure(failure) }
+                        finally { if (player == null || prepared) opening = false }
                     }
-                }, thumb = { Box(Modifier.size(0.dp)) }, track = {
-                    ChatWaveform(item.waveform, color, Modifier.fillMaxWidth(), fraction, compact)
-                })
-            val shownTime = if (playing || displayedPosition > 0f || scrubPosition != null)
-                displayedPosition.toLong() else item.duration
-            Text(chatMediaDuration(shownTime),
-                Modifier.padding(horizontal = if (compact) 5.dp else 8.dp),
-                style = if (compact) MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp, letterSpacing = 0.sp)
-                    else MaterialTheme.typography.labelSmall)
-        } else {
-            Column {
-                Text(item.name, maxLines = 2)
-                TextButton(onClick = ::openMedia, enabled = !opening, shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 4.dp)) {
-                    Text(if (opening) "Opening…" else "Open attachment", color = LocalContentColor.current)
+                }, modifier = Modifier.size(40.dp),
+                    enabled = !opening && !downloading && interactive && message.status != -2) {
+                    if (downloading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp,
+                        color = playedAccent)
+                    else Icon(painterResource(if (playing) R.drawable.ic_media_pause else R.drawable.ic_media_play),
+                        if (playing) "Pause voice note" else "Play voice note", Modifier.size(21.dp), tint = foreground)
                 }
+                Slider(fraction, { scrubPosition = it * item.duration },
+                    Modifier.weight(1f).height(32.dp).semantics { contentDescription = "Voice note playback position" },
+                    enabled = interactive && prepared && !opening && item.duration > 0,
+                    onValueChangeFinished = {
+                        val target = scrubPosition
+                        scrubPosition = null
+                        if (target != null) {
+                            position = target
+                            runCatching { player?.seekTo(target.toLong(), MediaPlayer.SEEK_CLOSEST) }
+                        }
+                    }, thumb = { Box(Modifier.size(0.dp)) }, track = {
+                        ChatWaveform(item.waveform, foreground, Modifier.fillMaxWidth(), fraction,
+                            playedColor = playedAccent, unplayedAlpha = .67f)
+                    })
+                Text(chatMediaDuration(item.duration), Modifier.padding(start = 8.dp, end = 4.dp),
+                    style = MaterialTheme.typography.bodyMedium)
             }
+            VoiceNoteMetadata(message, interactive) { pairing.retryMessage(message.id) }
+        }
+        return
+    }
+    Column {
+        Text(item.name, maxLines = 2)
+        TextButton(onClick = ::openMedia, enabled = !opening, shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 4.dp)) {
+            Text(if (opening) "Opening…" else "Open attachment", color = LocalContentColor.current)
         }
     }
     ChatThumbnailTransferFooter(pairing, listOf(message), interactive, Modifier.widthIn(max = 180.dp))

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
@@ -271,7 +272,7 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
             } else if (mediaPreview != null) AsyncImage(mediaPreview, if (video) "Video" else "Photo",
                 Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
             else if (thumbnail != null) androidx.compose.foundation.Image(thumbnail.asImageBitmap(), if (video) "Video" else "Photo",
-                Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                Modifier.fillMaxSize().blur(2.dp), contentScale = ContentScale.Fit)
             if (source == null && active && !scrolling) {
                 ChatThumbnailTransferFooter(pairing, listOf(activeMessage), true,
                     Modifier.align(Alignment.BottomCenter).navigationBarsPadding().widthIn(max = 240.dp)

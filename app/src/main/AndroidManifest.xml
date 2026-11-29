@@ -54,9 +54,7 @@
         <service android:name=".TogetherMessagingService" android:exported="false">
             <intent-filter><action android:name="com.google.firebase.MESSAGING_EVENT" /></intent-filter>
         </service>
-        <service android:name=".TogetherAvailabilityService" android:exported="false" android:foregroundServiceType="specialUse">
-            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-enabled availability for incoming private Together calls and watch requests" />
-        </service>
+        <receiver android:name=".TogetherRingActionReceiver" android:exported="false" />
         <service android:name=".TogetherActiveCallService" android:exported="false"
             android:foregroundServiceType="microphone|camera|mediaProjection" />
         <receiver android:name=".TogetherBootReceiver" android:exported="false">

@@ -626,7 +626,7 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
     def app(self):
         async def health(request):
             return web.json_response(dict(status='ok', version='1.3', protocol=3, features=[
-                'rangeRelay', 'sharedFullCall', 'pairing', 'progressiveAttachments', 'recoverableCalls']))
+                'rangeRelay', 'sharedFullCall', 'pairing', 'progressiveAttachments', 'recoverableCalls', 'vanishModeV1']))
         async def asset_links(request):
             return web.json_response([{
                 'relation': ['delegate_permission/common.handle_all_urls'],

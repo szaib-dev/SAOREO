@@ -42,11 +42,8 @@ internal fun PairedTogetherActions(pairing: TogetherPairing, state: PairState, s
     var confirmUnpair by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val availability = Intent(context, TogetherAvailabilityService::class.java)
     fun startAvailability() {
-        runCatching { ContextCompat.startForegroundService(context, availability) }
-            .onSuccess { pairing.setAvailabilityPreference(true) }
-            .onFailure { pairing.error("Couldn’t start background calls.") }
+        pairing.setAvailabilityPreference(true)
     }
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startAvailability() else pairing.error("Allow notifications to receive calls when Together is closed.")
@@ -60,7 +57,7 @@ internal fun PairedTogetherActions(pairing: TogetherPairing, state: PairState, s
     }, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
     }
     val updateAvailability: (Boolean) -> Unit = { enabled ->
-        if (!enabled) { pairing.setAvailabilityPreference(false); context.stopService(availability) }
+        if (!enabled) pairing.setAvailabilityPreference(false)
         else if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) startAvailability()
         else notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
@@ -94,37 +91,12 @@ internal fun PairedTogetherActions(pairing: TogetherPairing, state: PairState, s
             TextButton({
                 confirmUnpair = false
                 scope.launch {
-                    try { pairing.unpair(); pairing.setAvailabilityPreference(false); context.stopService(availability) }
+                    try { pairing.unpair(); pairing.setAvailabilityPreference(false) }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (error: Exception) { pairing.error(error.message ?: "Couldn’t unpair these devices.") }
                 }
             }) { Text("Unpair", color = if (compactRows) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary) }
         }, dismissButton = { TextButton({ confirmUnpair = false }) { Text("Cancel") } })
-}
-
-@Composable
-internal fun PreparePairedAvailability(pairing: TogetherPairing, state: PairState) {
-    val partner = state.partner ?: return
-    val context = LocalContext.current
-    fun startAvailability() {
-        runCatching { ContextCompat.startForegroundService(context, Intent(context, TogetherAvailabilityService::class.java)) }
-            .onSuccess { pairing.setAvailabilityPreference(true) }
-            .onFailure { pairing.error("Couldn’t start background calls.") }
-    }
-    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startAvailability()
-    }
-    LaunchedEffect(partner, state.availableInBackground) {
-        if (!state.availableInBackground && pairing.resumeAvailabilityAtBoot &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) startAvailability()
-        val preferences = context.getSharedPreferences("together-background-setup", Context.MODE_PRIVATE)
-        if (!preferences.getBoolean("offered-v2", false)) {
-            preferences.edit().putBoolean("offered-v2", true).apply()
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
-                startAvailability()
-            } else notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-    }
 }
 
 @Composable

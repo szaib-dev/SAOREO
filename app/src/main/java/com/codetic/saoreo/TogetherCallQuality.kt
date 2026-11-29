@@ -33,7 +33,9 @@ internal class CallVideoQuality(private val mode: CallQualityMode, maxCaptureHei
     val profile get() = tiers[level]
 
     fun update(stats: CallNetworkStats): CallVideoProfile {
-        if (mode == CallQualityMode.AUTOMATIC) return profile
+        val audioStressed = stats.audioImpaired || (stats.audio.loss ?: 0.0) >= .07 ||
+            (stats.audio.jitterMs ?: 0.0) >= 100 ||
+            (stats.rttMs ?: 0.0) >= 450 && (stats.loss ?: 0.0) >= .03
         val estimate = stats.availableVideoBps
         // Probe with low-rate video if pausing caused the transport estimate to disappear.
         if (estimate == null && level == 0) {
@@ -47,7 +49,7 @@ internal class CallVideoQuality(private val mode: CallQualityMode, maxCaptureHei
         }
         unknown = 0
         val currentLoss = if (level == 0) 0.0 else stats.loss ?: 0.0
-        val stressed = level > 0 && (stats.encoderLimited || currentLoss >= .08)
+        val stressed = level > 0 && (stats.encoderLimited || currentLoss >= .08 || audioStressed)
         val floor = if (estimate != null && estimate < bandwidth[1]) 0 else 1
         val target = when {
             estimate == null -> level
@@ -79,6 +81,8 @@ internal data class CallNetworkStats(
     val encoderLimited: Boolean, val limitation: String?, val diagnostic: String,
     val flow: VideoFlowSample = VideoFlowSample(),
     val receivedAudio: Boolean = false,
+    val audio: CallAudioFlow = CallAudioFlow(),
+    val audioImpaired: Boolean = false,
 )
 
 private fun RTCStats.value(key: String) = (members[key] as? Number)?.toDouble()
@@ -101,9 +105,10 @@ internal class CallStatsSampler {
             for (stat in all.values) {
                 if (stat.type != type || (stat.members["kind"] ?: stat.members["mediaType"]) != "audio") continue
                 val packets = stat.value(counter) ?: continue
-                if (type == "inbound-rtp" && packets > 0) receivedAudio = true
-                currentAudio[stat.id] = PacketCounter(packets, stat.timestampUs)
-                val old = previousAudio[stat.id] ?: continue
+                if (counter == "packetsReceived" && packets > 0) receivedAudio = true
+                val key = "${stat.id}:$counter"
+                currentAudio[key] = PacketCounter(packets, stat.timestampUs)
+                val old = previousAudio[key] ?: continue
                 if (packets < old.packets || stat.timestampUs <= old.timestampUs) continue
                 val elapsed = (stat.timestampUs - old.timestampUs) / 1_000_000
                 rate = (rate ?: 0.0) + (packets - old.packets) / elapsed
@@ -112,6 +117,17 @@ internal class CallStatsSampler {
         }
         val sentAudioRate = audioRate("outbound-rtp", "packetsSent")
         val receivedAudioRate = audioRate("inbound-rtp", "packetsReceived")
+        val sourceRate = audioRate("media-source", "totalSamplesDuration")
+        val playoutRate = audioRate("inbound-rtp", "jitterBufferEmittedCount")
+        val remoteAudioFeedback = all.values.firstOrNull {
+            it.type == "remote-inbound-rtp" && (it.members["kind"] ?: it.members["mediaType"]) == "audio"
+        }
+        val incomingAudio = all.values.firstOrNull {
+            it.type == "inbound-rtp" && (it.members["kind"] ?: it.members["mediaType"]) == "audio"
+        }
+        val audio = CallAudioFlow(sentAudioRate, receivedAudioRate, sourceRate, playoutRate,
+            remoteAudioFeedback?.value("fractionLost")?.takeIf { it in 0.0..1.0 },
+            maxOf(remoteAudioFeedback?.value("jitter") ?: 0.0, incomingAudio?.value("jitter") ?: 0.0) * 1000)
         previousAudio = currentAudio
         // Repair streams may also report kind=video. Select the actual camera/screen RTP stream.
         val video = all.values.filter { it.video() && it.type in setOf("inbound-rtp", "outbound-rtp") }
@@ -178,6 +194,8 @@ internal class CallStatsSampler {
             "Outgoing: ${stream(outbound, true)}",
             "Incoming: ${stream(inbound, false)}",
             "Audio packets/s (send / receive): ${sentAudioRate.metric()} / ${receivedAudioRate.metric()}",
+            "Audio capture: ${sourceRate.metric(" s/s")} · jitter-buffer output: ${playoutRate.metric(" samples/s")}",
+            "Audio send loss: ${audio.loss?.times(100).metric("%")} · Audio jitter: ${audio.jitterMs.metric(" ms")}",
             "Encoder: $encoder",
             "Route: $route · ${protocol.uppercase(java.util.Locale.ROOT)}",
             "Available send / receive: ${available?.div(1000).metric(" kbps")} / ${pair?.value("availableIncomingBitrate")?.div(1000).metric(" kbps")}",
@@ -189,6 +207,6 @@ internal class CallStatsSampler {
         ).joinToString("\n")
         previous = current
         return CallNetworkStats(rtt, loss, jitter, available, limitation == "cpu", limitation, summary,
-            VideoFlowSample(encodedDelta, decodedDelta, sentDelta, receivedDelta, route), receivedAudio)
+            VideoFlowSample(encodedDelta, decodedDelta, sentDelta, receivedDelta, route), receivedAudio, audio)
     }
 }

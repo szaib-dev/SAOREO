@@ -68,6 +68,8 @@ internal data class PairState(
     val failedIncomingVideo: String? = null,
     val call: PairedCallState? = null,
     val error: String? = null,
+    val vanishAvailable: Boolean = false,
+    val vanishSession: String? = null,
 )
 
 /** The pairing socket discovers the paired device. Each accepted request has separate room credentials. */
@@ -101,6 +103,13 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     }
     val appearance = PairedAppearance(app)
     private val chatViewers = mutableSetOf<Any>()
+    private val presentedCallMessages = linkedSetOf<String>()
+
+    fun callPreviewPresented(ids: List<String>) {
+        if (!state.value.visible || !presentedCallMessages.addAll(ids)) return
+        while (presentedCallMessages.size > 128) presentedCallMessages.remove(presentedCallMessages.first())
+        scope.launch { updateChatNotification() }
+    }
     private val storagePrefs = app.getSharedPreferences("paired-chat-storage", 0)
 
     fun mediaDownload() = MediaAutoDownload.entries.firstOrNull { it.name == storagePrefs.getString("auto", null) }
@@ -152,12 +161,15 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     private val http = OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS)
         .followRedirects(false).followSslRedirects(false)
         .pingInterval(20, TimeUnit.SECONDS).build()
-    private val mutable = MutableStateFlow(PairState(partner = preferences.getString("partner", null)))
+    private val mutable = MutableStateFlow(PairState(partner = preferences.getString("partner", null),
+        availableInBackground = preferences.getBoolean("backgroundCalls", false)))
     val state = mutable.asStateFlow()
     val server: String? get() = preferences.getString("server", null)
     val resumeAvailabilityAtBoot: Boolean get() = server != null && mutable.value.partner != null && preferences.getBoolean("backgroundCalls", false)
     fun setAvailabilityPreference(enabled: Boolean) {
         preferences.edit().putBoolean("backgroundCalls", enabled).apply()
+        mutable.value = mutable.value.copy(availableInBackground = enabled)
+        if (!enabled) TogetherIncomingNotifications.clear(application)
         TogetherMessagingService.register(application)
     }
 
@@ -175,6 +187,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             callConsent.clear()
             outgoingCallId = null
             notificationGrant = null
+            presentedCallMessages.clear()
             callMonitor?.cancel()
             knownCallId = null
             joinedCallId = null
@@ -292,7 +305,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     suspend fun refreshMedia() = withContext(Dispatchers.Main.immediate) {
         val endpoint = server ?: return@withContext
         val peer = chatPeer ?: return@withContext
-        for (id in chat.pendingPreparation(peer)) prepareAlbumItem(peer, endpoint, id)
+        for (id in chat.pendingPreparation(peer)) prepareAttachment(peer, endpoint, id)
         val download = mediaDownload()
         val network = application.getSystemService(android.net.ConnectivityManager::class.java)
         supervisorScope {
@@ -311,7 +324,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
 
     private suspend fun notifyUnread(peer: ChatPeer, name: String) {
         if (chatPeer != peer) return
-        val nameToShow = name.ifBlank { "Your partner" }
+        val nameToShow = displayedPartnerName(name).orEmpty().ifBlank { "Your partner" }
         missedNotifications.withLock {
             var more = true
             while (chatPeer == peer && more) {
@@ -339,11 +352,11 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         do {
             dismissed = PairedChatNotifications.dismissed(application, conversation)
             snapshot = chat.notificationSnapshot(peer, dismissed,
-                PairedChatNotifications.announced(application, conversation))
+                PairedChatNotifications.announced(application, conversation), presentedCallMessages.toList())
         } while (dismissed != PairedChatNotifications.dismissed(application, conversation))
         if (chatViewers.isEmpty() && chatPeer == peer) {
             PairedChatNotifications.show(application, peer, name.ifBlank { "Your partner" },
-                appearance.theme.value.bubble, snapshot)
+                appearance.theme.value.accent, snapshot, quiet = TogetherActiveCallService.inCall.value)
         }
     }
 
@@ -391,10 +404,37 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         }
     }
 
-    suspend fun choosePartnerPhoto(uri: Uri?) {
+    private fun displayedPartnerName(fallback: String?): String? =
+        appearance.partnerAlias(conversationId) ?:
+            chat.photos.value?.takeIf { it.conversation == conversationId }?.partnerName?.takeIf(String::isNotBlank) ?:
+            fallback
+
+    fun renamePartnerLocally(name: String) {
+        val id = conversationId ?: return
+        require(name == name.trim() && name.length <= 64 && name.none(Char::isISOControl))
+        appearance.setPartnerAlias(id, name)
+        mutable.value = mutable.value.copy(partner = displayedPartnerName(preferences.getString("partner", null)))
+        scope.launch { updateChatNotification() }
+    }
+
+    suspend fun saveMyName(name: String) {
         val peer = checkNotNull(chatPeer) { "Secure pairing is required." }
-        val value = uri?.let { appearance.encodeProfilePhoto(it) }.orEmpty()
-        check(peer == chatPeer && chat.choosePhoto(peer, value)) { "Couldn’t save the partner photo." }
+        check(chat.updateProfile(peer, "profile_name", name)) { "Couldn’t save your display name." }
+        TogetherMessagingService.scheduleChatSync(application)
+        requestChatSync()
+    }
+
+    suspend fun choosePartnerPhoto(uri: Uri?, zoom: Float = 1f) {
+        val peer = checkNotNull(chatPeer) { "Secure pairing is required." }
+        val value = uri?.let { appearance.encodeProfilePhoto(it, zoom) }.orEmpty()
+        check(peer == chatPeer) { "Pairing changed." }
+        appearance.setPartnerPhotoOverride(peer.conversation, value)
+    }
+
+    suspend fun chooseMyPhoto(uri: Uri?, zoom: Float = 1f) {
+        val peer = checkNotNull(chatPeer) { "Secure pairing is required." }
+        val value = uri?.let { appearance.encodeProfilePhoto(it, zoom) }.orEmpty()
+        check(peer == chatPeer && chat.updateProfile(peer, "profile_own_photo", value)) { "Couldn’t save your photo." }
         TogetherMessagingService.scheduleChatSync(application)
         requestChatSync()
     }
@@ -417,18 +457,27 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         }
     }
 
+    suspend fun sendVoiceNote(note: RecordedNote, reply: ChatReference?, callSession: String?): Boolean {
+        val peer = chatPeer ?: return false
+        val endpoint = server ?: return false
+        val id = chat.reserveVoice(peer, note, reply, callSession ?: TogetherActiveCallService.activeChatSession()) ?: return false
+        prepareAttachment(peer, endpoint, id)
+        TogetherMessagingService.scheduleChatSync(application)
+        return true
+    }
+
     suspend fun sendAlbum(uris: List<Uri>, reply: ChatReference?, caption: String, album: String, callSession: String?): Boolean {
         val peer = chatPeer ?: return false
         val endpoint = server ?: return false
         val ids = chat.reserveAlbum(peer, uris, album, reply, caption,
             callSession ?: TogetherActiveCallService.activeChatSession())
         if (ids.size != uris.size) return false
-        ids.forEach { prepareAlbumItem(peer, endpoint, it) }
+        ids.forEach { prepareAttachment(peer, endpoint, it) }
         TogetherMessagingService.scheduleChatSync(application)
         return true
     }
 
-    private fun prepareAlbumItem(peer: ChatPeer, endpoint: String, id: String) {
+    private fun prepareAttachment(peer: ChatPeer, endpoint: String, id: String) {
         scope.launch {
             if (chatPeer != peer || server != endpoint) return@launch
             if (chat.prepareReserved(peer, id)) {
@@ -527,7 +576,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             val peer = chatPeer
             val endpoint = server
             if (peer != null && endpoint != null) {
-                if (id in chat.pendingPreparation(peer)) prepareAlbumItem(peer, endpoint, id)
+                if (id in chat.pendingPreparation(peer)) prepareAttachment(peer, endpoint, id)
                 requestMediaSync(endpoint, peer)
             }
         }
@@ -546,7 +595,13 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         scope.launch {
             chat.photos.collect { photos ->
                 if (photos != null && photos.conversation == conversationId) {
-                    try { appearance.applyProfileChoices(photos) }
+                    try {
+                        appearance.applyProfileChoices(photos)
+                        if (chatPeer?.conversation == photos.conversation) {
+                            mutable.value = mutable.value.copy(partner = displayedPartnerName(preferences.getString("partner", null)))
+                            updateChatNotification()
+                        }
+                    }
                     catch (cancel: CancellationException) { throw cancel }
                     catch (_: IOException) { }
                 }
@@ -592,12 +647,94 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             .put("enabled", resumeAvailabilityAtBoot).put("chat", true)).optBoolean("invalidToken")
     }
 
-    suspend fun refreshIncoming(id: String) {
+    suspend fun refreshIncoming(id: String, notify: Boolean = false) {
         val endpoint = server ?: return
         val result = post(endpoint, "state", JSONObject())
-        val ring = result.optJSONObject("ring") ?: return
-        if (ring.optString("id") != id || !ring.optBoolean("incoming") || ring.optLong("remaining") <= 0) return
-        withContext(Dispatchers.Main.immediate) { receive(endpoint, result, fromSocket = false) }
+        val ring = result.optJSONObject("ring")
+        if (ring == null || ring.optString("id") != id || !ring.optBoolean("incoming") ||
+            ring.optLong("remaining") <= 0) {
+            if (notify) TogetherMessagingService.scheduleInbox(application)
+            return
+        }
+        withContext(Dispatchers.Main.immediate) {
+            if (endpoint != server) return@withContext
+            receive(endpoint, result, fromSocket = false)
+            val incoming = state.value.ring?.takeIf { it.incoming && it.id == id }
+            if (notify && resumeAvailabilityAtBoot && !state.value.visible && incoming != null &&
+                TogetherIncomingNotifications.show(application, this@TogetherPairing, incoming,
+                    state.value.partner.orEmpty().ifBlank { "Your partner" })) {
+                post(endpoint, "received", JSONObject().put("id", id))
+            }
+        }
+    }
+
+    suspend fun vanish(operation: String, session: String? = null, id: String? = null,
+        text: String? = null): VanishSnapshot {
+        val endpoint = server ?: throw IOException("Pair with your partner first")
+        val peer = chatPeer?.takeIf { state.value.vanishAvailable } ?: throw IOException("Vanish Mode is unavailable")
+        val body = JSONObject().put("operation", operation)
+        if (session != null) body.put("session", session)
+        if (id != null) body.put("id", id)
+        if (text != null && session != null && id != null) {
+            body.put("envelope", chat.encryptVanish(peer, session, id, text))
+        }
+        val requestedAt = SystemClock.elapsedRealtime()
+        val result = post(endpoint, "vanish-v1", body)
+        if (server != endpoint || chatPeer != peer || !state.value.vanishAvailable) throw IOException("Pairing changed")
+        val active = result.optString("session").takeIf(::isVanishId)
+        val expires = requestedAt + result.optLong("remaining").coerceIn(0L, 900_000L)
+        val entries = result.optJSONArray("messages")
+        val messages = if (active == null || entries == null) emptyList() else buildList {
+            for (index in 0 until minOf(entries.length(), 48)) {
+                val row = entries.optJSONObject(index) ?: continue
+                val messageId = row.optString("id").takeIf(::isVanishId) ?: continue
+                val own = row.optBoolean("own")
+                val clear = chat.decryptVanish(peer, active, messageId, own, row.optString("envelope")) ?: continue
+                val media = VanishMedia.fromWire(clear.optString("media"))
+                if (row.optBoolean("media") != (media != null)) continue
+                val deadline = minOf(expires, requestedAt + row.optLong("remaining").coerceIn(0L, 300_000L))
+                if (deadline > SystemClock.elapsedRealtime()) add(VanishText(messageId, own, clear.getString("text"), deadline, media))
+            }
+        }
+        if (server != endpoint || chatPeer != peer) throw IOException("Pairing changed")
+        return VanishSnapshot(active, expires, messages)
+    }
+
+    suspend fun sendVanishMedia(session: String, media: VanishMedia, bytes: ByteArray) {
+        val endpoint = server ?: throw IOException("Pairing changed")
+        val peer = chatPeer?.takeIf { state.value.vanishAvailable } ?: throw IOException("Vanish Mode is unavailable")
+        val id = newVanishId()
+        val envelope = chat.encryptVanishBytes(peer, session, id, bytes)
+        val metadata = chat.encryptVanish(peer, session, id, "", media)
+        if (server != endpoint || chatPeer != peer) throw IOException("Pairing changed")
+        val request = vanishMediaRequest(endpoint, session, id)
+            .header("X-Vanish-Envelope", metadata)
+            .put(envelope.toRequestBody("text/plain".toMediaType())).build()
+        withContext(Dispatchers.IO) {
+            http.newCall(request).execute().use {
+                if (!it.isSuccessful) throw IOException("Could not send disappearing media")
+            }
+        }
+    }
+
+    suspend fun openVanishMedia(session: String, entry: VanishText): ByteArray {
+        val endpoint = server ?: throw IOException("Pairing changed")
+        val peer = chatPeer?.takeIf { state.value.vanishAvailable } ?: throw IOException("Vanish Mode is unavailable")
+        val request = vanishMediaRequest(endpoint, session, entry.id).build()
+        val envelope = withContext(Dispatchers.IO) {
+            http.newCall(request).execute().use {
+                if (!it.isSuccessful) throw IOException("Disappearing media has expired")
+                it.body?.readTogetherText(4_200_000) ?: throw IOException("Missing encrypted media")
+            }
+        }
+        if (server != endpoint || chatPeer != peer) throw IOException("Pairing changed")
+        return chat.decryptVanishBytes(peer, session, entry.id, entry.own, envelope)
+    }
+
+    private fun vanishMediaRequest(endpoint: String, session: String, id: String): Request.Builder {
+        require(isVanishId(session) && isVanishId(id))
+        return Request.Builder().url("$endpoint/together/api/pair/vanish-v1/$session/$id")
+            .header("Authorization", "Bearer ${token(endpoint)}").cacheControl(CacheControl.FORCE_NETWORK)
     }
 
     suspend fun respondRing(id: String, accepted: Boolean) {
@@ -683,12 +820,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         if (listening) connect() else stop()
     }
 
-    fun background(enabled: Boolean) {
-        mutable.value = mutable.value.copy(availableInBackground = enabled)
-        if (listening) connect() else stop()
-    }
-
-    private val listening get() = mutable.value.visible || mutable.value.availableInBackground
+    private val listening get() = mutable.value.visible
 
     private fun stop() {
         generation++
@@ -762,7 +894,8 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 val changedChat = verifiedChat != chatPeer
                 if (changedChat) setChatPeer(verifiedChat)
                 val partner = message.optString("partner").takeUnless { it.isBlank() || it == "null" }
-                if (partner != mutable.value.partner) savePartner(partner)
+                val previousPartner = preferences.getString("partner", null)
+                if (partner != previousPartner) savePartner(partner)
                 val ring = message.optJSONObject("ring")?.let { item ->
                     val wire = item.getString("kind")
                     val silent = wire.endsWith("_silent")
@@ -791,10 +924,15 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                     cancelPending = false
                     if (ring.kind != PairKind.WATCH) cancel(ring.id)
                 }
-                if (partner != null && (mutable.value.partner != partner || reconnecting))
+                if (partner != null && (previousPartner != partner || reconnecting))
                     TogetherMessagingService.register(application)
-                mutable.value = mutable.value.copy(connected = fromSocket || mutable.value.connected, partner = partner, online = message.optBoolean("online"), ring = ring, requesting = if (ring != null) null else mutable.value.requesting,
-                    launch = mutable.value.launch.takeIf { partner != null })
+                mutable.value = mutable.value.copy(connected = fromSocket || mutable.value.connected, partner = partner?.let(::displayedPartnerName), online = message.optBoolean("online"), ring = ring, requesting = if (ring != null) null else mutable.value.requesting,
+                    launch = mutable.value.launch.takeIf { partner != null },
+                    vanishAvailable = verifiedChat != null && message.optBoolean("vanishV1"),
+                    vanishSession = message.optString("vanishSession").takeIf {
+                        verifiedChat != null && message.optBoolean("vanishV1") && isVanishId(it)
+                    })
+                if (ring?.incoming != true) TogetherIncomingNotifications.clear(application)
                 if (verifiedChat != null) {
                     receiveCallState(endpoint, message.optJSONObject("call"))
                     if (fromSocket && reconnecting && recoverableCalls) scope.launch { flushCallEnds(endpoint) }
@@ -839,6 +977,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 val ring = mutable.value.ring
                 if (ring?.id == message.getString("id")) {
                     lastResolvedRing = ring
+                    if (ring.incoming) TogetherIncomingNotifications.clear(application)
                     val accepted = message.optString("outcome") == "accepted"
                     if (!accepted) callConsent.clear()
                     mutable.value = mutable.value.copy(ring = null,

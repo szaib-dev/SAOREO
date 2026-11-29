@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -105,12 +106,11 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
         else stats[item.id]?.bytes?.coerceIn(0, item.size) ?: 0L
     }
     val fraction = (done.toDouble() / total).coerceIn(0.0, 1.0).toFloat()
-    val themeAccent = Color(LocalPairedTheme.current.bubble)
+    val themeAccent = Color(LocalPairedTheme.current.accent)
     val accent = if (themeAccent.luminance() < .3f) lerp(themeAccent, Color.White, .4f) else themeAccent
     val label = when {
         showProgress -> "${(fraction * 100).toInt()}%"
         showRetry -> "Retry"
-        showDownload -> "Download"
         else -> "Sender paused"
     }
     Surface(modifier, shape = RoundedCornerShape(24.dp), color = Color(0xcc17171a), contentColor = Color.White) {
@@ -145,8 +145,9 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
                     }
                 }
             }
-            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (showDownload) Spacer(Modifier.weight(1f))
+            else Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                maxLines = 1, overflow = TextOverflow.Clip)
             if (metadata != null) Box(Modifier.width(1.dp).height(17.dp).background(Color.White.copy(alpha = .3f)))
             metadata?.invoke()
         }
@@ -161,7 +162,7 @@ internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCa
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
-    val draftAccent = Color(LocalPairedTheme.current.bubble).let { if (it.luminance() < .28f) lerp(it, Color.White, .55f) else it }
+    val draftAccent = Color(LocalPairedTheme.current.accent).let { if (it.luminance() < .28f) lerp(it, Color.White, .55f) else it }
     var index by remember { mutableIntStateOf(0) }
     val current = items[index.coerceIn(items.indices)]
     val mime = remember(current) { context.contentResolver.getType(current).orEmpty() }
@@ -500,5 +501,6 @@ internal fun ChatTilePreview(pairing: TogetherPairing, message: PairedMessage, m
     val image = frame ?: thumbnail
     val source = if (video) poster else local ?: poster
     if (source != null) AsyncImage(source, description, modifier, contentScale = scale)
-    else if (image != null) androidx.compose.foundation.Image(image.asImageBitmap(), description, modifier, contentScale = scale)
+    else if (image != null) androidx.compose.foundation.Image(image.asImageBitmap(), description,
+        if (local == null) modifier.blur(2.dp) else modifier, contentScale = scale)
 }

@@ -75,7 +75,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -83,9 +88,46 @@ import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
 
+private object TogetherSessionHost {
+    private val scope = CoroutineScope(Dispatchers.Main.immediate)
+    private var store: ViewModelStore? = null
+    private var views = 0
+    private var release: Job? = null
+
+    fun acquire(application: android.app.Application): TogetherSession {
+        release?.cancel()
+        release = null
+        val current = store ?: ViewModelStore().also { store = it }
+        views++
+        return ViewModelProvider(current, ViewModelProvider.AndroidViewModelFactory.getInstance(application))
+            .get(TogetherSession::class.java)
+    }
+
+    fun detach(session: TogetherSession, changingConfigurations: Boolean) {
+        views--
+        if (views != 0) return
+        val current = store ?: return
+        release = scope.launch {
+            if (changingConfigurations) delay(2_000)
+            session.callController.state.first { !it.active }
+            if (views == 0 && store === current) {
+                store = null
+                current.clear()
+            }
+        }
+    }
+}
+
 class TogetherActivity : ComponentActivity() {
     private val pairing get() = (application as SaoreoApp).pairing
     private var pipMode by mutableStateOf(false)
+    internal var floatingCall by mutableStateOf(false)
+    internal var expandCallRequest by mutableIntStateOf(0)
+        private set
+    internal fun expandFloatingCall() {
+        floatingCall = false
+        expandCallRequest++
+    }
     private var unlocked by mutableStateOf(false)
     private var authActive = false
     private val shareLauncher = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) {
@@ -140,49 +182,76 @@ class TogetherActivity : ComponentActivity() {
         enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         readLink(intent)
+        val session = TogetherSessionHost.acquire(application)
+        currentSession = session
+        pipMode = isInPictureInPictureMode
         setContent {
             val app = application as SaoreoApp
             val settings by app.preferences.flow.collectAsStateWithLifecycle(Settings())
-            val session: TogetherSession = viewModel()
             LaunchedEffect(session) {
-                currentSession = session
                 if (initialInvite.isBlank() && pairLink == null && notificationAnswer == null && !intent.hasExtra(EXTRA_SHOW_RING)) {
                     session.restoreGame()
                 }
             }
             AppTheme(settings) {
                 Box(Modifier.fillMaxSize()) {
-                    if (!lockPreferences.getBoolean("enabled", false) || unlocked) TogetherScreen(session, initialInvite, ::finish, pairing, pairLink, { pairLink = null },
-                        notificationAnswer, { notificationAnswer = null }, pipMode,
-                        notificationHistory, { notificationHistory = false }, notificationChat, { notificationChat = false })
-                    else {
+                    val calling by session.callController.state.collectAsState()
+                    val room by session.state.collectAsState()
+                    val pair by pairing.state.collectAsState()
+                    val allowed = !lockPreferences.getBoolean("enabled", false) || unlocked
+                    val partner = room.members.firstOrNull { it.id != room.member }
+                    val video = calling.active && (room.pairKind == PairKind.VIDEO || calling.videoUpgraded ||
+                        calling.camera || partner?.camera == true || calling.remoteSharing || calling.sharing)
+                    LaunchedEffect(calling.active) {
+                        if (!calling.active) {
+                            floatingCall = false
+                            if (pipMode) finish()
+                        }
+                    }
+                    if (allowed && pipMode) CameraTile(pair.partner ?: partner?.name ?: "Partner", calling.remoteVideo,
+                        partner?.camera == true || calling.remoteSharing, session.callController, false,
+                        Modifier.fillMaxSize(), rounded = false, showLabel = false, clipVideo = true, fill = !calling.remoteSharing)
+                    else if (allowed) {
+                        TogetherScreen(session, initialInvite, ::finish, pairing, pairLink, { pairLink = null },
+                            notificationAnswer, { notificationAnswer = null }, pipMode,
+                            notificationHistory, { notificationHistory = false }, notificationChat, { notificationChat = false })
+                        if (calling.active && floatingCall) FloatingTogetherCall(session.callController, calling,
+                            pair.partner ?: partner?.name ?: "Partner", video,
+                            partner?.camera == true || calling.remoteSharing, ::expandFloatingCall)
+                    } else {
                         var lockError by remember { mutableStateOf<String?>(null) }
                         LaunchedEffect(Unit) { authenticateTogether({ unlocked = true }, { lockError = it }) }
                         TogetherUnlockScreen(lockError) { authenticateTogether({ unlocked = true }, { lockError = it }) }
-                    }
-                    if (pipMode && (!lockPreferences.getBoolean("enabled", false) || unlocked)) {
-                        val calling by session.callController.state.collectAsState()
-                        val room by session.state.collectAsState()
-                        val partner = room.members.firstOrNull { it.id != room.member }
-                        CameraTile(partner?.name ?: "Partner", calling.remoteVideo,
-                            partner?.camera == true, session.callController, false,
-                            Modifier.fillMaxSize(), rounded = false, showLabel = false, clipVideo = true)
                     }
                 }
             }
         }
     }
 
+    override fun onDestroy() {
+        currentSession?.let { TogetherSessionHost.detach(it, isChangingConfigurations) }
+        currentSession = null
+        super.onDestroy()
+    }
+
     internal fun minimizeCall(): Boolean {
-        if (currentSession?.callController?.state?.value?.active != true) return false
-        return enterPictureInPictureMode(android.app.PictureInPictureParams.Builder()
-            .setAspectRatio(android.util.Rational(9, 16)).build())
+        val session = currentSession ?: return false
+        val calling = session.callController.state.value
+        val room = session.state.value
+        if (!calling.active || (lockPreferences.getBoolean("enabled", false) && !unlocked) ||
+            !(room.pairKind == PairKind.VIDEO || calling.videoUpgraded || calling.camera || calling.sharing ||
+                calling.remoteSharing || room.members.any { it.id != room.member && it.camera }) ||
+            window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0) return false
+        return runCatching { enterPictureInPictureMode(android.app.PictureInPictureParams.Builder()
+            .setAspectRatio(android.util.Rational(9, 16)).build()) }.getOrDefault(false)
     }
 
     override fun onPictureInPictureModeChanged(inPictureInPictureMode: Boolean, config: Configuration) {
         super.onPictureInPictureModeChanged(inPictureInPictureMode, config)
         pipMode = inPictureInPictureMode
         currentSession?.callController?.background(inPictureInPictureMode)
+        if (!inPictureInPictureMode && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+            currentSession?.callController?.state?.value?.active == true) expandFloatingCall()
     }
 
     override fun onUserLeaveHint() {
@@ -341,13 +410,21 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     var fullMovie by rememberSaveable { mutableStateOf(false) }
     val standalone = room.pairKind == PairKind.AUDIO || room.pairKind == PairKind.VIDEO
     var callViewOverride by rememberSaveable(room.room) { mutableStateOf<Boolean?>(null) }
-    val callView = if (conversationPage) false else if (standalone) callViewOverride ?: true
+    val callView = if (conversationPage || activity?.floatingCall == true) false else if (standalone) callViewOverride ?: true
         else calling.active && (callViewOverride ?: room.callFullscreen)
     fun showStream() {
         conversationDuringCall = false
         // Keep local navigation authoritative even if the earlier fullscreen request is still in flight.
         callViewOverride = false
         if (!standalone && room.connected) session.fullCall(false)
+    }
+    LaunchedEffect(activity?.expandCallRequest) {
+        if ((activity?.expandCallRequest ?: 0) > 0 && calling.active) {
+            conversationDuringCall = false
+            pairedPage = null
+            showGames = false
+            callViewOverride = true
+        }
     }
     val fullscreen = fullMovie && !callView && room.media != null
     var expandedCamera by remember(fullscreen, callView) { mutableStateOf<String?>(null) }
@@ -480,6 +557,10 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     val pairedPreviews = rememberPairedCallPreviews(pairedMessages, room.room.takeIf { pairedRoom && calling.active },
         showChatBanner && calling.active)
     val chatPreviews = if (pairedRoom) pairedPreviews else roomPreviews
+    LaunchedEffect(pairedPreviews, pipMode, conversationPage) {
+        if (pairedRoom && !pipMode && !conversationPage && showChatBanner && calling.active &&
+            (callView || fullscreen || room.media == null)) pairing.callPreviewPresented(pairedPreviews.map { it.id })
+    }
     LaunchedEffect(room.chat.lastOrNull()?.id, keyboard, tab) {
         if (tab == "Chat" && (room.chat.isNotEmpty() || keyboard)) {
             delay(150); val count = listState.layoutInfo.totalItemsCount
@@ -595,12 +676,15 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         when {
             showGames -> showGames = false
             callView && callChat -> callChat = false
-            callView && pairedRoom && paired.partner != null -> conversationDuringCall = true
+            callView && calling.active -> {
+                activity?.floatingCall = true
+                if (pairedRoom && paired.partner != null) conversationDuringCall = true else showStream()
+            }
             callView -> showStream()
             conversationDuringCall -> conversationDuringCall = false
             fullscreen -> fullMovie = false
             gameState.liveGame() -> browseWithGame()
-            calling.active -> activity?.minimizeCall()
+            calling.active -> if (activity?.minimizeCall() == false) activity.moveTaskToBack(true) else Unit
             else -> showLeave = true
         }
     }
@@ -689,7 +773,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         }
     }
     val videoPresentation = IncomingVideoPresentation(
-        paired.partner ?: "Your partner", partnerPhoto, partnerPhotoRevision, Color(chatTheme.bubble),
+        paired.partner ?: "Your partner", partnerPhoto, partnerPhotoRevision, Color(chatTheme.accent),
         videoPreview, videoStage == IncomingVideoStage.Ringing,
         ::endIncomingVideo, { videoRing?.let(::answerIncomingVideo) },
     )
@@ -898,7 +982,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                         Text("Return to incoming call")
                     }
                 }
-                if (calling.active) TextButton({
+                if (calling.active && activity?.floatingCall != true) TextButton({
                     conversationDuringCall = false
                     callViewOverride = true
                 }, Modifier.align(Alignment.CenterHorizontally)) { Text("Return to call") }
@@ -1221,7 +1305,6 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
             }
         }
     }
-    PreparePairedAvailability(pairing, paired)
     if (activitiesChooser && homePage) {
         AlertDialog(onDismissRequest = { activitiesChooser = false }, title = { Text("Activities") },
             text = { Text("Open a Together room to watch or play with your partner.") },

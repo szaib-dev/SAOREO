@@ -18,6 +18,7 @@ from aiohttp import WSMsgType, web
 from call_sessions import CallSessions
 from fcm import FcmSender, PushStatus
 from socket_output import SocketOutput
+from vanish import VanishSessions
 
 
 CHAT_RETENTION = 14 * 24 * 60 * 60 * 1000
@@ -68,6 +69,7 @@ class Pairing:
         self.timers = {}
         self.launches = {}
         self.calls = CallSessions(self, timestamp)
+        self.vanish = VanishSessions(self, timestamp, valid_chat_envelope)
         self.fcm = FcmSender()
         self.received = set()
         self.push_tasks = set()
@@ -142,6 +144,7 @@ class Pairing:
                         ON a.peer=b.id AND b.peer=a.id WHERE a.id<b.id AND a.id NOT IN (SELECT device FROM conversation)""").fetchall():
                     self.create_conversation(a, b)
             cleanup = asyncio.create_task(self.clean_chat())
+            vanish_cleanup = asyncio.create_task(self.vanish.sweep())
             try:
                 self.calls.load()
                 with self.db:
@@ -150,7 +153,8 @@ class Pairing:
                 yield
             finally:
                 cleanup.cancel()
-                await asyncio.gather(cleanup, return_exceptions=True)
+                vanish_cleanup.cancel()
+                await asyncio.gather(cleanup, vanish_cleanup, return_exceptions=True)
 
     async def clean_chat(self):
         while True:
@@ -522,6 +526,7 @@ class Pairing:
         peer = current[1]
         with self.db:
             conversation = self.conversation(identifier)
+            self.vanish.close(conversation)
             self.db.execute('DELETE FROM chat_attachment_part WHERE conversation=?', (conversation,))
             self.db.execute('DELETE FROM chat_attachment WHERE conversation=?', (conversation,))
             self.db.execute('DELETE FROM chat_delivery WHERE conversation=?', (conversation,))
@@ -611,8 +616,10 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         if ring and ring.expires <= timestamp():
             ring = None
         call = self.calls.for_device(identifier)
-        return dict(type='pairState', recoverableCalls=True, call=self.calls.view(call, identifier) if call else None, partner=partner[0] if partner else None,
-            online=self.online(peer), socketChat=True, conversation=self.conversation(identifier), peer=peer, ring=dict(id=ring.id, kind=ring.kind, incoming=ring.recipient == identifier,
+        conversation = self.conversation(identifier)
+        vanish = self.vanish.room(conversation)
+        return dict(type='pairState', recoverableCalls=True, vanishV1=True, vanishSession=vanish.id if vanish else None, call=self.calls.view(call, identifier) if call else None, partner=partner[0] if partner else None,
+            online=self.online(peer), socketChat=True, conversation=conversation, peer=peer, ring=dict(id=ring.id, kind=ring.kind, incoming=ring.recipient == identifier,
                 delivered=ring.id in self.received, started=ring.expires - 30_000,
                 remaining=max(0, ring.expires - timestamp())) if ring else None)
 
@@ -896,10 +903,10 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
                         (ring.id, conversation, identifier, kind, started))
             self.rings[identifier] = self.rings[partner] = ring
             self.timers[ring.id] = asyncio.create_task(self.expire(ring))
-            await asyncio.gather(self.send_status(identifier), self.send_status(partner))
             task = asyncio.create_task(self.wake_recipient(ring))
             self.push_tasks.add(task)
             task.add_done_callback(self.push_tasks.discard)
+            await asyncio.gather(self.send_status(identifier), self.send_status(partner))
             return
         ring = self.rings.get(identifier)
         if not ring or ring.id != data.get('id') or ring.expires <= timestamp():
@@ -980,6 +987,9 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         app.router.add_get('/together/pair', self.page)
         app.router.add_post('/together/api/pair/push', self.push_registration)
         app.router.add_post('/together/api/pair/state', self.current_state)
+        app.router.add_post('/together/api/pair/vanish-v1', self.vanish.handle)
+        for method in ('GET', 'PUT'):
+            app.router.add_route(method, '/together/api/pair/vanish-v1/{session}/{id}', self.vanish.media)
         app.router.add_post('/together/api/pair/received', self.received_call)
         app.router.add_post('/together/api/pair/answer', self.answer_call)
         app.router.add_post('/together/api/pair/call', self.call_control)

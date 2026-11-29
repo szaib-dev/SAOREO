@@ -129,7 +129,7 @@ internal object PairedChatNotifications {
         return selected
     }
 
-    fun show(context: Context, peer: ChatPeer, name: String, accent: Int, snapshot: ChatNotificationSnapshot) {
+    fun show(context: Context, peer: ChatPeer, name: String, accent: Int, snapshot: ChatNotificationSnapshot, quiet: Boolean = false) {
         val manager = context.getSystemService(NotificationManager::class.java)
         val muted = muted(context, peer.conversation)
         if (muted) rememberAnnounced(context, peer.conversation, snapshot.through)
@@ -143,14 +143,14 @@ internal object PairedChatNotifications {
         if (selected.importance == NotificationManager.IMPORTANCE_NONE) return
         val locked = togetherLocked(context)
         val showPreviews = !locked && previews(context)
-        val signature = listOf(name, accent, snapshot.after, snapshot.through, snapshot.unreadCount, locked,
+        val signature = listOf(name, accent, snapshot.after, snapshot.through, snapshot.unreadCount, locked, quiet,
             if (showPreviews) snapshot.lines else null).hashCode()
         val active = manager.activeNotifications
         if (active.any {
                 it.tag == peer.conversation && it.id == MESSAGE_NOTIFICATION &&
                     it.notification.extras.getInt(NOTIFICATION_SIGNATURE) == signature
             }) return
-        val alert = snapshot.alert && active.none { it.id == MESSAGE_NOTIFICATION && it.tag == null }
+        val alert = !quiet && snapshot.alert && active.none { it.id == MESSAGE_NOTIFICATION && it.tag == null }
 
         val open = PendingIntent.getActivity(context, MESSAGE_NOTIFICATION, Intent(context, TogetherActivity::class.java)
             .setData(Uri.Builder().scheme("saoreo").authority("notification").appendPath(peer.conversation).build())

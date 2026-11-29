@@ -16,6 +16,18 @@ internal class ScreenCaptureProtection(app: Application) : Application.ActivityL
     val enabled = mutable.asStateFlow()
     private val activities = WeakHashMap<Activity, Boolean>()
 
+    private val transient = WeakHashMap<Activity, Int>()
+
+    fun acquireTransient(activity: Activity): () -> Unit {
+        transient[activity] = (transient[activity] ?: 0) + 1
+        apply(activity)
+        return {
+            val count = transient[activity] ?: 0
+            if (count <= 1) transient.remove(activity) else transient[activity] = count - 1
+            if (activities.containsKey(activity)) apply(activity)
+        }
+    }
+
     init { app.registerActivityLifecycleCallbacks(this) }
 
     fun setEnabled(enabled: Boolean) {
@@ -27,11 +39,12 @@ internal class ScreenCaptureProtection(app: Application) : Application.ActivityL
     private fun apply(activity: Activity) {
         val window = activity.window
         val secure = window.attributes.flags and FLAG_SECURE != 0
-        if (mutable.value && !secure) {
+        val enabled = mutable.value || transient.containsKey(activity)
+        if (enabled && !secure) {
             window.addFlags(FLAG_SECURE)
             activity.setRecentsScreenshotEnabled(false)
             activities[activity] = true
-        } else if (!mutable.value && activities[activity] == true) {
+        } else if (!enabled && activities[activity] == true) {
             window.clearFlags(FLAG_SECURE)
             activity.setRecentsScreenshotEnabled(true)
             activities[activity] = false
@@ -44,7 +57,7 @@ internal class ScreenCaptureProtection(app: Application) : Application.ActivityL
     }
     override fun onActivityCreated(activity: Activity, state: Bundle?) = apply(activity)
     override fun onActivityStarted(activity: Activity) = apply(activity)
-    override fun onActivityDestroyed(activity: Activity) { activities.remove(activity) }
+    override fun onActivityDestroyed(activity: Activity) { activities.remove(activity); transient.remove(activity) }
     override fun onActivityResumed(activity: Activity) = Unit
     override fun onActivityPaused(activity: Activity) = Unit
     override fun onActivityStopped(activity: Activity) = Unit

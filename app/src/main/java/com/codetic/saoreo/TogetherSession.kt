@@ -266,7 +266,8 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (text.length > 512 * 1024) { webSocket.close(1009, "Message too large"); return }
-                viewModelScope.launch { if (run == generation && !leaving) receive(text) }
+                val receivedAt = SystemClock.elapsedRealtime()
+                viewModelScope.launch { if (run == generation && !leaving) receive(text, receivedAt) }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 viewModelScope.launch { if (run == generation) {
@@ -334,7 +335,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
             json.optLong("duration"), json.optBoolean("live"))
     }
     private fun chat(json: JSONObject) = TogetherChat(json.getString("id"), json.getString("sender"), json.optString("name"), json.getString("text"), json.optLong("time"))
-    private fun receive(text: String) {
+    private fun receive(text: String, receivedAt: Long) {
         if (text.length > 512 * 1024) return
         runCatching {
             val json = JSONObject(text)
@@ -343,12 +344,16 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                     games.receive(json.getString("type"), json, mutable.value.member)
                 "fileRead" -> sharedFiles.serve(json)
                 "pong" -> {
-                    lastPong = SystemClock.elapsedRealtime()
-                    val sent = json.getLong("sent"); val received = SystemClock.elapsedRealtime(); val rtt = received - sent
+                    lastPong = receivedAt
+                    val sent = json.getLong("sent")
+                    val received = receivedAt
+                    val rtt = received - sent
                     if (rtt in 0..20_000) {
                         val average = latencyAverage?.let { it * .66 + rtt * .34 } ?: rtt.toDouble()
                         latencyAverage = average
                         val slow = if (mutable.value.connectionSlow == true) average >= 300 else average >= 450
+                        if (slow != mutable.value.connectionSlow)
+                            onSignalingDiagnostic?.invoke("SIGNALING_RTT", "rttMs=$rtt; mainDispatchMs=${SystemClock.elapsedRealtime() - receivedAt}")
                         mutable.value = mutable.value.copy(connectionSlow = slow)
                     }
                     if (rtt in 0..bestRtt) {

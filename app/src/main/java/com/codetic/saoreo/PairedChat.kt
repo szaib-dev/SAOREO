@@ -43,7 +43,8 @@ internal data class PairedMessage(
     val callSession: String? = null, val remoteTransferState: String? = null,
 )
 
-internal data class PairedPhotoChoices(val conversation: String, val partnerPhoto: String?, val myPhoto: String?)
+internal data class PairedPhotoChoices(val conversation: String, val partnerPhoto: String?, val myPhoto: String?,
+    val partnerName: String?, val myName: String?)
 
 internal data class ChatReference(val id: String, val outgoing: Boolean, val preview: String)
 internal enum class SharedChatTab { Media, Files, Links, Voice }
@@ -289,6 +290,37 @@ internal class PairedChat(private val context: Context, private val databaseName
         }
     }
 
+    suspend fun reserveVoice(peer: ChatPeer, note: RecordedNote, reply: ChatReference?, session: String?): String? =
+        withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
+            if (!onDatabase { peer == active }) return@withContext null
+            val id = newId()
+            var saved = false
+            try {
+                val item = attachments.reserveVoice(peer, id, note)
+                onDatabase {
+                    if (peer != active) return@onDatabase null
+                    database.writableDatabase.insertOrThrow("message", null, ContentValues().apply {
+                        put("conversation", peer.conversation)
+                        put("id", id)
+                        put("body", "Voice note")
+                        put("outgoing", 1)
+                        put("time", System.currentTimeMillis())
+                        put("status", -2)
+                        put("attachment", item.json().toString())
+                        put("source_uri", Uri.fromFile(attachments.voiceDraftFile(peer, id)).toString())
+                        put("call_session", session?.takeIf(::validCallChatSession))
+                        reply?.let { put("reply", JSONObject().put("id", it.id).put("own", it.outgoing)
+                            .put("preview", it.preview.take(120)).toString()) }
+                    })
+                    saved = true
+                    publish()
+                    id
+                }
+            } finally {
+                if (!saved) attachments.voiceDraftFile(peer, id).delete()
+            }
+        }
+
     /** Reserve the full group in one transaction before doing any expensive encryption. */
     suspend fun reserveAlbum(peer: ChatPeer, uris: List<Uri>, album: String, reply: ChatReference?, caption: String, session: String?): List<String> {
         if (uris.isEmpty() || uris.size > 20) return emptyList()
@@ -325,6 +357,7 @@ internal class PairedChat(private val context: Context, private val databaseName
         val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
         var committed = false
         var started = false
+        var voiceSource: File? = null
         try {
             val row = onDatabase {
                 if (peer != active) null else database.readableDatabase.rawQuery(
@@ -334,26 +367,30 @@ internal class PairedChat(private val context: Context, private val databaseName
                 }
             } ?: return@withPermit false
             val draft = ChatAttachment.parse(JSONObject(row[1])) ?: return@withPermit false
+            val source = Uri.parse(row[0])
+            if (draft.voice) {
+                voiceSource = attachments.voiceDraftFile(peer, id)
+                check(source == Uri.fromFile(voiceSource))
+            }
             if (activeUploads.putIfAbsent(preparationKey, cancelled) != null) return@withPermit false
             started = true
             attachments.discardOutgoing(peer, id)
             val item = attachments.stage(peer, withContext(Dispatchers.IO) { key(peer, peer.self, "attachment") },
-                id, Uri.parse(row[0]), false, 0, emptyList()) { !cancelled.get() }
+                id, source, draft.voice, draft.duration, draft.waveform) { !cancelled.get() }
                 .copy(album = draft.album, albumIndex = draft.albumIndex, albumCount = draft.albumCount)
             val descriptor = if (row[2].encodeToByteArray().size > 2700) item.copy(thumbnail = null) else item
-            committed = onDatabase {
-                if (peer != active) return@onDatabase false
+            onDatabase {
+                if (peer != active) return@onDatabase
                 val text = if (row[2] == draft.name) item.name else row[2]
                 val clear = JSONObject().put("id", id).put("text", text).put("attachment", descriptor.json())
                 row[3]?.let { clear.put("reply", JSONObject(it)) }
                 row[4]?.let { clear.put("callSession", it) }
-                val changed = database.writableDatabase.update("message", ContentValues().apply {
+                committed = database.writableDatabase.update("message", ContentValues().apply {
                     put("body", text); put("attachment", descriptor.json().toString())
                     put("envelope", encryptChatEnvelope(key(peer, peer.self), clear.toString()))
                     put("status", 0); putNull("source_uri")
                 }, "conversation=? AND id=? AND outgoing=1 AND status=-2", arrayOf(peer.conversation, id)) > 0
                 publish()
-                changed
             }
             committed
         } catch (cancel: CancellationException) { throw cancel }
@@ -365,7 +402,10 @@ internal class PairedChat(private val context: Context, private val databaseName
             }
             false
         } finally {
-            if (started && !committed) withContext(kotlinx.coroutines.NonCancellable) { attachments.discardOutgoing(peer, id) }
+            if (started) withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
+                if (committed) voiceSource?.delete()
+                else attachments.discardOutgoing(peer, id)
+            }
             preparing.remove(id)
             activeUploads.remove(preparationKey, cancelled)
         }
@@ -413,6 +453,15 @@ internal class PairedChat(private val context: Context, private val databaseName
     suspend fun choosePhoto(peer: ChatPeer, value: String): Boolean = onDatabase {
         if (peer != active || !validPhotoChoice(value)) return@onDatabase false
         enqueueEvent(peer, "profile_photo", peer.conversation, false, value)
+    }
+
+    suspend fun updateProfile(peer: ChatPeer, event: String, value: String): Boolean = onDatabase {
+        if (peer != active || when (event) {
+                "profile_name" -> !validProfileName(value)
+                "profile_own_photo" -> !validPhotoChoice(value)
+                else -> true
+            }) return@onDatabase false
+        enqueueEvent(peer, event, peer.conversation, true, value)
     }
 
     private fun enqueueEvent(peer: ChatPeer, type: String, target: String, own: Boolean, value: String): Boolean {
@@ -524,8 +573,8 @@ internal class PairedChat(private val context: Context, private val databaseName
                                     checkNotNull(ChatAttachment.parse(JSONObject(it))).also { descriptor -> check(descriptor.id == id) }
                                 }
                                 val event = row.optString("event")
-                                val target = if (event == "profile_photo") peer.conversation else row.optString("target")
-                                check(event == "profile_photo" || body.length <= 2000)
+                                val target = if (event in profileEvents) peer.conversation else row.optString("target")
+                                check(event in photoEvents || body.length <= 2000)
                                 val reference = row.optString("reply").takeIf(String::isNotEmpty)?.let(::JSONObject)?.let {
                                     check(idPattern.matches(it.getString("id")) && it.getString("preview").length <= 120)
                                     check(it.opt("own") is Boolean)
@@ -751,13 +800,15 @@ internal class PairedChat(private val context: Context, private val databaseName
         changed
     }
 
-    suspend fun notificationSnapshot(peer: ChatPeer, dismissed: Long, announced: Long): ChatNotificationSnapshot = onDatabase {
+    suspend fun notificationSnapshot(peer: ChatPeer, dismissed: Long, announced: Long,
+        presented: List<String> = emptyList()): ChatNotificationSnapshot = onDatabase {
         val db = database.readableDatabase
+        val exclude = if (presented.isEmpty()) "" else " AND m.id NOT IN (${presented.joinToString(",") { "?" }})"
         val eligible = """m.conversation=? AND m.outgoing=0 AND m.seen=0 AND m.hidden=0 AND m.event IS NULL
             AND NOT EXISTS (SELECT 1 FROM message e WHERE e.conversation=m.conversation AND e.target=m.id
-                AND e.target_outgoing=0 AND e.outgoing=0 AND e.status>=0 AND e.event='delete')"""
+                AND e.target_outgoing=0 AND e.outgoing=0 AND e.status>=0 AND e.event='delete')""" + exclude
         val total = db.rawQuery("SELECT count(*) FROM message m WHERE $eligible",
-            arrayOf(peer.conversation)).use { it.moveToFirst(); it.getInt(0) }
+            (listOf(peer.conversation) + presented).toTypedArray()).use { it.moveToFirst(); it.getInt(0) }
         val messages = db.rawQuery("""SELECT m.rowid, m.id, m.time,
             CASE WHEN m.attachment IS NULL THEN coalesce((SELECT e.body FROM message e
                 WHERE e.conversation=m.conversation AND e.target=m.id AND e.target_outgoing=0 AND e.outgoing=0
@@ -769,7 +820,7 @@ internal class PairedChat(private val context: Context, private val databaseName
                     AND old.rowid<=? AND json_extract(old.attachment,'$.album')=json_extract(m.attachment,'$.album')
             ) ELSE 0 END
             FROM message m WHERE $eligible AND m.rowid>? ORDER BY m.time, m.rowid""",
-            arrayOf(announced.toString(), announced.toString(), peer.conversation, dismissed.toString())).use { cursor ->
+            (listOf(announced.toString(), announced.toString(), peer.conversation) + presented + dismissed.toString()).toTypedArray()).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
                     val media = NotificationMedia.from(cursor.getString(4), cursor.getInt(5) != 0)
@@ -1003,7 +1054,7 @@ internal class PairedChat(private val context: Context, private val databaseName
         val body = clear?.optString("text").orEmpty()
         val event = clear?.optJSONObject("event")
         val attachment = ChatAttachment.parse(clear?.optJSONObject("attachment"))
-        val photoEvent = event?.optString("type") == "profile_photo"
+        val photoEvent = event?.optString("type") in photoEvents
         if (clear == null || !photoEvent && body.length > 2000 || event == null && body.isBlank() ||
             clear.has("event") && !validEvent(event, body, peer.conversation) ||
             clear.has("attachment") && (attachment?.id != id || attachment?.hash == "0".repeat(64) || event != null)) return -1
@@ -1076,9 +1127,17 @@ internal class PairedChat(private val context: Context, private val databaseName
             "played" -> !event.optBoolean("own") && body.isEmpty()
             "media_state" -> event.optBoolean("own") && body in setOf("cancelled", "resumed", "failed")
             "profile_photo" -> !event.optBoolean("own") && event.optString("target") == conversation && validPhotoChoice(body)
+            "profile_name", "profile_own_photo" -> event.optBoolean("own") && event.optString("target") == conversation &&
+                if (event.optString("type") == "profile_name") validProfileName(body) else validPhotoChoice(body)
             else -> false
         }
     }
+
+    private val photoEvents = setOf("profile_photo", "profile_own_photo")
+    private val profileEvents = photoEvents + "profile_name"
+
+    private fun validProfileName(body: String): Boolean = body.length <= 64 && body == body.trim() &&
+        body.none(Char::isISOControl)
 
     private fun validPhotoChoice(body: String): Boolean = body.length <= 8000 && body.length % 4 == 0 &&
         body.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '+' || it == '/' || it == '=' }
@@ -1093,12 +1152,15 @@ internal class PairedChat(private val context: Context, private val databaseName
     private fun publish() {
         mutable.value = active?.let { readMessages(it, limit) }.orEmpty()
         mutablePhotos.value = active?.let { peer ->
-            fun choice(outgoing: String): String? = database.readableDatabase.rawQuery("""SELECT body FROM message
-                WHERE conversation=? AND event='profile_photo' AND outgoing=? AND status>=0
-                ORDER BY revision DESC LIMIT 1""", arrayOf(peer.conversation, outgoing)).use {
+            fun choice(event: String, outgoing: String): String? = database.readableDatabase.rawQuery("""SELECT body FROM message
+                WHERE conversation=? AND event=? AND outgoing=? AND status>=0
+                ORDER BY revision DESC LIMIT 1""", arrayOf(peer.conversation, event, outgoing)).use {
                 if (it.moveToFirst()) it.getString(0) else null
             }
-            PairedPhotoChoices(peer.conversation, choice("1"), choice("0"))
+            PairedPhotoChoices(peer.conversation,
+                choice("profile_own_photo", "0") ?: choice("profile_photo", "1"),
+                choice("profile_own_photo", "1") ?: choice("profile_photo", "0"),
+                choice("profile_name", "0"), choice("profile_name", "1"))
         }
     }
 
@@ -1163,6 +1225,45 @@ internal class PairedChat(private val context: Context, private val databaseName
                 }
             }.let { if (newer) it else it.asReversed() }
         }
+    }
+
+    suspend fun encryptVanish(peer: ChatPeer, session: String, id: String, text: String,
+        media: VanishMedia? = null): String = onDatabase {
+        require(peer == active && text.encodeToByteArray().size <= 2000 && (media != null || text.isNotBlank()))
+        encryptChatEnvelope(key(peer, peer.self, "vanish-v1:$session"),
+            JSONObject().put("session", session).put("id", id).put("text", text).put("media", media?.wire).toString())
+    }
+
+    suspend fun decryptVanish(peer: ChatPeer, session: String, id: String, own: Boolean, envelope: String): JSONObject? = onDatabase {
+        if (peer != active) return@onDatabase null
+        val sender = if (own) peer.self else peer.partner
+        runCatching {
+            val clear = JSONObject(decryptChatEnvelope(DirectDecrypter(key(peer, sender, "vanish-v1:$session")), envelope))
+            clear.takeIf { it.getString("session") == session && it.getString("id") == id }
+        }.getOrNull()
+    }
+
+    suspend fun encryptVanishBytes(peer: ChatPeer, session: String, id: String, bytes: ByteArray): String = onDatabase {
+        require(peer == active && bytes.size in 1..VANISH_MAX_BYTES)
+        val key = key(peer, peer.self, "vanish-media-v1:$session:$id")
+        try {
+            JWEObject(JWEHeader(JWEAlgorithm.DIR, EncryptionMethod.A256GCM), Payload(bytes)).apply {
+                encrypt(DirectEncrypter(key))
+            }.serialize()
+        } finally { key.fill(0) }
+    }
+
+    suspend fun decryptVanishBytes(peer: ChatPeer, session: String, id: String, own: Boolean,
+        envelope: String): ByteArray = onDatabase {
+        check(peer == active)
+        val key = key(peer, if (own) peer.self else peer.partner, "vanish-media-v1:$session:$id")
+        try {
+            JWEObject.parse(envelope).run {
+                require(header.algorithm == JWEAlgorithm.DIR && header.encryptionMethod == EncryptionMethod.A256GCM)
+                decrypt(DirectDecrypter(key))
+                payload.toBytes().also { require(it.size in 1..VANISH_MAX_BYTES) }
+            }
+        } finally { key.fill(0) }
     }
 
     private suspend fun <T> onDatabase(block: () -> T): T = withContext(Dispatchers.IO) { lock.withLock { block() } }

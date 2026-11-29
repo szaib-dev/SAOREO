@@ -158,6 +158,22 @@ internal class PairedAttachments(private val context: Context) {
         require(attachmentId.matches(peer.conversation) && digestId.matches(author) && attachmentId.matches(id))
         return File(File(File(root, peer.conversation), author), id)
     }
+    fun voiceDraftFile(peer: ChatPeer, id: String): File {
+        require(attachmentId.matches(peer.conversation) && attachmentId.matches(id))
+        return File(context.noBackupFilesDir, "paired-voice/${peer.conversation}/$id.m4a")
+    }
+
+    fun reserveVoice(peer: ChatPeer, id: String, note: RecordedNote): ChatAttachment {
+        val size = note.file.length()
+        if (size !in 1..MAX_BYTES) throw IOException("Voice note is empty or exceeds 24 MB")
+        require(note.duration in 1..86_400_000)
+        val destination = voiceDraftFile(peer, id)
+        destination.parentFile?.mkdirs()
+        note.file.copyTo(destination)
+        return ChatAttachment(id, "Voice note.m4a", "audio/mp4", size, "0".repeat(64),
+            true, note.duration, note.waveform.take(32).map { it.coerceIn(0, 100) })
+    }
+
     fun placeholder(id: String, uri: Uri, album: String, index: Int, count: Int): ChatAttachment {
         val resolver = context.contentResolver
         val mime = runCatching { resolver.getType(uri) }.getOrNull()?.lowercase(java.util.Locale.ROOT)

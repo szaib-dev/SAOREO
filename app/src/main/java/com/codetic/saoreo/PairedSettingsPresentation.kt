@@ -28,7 +28,7 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun PairedDetailsTheme(content: @Composable () -> Unit) {
     val current = MaterialTheme.colorScheme
-    val selected = Color(LocalPairedTheme.current.bubble)
+    val selected = Color(LocalPairedTheme.current.accent)
     val dark = LocalPairedDark.current
     val accent = if (dark && selected.luminance() < .28f) lerp(selected, Color.White, .43f)
         else if (!dark && selected.luminance() > .35f) lerp(selected, Color.Black, .45f) else selected

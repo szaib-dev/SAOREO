@@ -57,13 +57,16 @@ class BackgroundCallNotificationTest {
                 })
                 withContext(Dispatchers.Main) {
                     app.pairing.setAvailabilityPreference(true)
-                    ContextCompat.startForegroundService(app, Intent(app, TogetherAvailabilityService::class.java))
+                    app.pairing.visible(true)
                 }
                 withTimeout(15000) { app.pairing.state.first { it.connected && it.online } }
                 activity.moveToState(Lifecycle.State.CREATED)
                 withContext(Dispatchers.Main) { app.pairing.visible(false) }
                 instrumentation.uiAutomation.executeShellCommand("cmd notification set_dnd on").close()
                 socket!!.send(JSONObject().put("type", "ring").put("kind", "video").toString())
+                val outgoingRing = event { it.optJSONObject("ring")?.optBoolean("incoming") == false }
+                    .getJSONObject("ring").getString("id")
+                app.pairing.refreshIncoming(outgoingRing, notify = true)
                 val ring = withTimeout(15000) { app.pairing.state.first { it.ring?.incoming == true }.ring!! }
                 val notifications = app.getSystemService(NotificationManager::class.java)
                 withTimeout(10000) { while (notifications.activeNotifications.none { it.id == 83 }) delay(100) }
@@ -71,7 +74,7 @@ class BackgroundCallNotificationTest {
                 assertEquals(R.drawable.ic_call_incoming_notification, notification.smallIcon.resId)
                 assertNull(notifications.getNotificationChannel(notification.channelId).sound)
                 assertNull(notification.fullScreenIntent)
-                withContext(Dispatchers.Main) { app.pairing.answer(ring.id, false) }
+                withContext(Dispatchers.Main) { app.pairing.visible(true); app.pairing.answer(ring.id, false) }
                 withTimeout(10000) { app.pairing.state.first { it.ring == null } }
                 withContext(Dispatchers.Main) { app.pairing.ring(PairKind.AUDIO) }
                 val outgoing = withTimeout(10000) { app.pairing.state.first { it.ring?.incoming == false } }
@@ -82,7 +85,7 @@ class BackgroundCallNotificationTest {
                 instrumentation.uiAutomation.executeShellCommand("cmd notification set_dnd off").close()
                 socket?.close(1000, "Test complete")
                 runCatching { app.pairing.unpair() }
-                app.stopService(Intent(app, TogetherAvailabilityService::class.java))
+                TogetherIncomingNotifications.clear(app)
                 events.close()
                 client.dispatcher.executorService.shutdown()
             }

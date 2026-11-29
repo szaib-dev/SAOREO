@@ -39,15 +39,22 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val defaultBubble = Color(0xffc9ee65)
+private val legacyLimeBubble = Color(0xffc9ee65)
+private val vibrantAccent = Color(0xffc9e98d)
+private val vibrantBubble = Color(0xff30492f)
+private val vibrantBackground = Color(0xff0c0f14)
+private val vibrantIncoming = Color(0xff272a2f)
 internal val chatCharcoal = Color(0xff111214)
-private val bubbleColors = listOf(defaultBubble, Color(0xff94d9eb), Color(0xffd5bbff), Color(0xfff9b88d), Color(0xfff0acc7))
+private val bubbleColors = listOf(Color(0xff94d9eb), Color(0xffd5bbff), Color(0xfff9b88d), Color(0xfff0acc7))
 private val wallpaperColors = listOf(chatCharcoal, Color(0xff202e22), Color(0xff202f42), Color(0xff36213a), Color(0xff483328))
 
 internal enum class ChatMode { System, Light, Dark }
 internal enum class BubbleStyle(val radius: Int) { Rounded(18), Compact(8), Pill(26) }
-internal data class ChatThemeOption(val mode: ChatMode = ChatMode.Dark, val bubble: Int = defaultBubble.toArgb(),
-    val shape: BubbleStyle = BubbleStyle.Rounded)
+internal data class ChatThemeOption(val mode: ChatMode = ChatMode.Dark, val bubble: Int = vibrantBubble.toArgb(),
+    val shape: BubbleStyle = BubbleStyle.Rounded) {
+    val isVibrant get() = bubble == vibrantBubble.toArgb()
+    val accent get() = if (isVibrant) vibrantAccent.toArgb() else bubble
+}
 internal data class ChatWallpaperOption(val preset: Int = 0, val tint: Int = 0, val brightness: Float = 1f,
     val blur: Float = 0f)
 
@@ -55,7 +62,10 @@ internal class PairedAppearance(private val context: Context) {
     private val settings = context.getSharedPreferences("paired-chat-appearance", Context.MODE_PRIVATE)
     private val themeState = MutableStateFlow(ChatThemeOption(
         ChatMode.entries.firstOrNull { it.name == settings.getString("mode", null) } ?: ChatMode.Dark,
-        settings.getInt("bubble", defaultBubble.toArgb()),
+        settings.getInt("bubble", vibrantBubble.toArgb()).let { saved ->
+            if (saved == legacyLimeBubble.toArgb() && !settings.getBoolean("vibrantPaletteUpdated", false))
+                vibrantBubble.toArgb() else saved
+        },
         BubbleStyle.entries.firstOrNull { it.name == settings.getString("shape", null) } ?: BubbleStyle.Rounded,
     ))
     val theme = themeState.asStateFlow()
@@ -68,19 +78,34 @@ internal class PairedAppearance(private val context: Context) {
 
     fun applyTheme(option: ChatThemeOption) {
         settings.edit().putString("mode", option.mode.name).putInt("bubble", option.bubble)
-            .putString("shape", option.shape.name).apply()
+            .putString("shape", option.shape.name).putBoolean("vibrantPaletteUpdated", true).apply()
         themeState.value = option
     }
 
     private val photoState = MutableStateFlow(0)
     val photoRevision = photoState.asStateFlow()
-    fun partnerPhoto(conversation: String?): File? = conversation?.takeIf { it.matches(Regex("[a-f0-9]{32}")) }
-        ?.let { File(context.filesDir, "chat-partner-$it.jpg") }
+    private fun photoFile(conversation: String?, prefix: String): File? =
+        conversation?.takeIf { it.matches(Regex("[a-f0-9]{32}")) }?.let { File(context.filesDir, "$prefix-$it.jpg") }
+    private fun syncedPartnerPhoto(conversation: String?) = photoFile(conversation, "chat-partner")
+    fun partnerPhoto(conversation: String?): File? =
+        photoFile(conversation, "chat-partner-override")?.takeIf(File::isFile) ?: syncedPartnerPhoto(conversation)
+    fun hasPartnerPhotoOverride(conversation: String?): Boolean =
+        photoFile(conversation, "chat-partner-override")?.isFile == true
+
+    fun partnerAlias(conversation: String?): String? = conversation?.let { settings.getString("partner-alias-$it", null) }
+    fun setPartnerAlias(conversation: String, name: String) {
+        val key = "partner-alias-$conversation"
+        settings.edit().apply { if (name.isEmpty()) remove(key) else putString(key, name) }.apply()
+    }
+
+    suspend fun setPartnerPhotoOverride(conversation: String, photo: String) = withContext(Dispatchers.IO) {
+        if (applyProfileChoice(photoFile(conversation, "chat-partner-override"), photo)) photoState.value += 1
+    }
 
     fun myPhoto(conversation: String?): File? = conversation?.takeIf { it.matches(Regex("[a-f0-9]{32}")) }
         ?.let { File(context.filesDir, "chat-my-photo-$it.jpg") }
 
-    suspend fun encodeProfilePhoto(uri: Uri): String = withContext(Dispatchers.IO) {
+    suspend fun encodeProfilePhoto(uri: Uri, zoom: Float = 1f): String = withContext(Dispatchers.IO) {
         val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, info, _ ->
             val dimensions = info.size
             val scale = minOf(1f, 192f / maxOf(dimensions.width, dimensions.height))
@@ -88,21 +113,24 @@ internal class PairedAppearance(private val context: Context) {
             decoder.setTargetSize((dimensions.width * scale).toInt().coerceAtLeast(1),
                 (dimensions.height * scale).toInt().coerceAtLeast(1))
         }
+        val edge = (minOf(bitmap.width, bitmap.height) / zoom.coerceIn(1f, 2f)).toInt().coerceAtLeast(1)
+        val crop = android.graphics.Bitmap.createBitmap(bitmap, (bitmap.width - edge) / 2, (bitmap.height - edge) / 2, edge, edge)
         try {
             val output = java.io.ByteArrayOutputStream()
             for (quality in listOf(82, 68, 52, 36, 22, 10)) {
                 output.reset()
-                check(bitmap.compress(Bitmap.CompressFormat.JPEG, quality, output))
+                check(crop.compress(Bitmap.CompressFormat.JPEG, quality, output))
                 if (output.size() <= 6000) return@withContext java.util.Base64.getEncoder().encodeToString(output.toByteArray())
             }
             throw java.io.IOException("Couldn’t fit this image as a profile photo.")
         } finally {
+            if (crop !== bitmap) crop.recycle()
             bitmap.recycle()
         }
     }
 
     suspend fun applyProfileChoices(choices: PairedPhotoChoices) = withContext(Dispatchers.IO) {
-        val partnerChanged = applyProfileChoice(partnerPhoto(choices.conversation), choices.partnerPhoto)
+        val partnerChanged = applyProfileChoice(syncedPartnerPhoto(choices.conversation), choices.partnerPhoto)
         val ownChanged = applyProfileChoice(myPhoto(choices.conversation), choices.myPhoto)
         if (partnerChanged || ownChanged) photoState.value += 1
     }
@@ -164,8 +192,10 @@ internal fun PairedConversationTheme(theme: ChatThemeOption, content: @Composabl
         ChatMode.Dark -> true
         ChatMode.Light -> false
     }
-    val scheme = if (dark) darkColorScheme(primary = defaultBubble, onPrimary = Color(0xff141a0a),
-        background = chatCharcoal, surface = chatCharcoal, surfaceVariant = Color(0xff222328),
+    val background = if (theme.isVibrant) vibrantBackground else chatCharcoal
+    val scheme = if (dark) darkColorScheme(primary = if (theme.isVibrant) vibrantAccent else legacyLimeBubble,
+        onPrimary = Color(0xff141a0a), background = background, surface = background,
+        surfaceVariant = if (theme.isVibrant) vibrantIncoming else Color(0xff222328),
         onSurface = Color(0xfff5f5f2), onSurfaceVariant = Color(0xffc2c3cb))
     else lightColorScheme(primary = Color(0xff3e5a13), background = Color(0xfff8f9f3), surface = Color(0xfff8f9f3),
         surfaceVariant = Color(0xffe6e9de), onSurface = Color(0xff191d13), onSurfaceVariant = Color(0xff484c42))
@@ -213,7 +243,7 @@ private fun ChatStylePreview(wallpaper: ChatWallpaperOption, source: File, modif
             }
             Surface(Modifier.align(Alignment.End), shape = RoundedCornerShape(theme.shape.radius.dp), color = bubble,
                 contentColor = if (bubble.luminance() > 0.4f) Color(0xff11160b) else Color.White) {
-                Text("I’m ready. 💚", Modifier.padding(12.dp))
+                Text("I’m ready.", Modifier.padding(12.dp))
             }
         }
     }
@@ -232,6 +262,9 @@ internal fun ChatThemePage(appearance: PairedAppearance, back: () -> Unit) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             ChatStylePreview(wallpaper, appearance.pictureSource, Modifier.fillMaxWidth())
             TogetherSettingSection("Message color") {
+            FilterChip(selected = theme.isVibrant,
+                onClick = { appearance.applyTheme(theme.copy(mode = ChatMode.Dark, bubble = vibrantBubble.toArgb())) },
+                label = { Text("Vibrant") })
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 for (color in bubbleColors) ColorChoice(color, "Bubble color", theme.bubble == color.toArgb()) {
                     appearance.applyTheme(theme.copy(bubble = color.toArgb()))

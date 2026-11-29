@@ -94,7 +94,8 @@ internal fun TogetherCallView(
         if (chatOpen && messages.isNotEmpty()) scroll.scrollToItem(messages.lastIndex)
     }
     Column(modifier.fillMaxSize().background(Color.Black)) {
-        BoxWithConstraints(Modifier.fillMaxWidth().weight(if (chatOpen) 0.4f else 1f)) {
+        BoxWithConstraints(Modifier.fillMaxWidth().weight(if (chatOpen) 0.55f else 1f)) {
+            val compactCallChat = chatOpen && maxHeight < 240.dp
             val insetSides = WindowInsets.safeDrawing.asPaddingValues()
             val layoutDirection = LocalLayoutDirection.current
             val left = insetSides.calculateLeftPadding(layoutDirection) + 12.dp
@@ -111,7 +112,7 @@ internal fun TogetherCallView(
             val dragWidthPx = with(density) { dragWidth.toPx() }
             val dragHeightPx = with(density) { dragHeight.toPx() }
             if (!localMain && standaloneKind == PairKind.AUDIO && !peerVideoOn) {
-                Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally,
+                if (!compactCallChat) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Surface(Modifier.size(86.dp), shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                         Box(contentAlignment = Alignment.Center) { Icon(painterResource(R.drawable.ic_call), null, Modifier.size(35.dp)) }
@@ -165,7 +166,7 @@ internal fun TogetherCallView(
                 Row(Modifier.fillMaxWidth().align(Alignment.TopCenter)
                     .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .78f), Color.Transparent)))
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                    .padding(horizontal = 18.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically,
+                    .padding(horizontal = 18.dp, vertical = if (compactCallChat) 4.dp else 12.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     if (standaloneKind == null) Surface(
                         onClick = onBack, shape = CircleShape, color = CallGlass, contentColor = Color.White,
@@ -177,7 +178,7 @@ internal fun TogetherCallView(
                     }
                     Column(Modifier.weight(1f)) {
                         CallHeader(standaloneKind, calling, calling.mediaWarning ?: connectionNotice, calling.connectedAtMs)
-                        if (calling.retryAvailable) TextButton(call::retryConnection) { Text("Retry connection") }
+                        if (calling.retryAvailable && !compactCallChat) TextButton(call::retryConnection) { Text("Retry connection") }
                     }
                 }
                 val safeSides = if (chatOpen) WindowInsetsSides.Horizontal else WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
@@ -195,7 +196,7 @@ internal fun TogetherCallView(
                         if (standaloneKind != PairKind.AUDIO) CallAction(
                             if (calling.camera) R.drawable.ic_camera else R.drawable.ic_camera_off,
                             if (calling.camera) "Turn camera off" else "Turn camera on", toggleCamera, enabled = calling.active)
-                        CallAction(R.drawable.ic_camera_flip, "Switch camera", {
+                        if (standaloneKind != PairKind.AUDIO || calling.videoUpgraded) CallAction(R.drawable.ic_camera_flip, "Switch camera", {
                             touchedAt = SystemClock.elapsedRealtime()
                             call.flip()
                         }, enabled = calling.active && calling.camera)
@@ -211,9 +212,9 @@ internal fun TogetherCallView(
                 }
             }
         }
-        if (chatOpen && pairedChat != null) Box(Modifier.fillMaxWidth().weight(0.6f).navigationBarsPadding()) {
+        if (chatOpen && pairedChat != null) Box(Modifier.fillMaxWidth().weight(0.45f).navigationBarsPadding()) {
             pairedChat()
-        } else if (chatOpen) Surface(Modifier.fillMaxWidth().weight(0.6f)) {
+        } else if (chatOpen) Surface(Modifier.fillMaxWidth().weight(0.45f)) {
             Column(Modifier.navigationBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp)) {
                 LazyColumn(Modifier.fillMaxWidth().weight(1f), state = scroll, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(messages, key = { it.id }) { entry ->

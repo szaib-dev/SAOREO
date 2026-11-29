@@ -111,6 +111,85 @@ class PairedChatPersistenceTest {
         Unit
     }
 
+    @Test fun voiceNotesQueueOfflineReopenPlayAndRetryWithoutReplacingTheMessage() = runBlocking {
+        val pcmBytes = 32_000
+        val wave = java.nio.ByteBuffer.allocate(44 + pcmBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        wave.put("RIFF".encodeToByteArray()).putInt(36 + pcmBytes).put("WAVEfmt ".encodeToByteArray())
+            .putInt(16).putShort(1).putShort(1).putInt(16_000).putInt(32_000).putShort(2).putShort(16)
+            .put("data".encodeToByteArray()).putInt(pcmBytes)
+        repeat(pcmBytes / 2) { sample -> wave.putShort((kotlin.math.sin(sample * .17) * 9000).toInt().toShort()) }
+        val input = File.createTempFile("voice-queue", ".wav", context.cacheDir).apply { writeBytes(wave.array()) }
+        val first = newChat()
+        val reopened = newChat()
+        val levels = listOf(5, 22, 80, 43)
+        try {
+            first.activate(peer)
+            assertTrue(first.enqueueAttachment(peer, Uri.fromFile(input), 1000, emptyList()))
+            val older = first.messages.value.single()
+            val id = checkNotNull(first.reserveVoice(peer, RecordedNote(input, 1000, levels), null, null))
+            assertEquals(-2, first.messages.value.last().status)
+            assertEquals(levels, first.messages.value.last().attachment?.waveform)
+            input.delete()
+            first.activate(null)
+
+            reopened.activate(peer)
+            assertEquals(listOf(id), reopened.pendingPreparation(peer))
+            assertTrue(reopened.prepareReserved(peer, id))
+            for (message in listOf(older, reopened.messages.value.last())) {
+                val local = reopened.openAttachment(peer, message) { error("Playback must work offline") }
+                assertArrayEquals(wave.array(), local.readBytes())
+                val player = android.media.MediaPlayer()
+                try {
+                    player.setDataSource(local.absolutePath)
+                    player.prepare()
+                    assertEquals(1000, player.duration)
+                    player.setVolume(0f, 0f)
+                    player.start()
+                    player.pause()
+                } finally { player.release() }
+            }
+            val send: suspend (String, JSONObject) -> JSONObject = { _, _ -> JSONObject() }
+            try {
+                reopened.sync(peer, send, { throw IOException("Offline") }, mediaOnly = true)
+                fail("Expected offline upload to defer")
+            } catch (_: IOException) {
+                assertEquals(0, reopened.messages.value.last().status)
+            }
+            reopened.sync(peer, send, { request ->
+                if (request.id == id) throw ChatHttpError(413)
+                if (request.method == "HEAD") "0" else ""
+            }, mediaOnly = true)
+            assertEquals(-1, reopened.messages.value.last().status)
+            reopened.retry(id)
+            assertEquals(0, reopened.messages.value.last().status)
+            val uploading = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            kotlinx.coroutines.coroutineScope {
+                val slow = async {
+                    reopened.sync(peer, send, { request ->
+                        if (request.method == "HEAD") "0" else {
+                            uploading.complete(Unit)
+                            release.await()
+                            ""
+                        }
+                    }, mediaOnly = true)
+                }
+                withTimeout(5000) { uploading.await() }
+                assertEquals(0, reopened.messages.value.last().status)
+                release.complete(Unit)
+                assertTrue(slow.await())
+            }
+            assertEquals(id, reopened.messages.value.last().id)
+            assertEquals(1, reopened.messages.value.last().status)
+        } finally {
+            first.activate(null)
+            reopened.activate(null)
+            input.delete()
+            context.deleteDatabase(databaseName)
+        }
+        Unit
+    }
+
     @Test fun newlyPreparedSmallMediaUsesIdleLaneWhileAnotherUploadIsWaiting() = runBlocking {
         val video = File.createTempFile("slow-media", ".bin", context.cacheDir).apply { writeBytes(ByteArray(100_000)) }
         val photo = File.createTempFile("fast-media", ".bin", context.cacheDir).apply { writeBytes(ByteArray(1000)) }

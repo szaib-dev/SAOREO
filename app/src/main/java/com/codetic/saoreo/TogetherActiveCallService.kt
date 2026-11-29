@@ -80,13 +80,14 @@ class TogetherActiveCallService : Service() {
         val session = notificationOwner ?: return
         val hangup = PendingIntent.getService(this, 1, Intent(this, javaClass).setAction("hangup")
             .setData(android.net.Uri.fromParts("saoreo-call", session, null)).putExtra("owner", session), flags)
+        val pairing = (application as SaoreoApp).pairing
         val notice = Notification.Builder(this, channel).setSmallIcon(R.drawable.ic_call_ongoing_notification)
             .setContentTitle(if (sharing) "Sharing your screen" else "Together call in progress")
-            .setColor(TOGETHER_NOTIFY_LIME)
+            .setColor(pairing.appearance.theme.value.accent)
             .setContentIntent(open).setOngoing(true).setCategory(Notification.CATEGORY_CALL)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setStyle(Notification.CallStyle.forOngoingCall(
-                PairedChatNotifications.partner(this, (application as SaoreoApp).pairing.state.value.partner ?: "Together call"),
+                PairedChatNotifications.partner(this, pairing.state.value.partner ?: "Together call"),
                 hangup).setDeclineButtonColorHint(0xffff4f51.toInt()))
             .build()
         val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or

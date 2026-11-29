@@ -1,7 +1,5 @@
 package com.codetic.saoreo
 
-import android.content.Intent
-import androidx.core.content.ContextCompat
 import androidx.work.*
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
@@ -24,21 +22,26 @@ class TogetherMessagingService : FirebaseMessagingService() {
         val id = message.data["ring"]?.takeIf { it.matches(Regex("[a-f0-9]{16}")) } ?: return
         val pairing = (application as SaoreoApp).pairing
         if (!pairing.resumeAvailabilityAtBoot) return
-        if (message.priority == RemoteMessage.PRIORITY_HIGH) {
-            runCatching {
-                ContextCompat.startForegroundService(this, Intent(this, TogetherAvailabilityService::class.java)
-                    .putExtra("pushRing", id))
-            }.onFailure { scheduleWake(id) }
-        } else scheduleWake(id)
-    }
-
-    private fun scheduleWake(id: String) {
-        WorkManager.getInstance(this).enqueueUniqueWork("call-wake-$id", ExistingWorkPolicy.KEEP,
-            OneTimeWorkRequestBuilder<CallPushWakeWorker>().setInputData(workDataOf("ring" to id))
-                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST).build())
+        scheduleWake(applicationContext, id, expedite = message.priority == RemoteMessage.PRIORITY_HIGH)
     }
 
     companion object {
+        internal fun resumePairing(context: android.content.Context) {
+            val app = context.applicationContext as SaoreoApp
+            if (app.pairing.server == null) return
+            register(app)
+            scheduleChatSync(context)
+        }
+
+        internal fun scheduleWake(context: android.content.Context, id: String, expedite: Boolean = true, decline: Boolean = false) {
+            WorkManager.getInstance(context).enqueueUniqueWork("call-${if (decline) "decline" else "wake"}-$id", ExistingWorkPolicy.KEEP,
+                OneTimeWorkRequestBuilder<CallPushWakeWorker>()
+                    .setInputData(workDataOf("ring" to id, "decline" to decline))
+                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
+                    .apply { if (expedite) setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST) }.build())
+        }
+
         internal fun scheduleChatSync(context: android.content.Context, expedite: Boolean = false) {
             scheduleInbox(context, expedite)
             scheduleMediaSync(context)
@@ -67,13 +70,10 @@ class TogetherMessagingService : FirebaseMessagingService() {
 
         internal fun register(app: android.app.Application) {
             if (com.google.firebase.FirebaseApp.getApps(app).isEmpty()) return
-            FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
-                app.getSharedPreferences("together-push", MODE_PRIVATE).edit().putString("token", token).apply()
-                scheduleRegistration(app)
-            }
+            scheduleRegistration(app)
         }
         private fun scheduleRegistration(context: android.content.Context) {
-            WorkManager.getInstance(context).enqueueUniqueWork("call-push-registration", ExistingWorkPolicy.REPLACE,
+            WorkManager.getInstance(context).enqueueUniqueWork("call-push-registration", ExistingWorkPolicy.APPEND_OR_REPLACE,
                 OneTimeWorkRequestBuilder<CallPushRegistrationWorker>()
                     .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build())
@@ -82,8 +82,16 @@ class TogetherMessagingService : FirebaseMessagingService() {
 }
 
 class CallPushRegistrationWorker(context: android.content.Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result = try {
+    override suspend fun doWork(): Result { return try {
         val pairing = (applicationContext as SaoreoApp).pairing
+        val prefs = applicationContext.getSharedPreferences("together-push", 0)
+        if (com.google.firebase.FirebaseApp.getApps(applicationContext).isEmpty()) return Result.failure()
+        if (prefs.getString("token", null) == null) {
+            val token = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                com.google.android.gms.tasks.Tasks.await(FirebaseMessaging.getInstance().token, 10, TimeUnit.SECONDS)
+            }
+            prefs.edit().putString("token", token).apply()
+        }
         if (pairing.registerPush()) {
             val fresh = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 val messaging = FirebaseMessaging.getInstance()
@@ -96,6 +104,7 @@ class CallPushRegistrationWorker(context: android.content.Context, params: Worke
         Result.success()
     } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
     catch (_: Exception) { if (runAttemptCount < 5) Result.retry() else Result.failure() }
+    }
 }
 
 class CallPushWakeWorker(context: android.content.Context, params: WorkerParameters) : CoroutineWorker(context, params) {
@@ -103,10 +112,14 @@ class CallPushWakeWorker(context: android.content.Context, params: WorkerParamet
         val app = applicationContext as SaoreoApp
         val id = inputData.getString("ring") ?: return Result.failure()
         return try {
-            app.pairing.refreshIncoming(id)
+            if (inputData.getBoolean("decline", false)) app.pairing.respondRing(id, false)
+            else app.pairing.refreshIncoming(id, notify = true)
             Result.success()
         } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
-        catch (_: Exception) { Result.failure() }
+        catch (http: ChatHttpError) {
+            if (http.code in setOf(403, 404, 409, 410)) Result.success()
+            else if (runAttemptCount < 3) Result.retry() else Result.failure()
+        } catch (_: java.io.IOException) { if (runAttemptCount < 3) Result.retry() else Result.failure() }
     }
 }
 

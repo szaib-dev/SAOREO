@@ -59,21 +59,18 @@ internal fun TogetherCallOptionsPanel(
                 calling.active, onClick = showAudio)
             OptionTile("Stream", R.drawable.ic_call_stream, Modifier.weight(1f),
                 calling.active, onClick = openStream)
-            OptionTile(if (calling.sharing) "Stop sharing" else "Share screen", R.drawable.ic_call_share_screen,
+            if (audioOnly) OptionTile(if (calling.remoteMuted) "Unmute partner" else "Mute partner", R.drawable.ic_mic_off,
+                Modifier.weight(1f), calling.active, checked = calling.remoteMuted, onClick = toggleRemote)
+            else OptionTile(if (calling.sharing) "Stop sharing" else "Share screen", R.drawable.ic_call_share_screen,
                 Modifier.weight(1f), calling.active, accent = calling.sharing, onClick = shareScreen)
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (!audioOnly) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OptionTile(if (calling.remoteMuted) "Unmute partner" else "Mute partner", R.drawable.ic_mic_off,
                 Modifier.weight(1f), calling.active, checked = calling.remoteMuted, onClick = toggleRemote)
-            if (!audioOnly) {
-                OptionTile(if (previewHidden) "Show self-view" else "Hide self-view", R.drawable.ic_call_hide_preview,
-                    Modifier.weight(1f), hasSelfVideo, checked = previewHidden, onClick = togglePreview)
-                OptionTile("Flashlight", R.drawable.ic_call_torch, Modifier.weight(1f),
-                    calling.active && calling.hasTorch, checked = calling.torch, onClick = toggleTorch)
-            } else {
-                OptionTile("Video quality", R.drawable.ic_camera, Modifier.weight(1f), calling.active, onClick = showVideo)
-                Spacer(Modifier.weight(1f))
-            }
+            OptionTile(if (previewHidden) "Show self-view" else "Hide self-view", R.drawable.ic_call_hide_preview,
+                Modifier.weight(1f), hasSelfVideo, checked = previewHidden, onClick = togglePreview)
+            OptionTile("Flashlight", R.drawable.ic_call_torch, Modifier.weight(1f),
+                calling.active && calling.hasTorch, checked = calling.torch, onClick = toggleTorch)
         }
         if (!audioOnly) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OptionTile("Video quality", R.drawable.ic_camera, Modifier.weight(1f), calling.active, onClick = showVideo)

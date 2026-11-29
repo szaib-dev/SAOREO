@@ -102,21 +102,13 @@ internal fun PartnerInfoPage(pairing: TogetherPairing, state: PairState, back: (
     val partner = state.partner ?: return
     val changes by pairing.chat.messages.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    var photoError by remember { mutableStateOf<String?>(null) }
     val revision by pairing.appearance.photoRevision.collectAsStateWithLifecycle()
     val conversation = pairing.conversationId
     val photo = pairing.appearance.partnerPhoto(conversation)
     val myPhoto = pairing.appearance.myPhoto(conversation)
     var showMyPhoto by rememberSaveable { mutableStateOf(false) }
-    val photos = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null && conversation != null) scope.launch {
-            try { pairing.choosePartnerPhoto(uri); photoError = null }
-            catch (cancel: CancellationException) { throw cancel }
-            catch (_: Exception) { photoError = "Couldn’t save this photo." }
-        }
-    }
+    var editProfile by rememberSaveable { mutableStateOf(false) }
+    if (editProfile) PairedProfileEditor(pairing, personal = false) { editProfile = false }
     val thumbnails by produceState(emptyList<PairedMessage>(), conversation, changes) {
         value = pairing.chat.shared(SharedChatTab.Media, 4).asReversed()
     }
@@ -142,17 +134,8 @@ internal fun PartnerInfoPage(pairing: TogetherPairing, state: PairState, back: (
                 DropdownMenu(menu, { menu = false }) {
                     DropdownMenuItem(text = { Text("Call history") }, onClick = { menu = false; go(PairedPage.Calls) })
                     DropdownMenuItem(text = { Text("Storage and backup") }, onClick = { menu = false; go(PairedPage.Storage) })
-                    DropdownMenuItem(text = { Text("Choose partner photo") }, enabled = conversation != null,
-                        onClick = { menu = false; photos.launch(arrayOf("image/*")) })
-                    if (photo?.isFile == true && conversation != null) DropdownMenuItem(
-                        text = { Text("Remove photo") }, onClick = {
-                            menu = false
-                            scope.launch {
-                                try { pairing.choosePartnerPhoto(null); photoError = null }
-                                catch (cancel: CancellationException) { throw cancel }
-                                catch (_: Exception) { photoError = "Couldn’t remove this photo." }
-                            }
-                        })
+                    DropdownMenuItem(text = { Text("Edit partner appearance") }, enabled = conversation != null,
+                        onClick = { menu = false; editProfile = true })
                     DropdownMenuItem(text = { Text("View my photo") }, onClick = { menu = false; showMyPhoto = true })
                     DropdownMenuItem(text = { Text("Pairing settings") },
                         onClick = { menu = false; pairingOptions = true })
@@ -171,7 +154,6 @@ internal fun PartnerInfoPage(pairing: TogetherPairing, state: PairState, back: (
                 modifier = Modifier.padding(horizontal = 16.dp))
             Text(if (online) "Online" else "Offline", color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall.copy(letterSpacing = 0.sp))
-            photoError?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodySmall) }
             Row(Modifier.widthIn(max = 360.dp).fillMaxWidth().padding(horizontal = 20.dp, vertical = 15.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                 PartnerInfoAction("Audio call", R.drawable.ic_call, audio, Modifier.weight(1f), canCall)
@@ -272,10 +254,13 @@ internal fun TogetherSettingsPage(pairing: TogetherPairing, state: PairState, ba
     val prefs = remember { context.getSharedPreferences("together-lock", Context.MODE_PRIVATE) }
     var enabled by remember { mutableStateOf(prefs.getBoolean("enabled", false)) }
     var error by remember { mutableStateOf<String?>(null) }
+    var editProfile by rememberSaveable { mutableStateOf(false) }
+    if (editProfile) PairedProfileEditor(pairing, personal = true) { editProfile = false }
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).navigationBarsPadding()
         .verticalScroll(rememberScrollState())) {
         TogetherDetailsHeader("Together settings", back)
         Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        TogetherSettingRow("My profile", R.drawable.ic_profile_image, action = { editProfile = true })
         TogetherSettingRow("Fingerprint lock", R.drawable.ic_together_fingerprint, "Unlock Together with your device biometric", emphasized = enabled,
             trailing = { TogetherSettingToggle("Fingerprint lock", enabled, onCheckedChange = { value ->
                 activity?.authenticateTogether({

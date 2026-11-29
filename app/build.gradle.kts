@@ -15,6 +15,7 @@ val sourceCommit = providers.environmentVariable("GITHUB_SHA").orElse(providers.
     workingDir = rootDir
     isIgnoreExitValue = true
 }.standardOutput.asText.map { it.trim() }).get().takeIf { it.matches(Regex("[a-f0-9]{40}")) } ?: "unknown"
+val unsignedApk = providers.gradleProperty("saoreoUnsigned").orNull == "true"
 val selectedAbi = providers.gradleProperty("saoreoAbi").orNull
 val packagedAbis = selectedAbi?.let(::listOf) ?: listOf("arm64-v8a", "x86_64")
 require(selectedAbi == null || selectedAbi in setOf("arm64-v8a", "x86_64")) { "Unsupported SAOREO ABI" }
@@ -27,8 +28,8 @@ android {
         manifestPlaceholders["saoreoLabel"] = "SAOREO"
         minSdk = 33
         targetSdk = 36
-        versionCode = 28
-        versionName = "2.10.8"
+        versionCode = 29
+        versionName = "2.10.9"
         buildConfigField("String", "SOURCE_COMMIT", "\"$sourceCommit\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += packagedAbis }
@@ -38,6 +39,7 @@ android {
             }
         }
     }
+    if (unsignedApk) buildTypes.getByName("debug").signingConfig = null
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
