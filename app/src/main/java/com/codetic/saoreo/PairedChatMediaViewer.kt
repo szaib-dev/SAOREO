@@ -22,6 +22,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -30,6 +32,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -307,12 +310,12 @@ internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, 
         if ((controls || !playing) && !playbackError) {
             Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .then(if (padNavigationBars) Modifier.navigationBarsPadding() else Modifier)
-                .padding(horizontal = 10.dp, vertical = 9.dp)
-                .background(Color(0xba1a1d20), CircleShape).height(if (draftPreview) 40.dp else 46.dp).padding(start = 12.dp, end = 4.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .65f))))
+                .padding(horizontal = 18.dp, vertical = 6.dp).height(44.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 val fraction = scrub ?: if (selectedDuration > 0) ((position - start).toFloat() / selectedDuration).coerceIn(0f, 1f) else 0f
                 Text(chatMediaDuration((fraction * selectedDuration).toLong()), color = Color.White,
-                    style = MaterialTheme.typography.labelMedium)
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp))
                 Slider(value = fraction, onValueChange = {
                     if (draftPreview) {
                         if (scrub == null) { resumeAfterScrub = player.isPlaying; player.pause() }
@@ -320,21 +323,25 @@ internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, 
                     }
                     scrub = it; interact()
                 },
-                    enabled = selectedDuration > 0, modifier = Modifier.weight(1f).height(if (draftPreview) 40.dp else 46.dp),
+                    enabled = selectedDuration > 0, modifier = Modifier.weight(1f).height(44.dp),
                     onValueChangeFinished = {
                         scrub?.let { player.seekTo(start + (it * selectedDuration).toLong()) }
                         if (draftPreview && resumeAfterScrub && (scrub ?: 0f) < 1f) player.play()
                         resumeAfterScrub = false
                         scrub = null
                         interact()
-                    }, thumb = { Box(Modifier.size(9.dp).background(Color.White, CircleShape)) },
+                    }, thumb = { Box(Modifier.size(8.dp).background(Color.White, CircleShape)) },
                     track = {
                         Canvas(Modifier.fillMaxWidth().height(2.dp)) {
-                            drawRect(Color.White.copy(alpha = .35f))
-                            drawRect(Color.White, size = androidx.compose.ui.geometry.Size(size.width * fraction, size.height))
+                            drawLine(Color.White.copy(alpha = .42f),
+                                androidx.compose.ui.geometry.Offset(0f, center.y),
+                                androidx.compose.ui.geometry.Offset(size.width, center.y), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+                            if (fraction > 0f) drawLine(Color.White,
+                                androidx.compose.ui.geometry.Offset(0f, center.y),
+                                androidx.compose.ui.geometry.Offset(size.width * fraction, center.y), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
                         }
                     })
-                Text(chatMediaDuration(selectedDuration), color = Color.White, style = MaterialTheme.typography.labelMedium)
+                Text(chatMediaDuration(selectedDuration), color = Color.White, style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp))
                 IconButton({
                     if (draftPreview) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     muted = !muted

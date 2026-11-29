@@ -75,7 +75,7 @@ class ChatCameraMediaTest {
             assertTrue(resolver.openAssetFileDescriptor(photo, "r")!!.use { it.length } > 0)
 
             picked.set(emptyList())
-            compose.onNodeWithText("Video").performClick()
+            compose.onNodeWithText("VIDEO").performClick()
             waitForAction("Record video")
             val recordCenter = compose.onNodeWithContentDescription("Record video").fetchSemanticsNode().boundsInRoot.center
             compose.onNodeWithContentDescription("Record video").performClick()

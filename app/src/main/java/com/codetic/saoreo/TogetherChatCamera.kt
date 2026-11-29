@@ -42,11 +42,17 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -85,6 +91,8 @@ internal fun TogetherChatCamera(close: () -> Unit, openPicker: () -> Unit, onPic
     var attached by remember { mutableStateOf(false) }
     var front by remember { mutableStateOf(false) }
     var flashlight by remember { mutableStateOf(false) }
+    var cameraSettings by remember { mutableStateOf(false) }
+    var hdVideo by remember { mutableStateOf(true) }
     var expanded by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(emptyList<Uri>()) }
     var pending by remember { mutableStateOf(false) }
@@ -246,12 +254,49 @@ internal fun TogetherChatCamera(close: () -> Unit, openPicker: () -> Unit, onPic
         }
     }
 
+    fun flipCamera() {
+        val selector = if (front) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
+        try {
+            if (controller.hasCamera(selector)) {
+                if (flashlight) { controller.enableTorch(false); flashlight = false }
+                controller.cameraSelector = selector
+                front = !front
+            }
+        } catch (_: Exception) { error = "Camera is still starting." }
+    }
+    fun toggleFlashlight() {
+        val desired = !flashlight
+        runCatching {
+            val result = controller.enableTorch(desired)
+            result.addListener({
+                runCatching { result.get() }.onSuccess { if (attached) flashlight = desired }
+                    .onFailure { if (attached) error = "Flashlight is unavailable." }
+            }, executor)
+        }.onFailure { error = "Flashlight is unavailable." }
+    }
+    fun selectCameraQuality(hd: Boolean) {
+        if (recording != null || pending || recordRequest != null) return
+        runCatching {
+            controller.videoCaptureQualitySelector = if (hd) QualitySelector.fromOrderedList(
+                listOf(Quality.HD, Quality.SD), FallbackStrategy.lowerQualityOrHigherThan(Quality.SD))
+            else QualitySelector.from(Quality.SD, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD))
+            hdVideo = hd
+        }.onFailure { error = "This camera couldn’t change video quality." }
+        cameraSettings = false
+    }
+
     Dialog(onDismissRequest = { if (expanded) closeGallery() else close() },
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        Box(Modifier.fillMaxSize().background(Color.Black).systemBarsPadding()) {
+        val accent = MaterialTheme.colorScheme.primary
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
             AndroidView(factory = { preview }, modifier = Modifier.fillMaxSize())
             if (recording == null && !expanded && !pending && recordRequest == null) {
-                Box(Modifier.fillMaxSize().pointerInput(videoMode) {
+                Box(Modifier.fillMaxSize().pointerInput(Unit) {
+                    var drag = 0f
+                    detectVerticalDragGestures(onDragStart = { drag = 0f }, onDragEnd = {
+                        if (drag < -40.dp.toPx()) showGallery()
+                    }) { change, amount -> change.consume(); drag += amount }
+                }.pointerInput(videoMode) {
                     var drag = 0f
                     detectHorizontalDragGestures(onDragStart = { drag = 0f }, onDragEnd = {
                         if (drag < -45.dp.toPx()) useVideo(true)
@@ -261,13 +306,21 @@ internal fun TogetherChatCamera(close: () -> Unit, openPicker: () -> Unit, onPic
             }
             if (!streaming && !expanded && error == null && recording == null)
                 CircularProgressIndicator(Modifier.align(Alignment.Center), color = Color.White)
-            Box(Modifier.fillMaxWidth().padding(12.dp)) {
+            Box(Modifier.fillMaxWidth().background(Color.Black.copy(alpha = .68f),
+                RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp))
+                .statusBarsPadding().height(58.dp).padding(horizontal = 12.dp)) {
                 Box(Modifier.align(Alignment.CenterStart)) {
-                    CameraAction(if (expanded) "Back to camera" else "Close camera", R.drawable.ic_chat_down) {
-                        if (expanded) closeGallery() else close()
+                    IconButton({ if (expanded) closeGallery() else close() }) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, if (expanded) "Back to camera" else "Close camera",
+                            Modifier.size(25.dp), Color.White)
                     }
                 }
-                if (recording != null) Surface(Modifier.align(Alignment.Center), color = Color.Black.copy(alpha = .62f), shape = CircleShape) {
+                if (recording == null) Row(Modifier.align(Alignment.Center),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.size(12.dp, 10.dp).background(accent, RoundedCornerShape(topStart = 9.dp, bottomEnd = 9.dp)))
+                    Text("SAOREO", color = Color.White, fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp, letterSpacing = 3.sp)
+                } else Surface(Modifier.align(Alignment.Center), color = Color.Black.copy(alpha = .62f), shape = CircleShape) {
                     Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                         Box(Modifier.size(8.dp).background(Color(0xffef4444), CircleShape))
@@ -275,74 +328,57 @@ internal fun TogetherChatCamera(close: () -> Unit, openPicker: () -> Unit, onPic
                     }
                 }
                 if (!expanded && recording == null) Row(Modifier.align(Alignment.CenterEnd), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (!front) CameraAction(if (flashlight) "Turn flashlight off" else "Turn flashlight on", R.drawable.ic_call_torch,
-                        enabled = streaming && recordRequest == null) {
-                        val desired = !flashlight
-                        runCatching {
-                            val result = controller.enableTorch(desired)
-                            result.addListener({
-                                runCatching { result.get() }.onSuccess { if (attached) flashlight = desired }
-                                    .onFailure { if (attached) error = "Flashlight is unavailable." }
-                            }, executor)
-                        }
-                            .onFailure { error = "Flashlight is unavailable." }
+                    IconButton(::toggleFlashlight, enabled = !front && streaming && recordRequest == null) {
+                        Icon(painterResource(if (flashlight) R.drawable.ic_camera_flash_on else R.drawable.ic_camera_flash_off),
+                            if (flashlight) "Turn flashlight off" else "Turn flashlight on", Modifier.size(24.dp),
+                            if (flashlight) accent else Color.White.copy(alpha = if (front) .45f else 1f))
                     }
-                    CameraAction("Switch camera", R.drawable.ic_camera_flip,
-                    enabled = streaming && recordRequest == null) {
-                    val selector = if (front) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
-                    try { if (controller.hasCamera(selector)) {
-                        if (flashlight) { controller.enableTorch(false); flashlight = false }
-                        controller.cameraSelector = selector; front = !front
-                    } }
-                    catch (_: Exception) { error = "Camera is still starting." }
-                } }
+                    Box {
+                        IconButton({ cameraSettings = true }, enabled = !pending && recordRequest == null) {
+                            Icon(painterResource(R.drawable.ic_ui_settings), "Camera settings", Modifier.size(25.dp), Color.White)
+                        }
+                        DropdownMenu(expanded = cameraSettings, onDismissRequest = { cameraSettings = false }) {
+                            Text("Video quality", Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                style = MaterialTheme.typography.labelMedium)
+                            DropdownMenuItem(text = { Text(if (hdVideo) "✓  HD (720p)" else "HD (720p)") },
+                                onClick = { selectCameraQuality(true) })
+                            DropdownMenuItem(text = { Text(if (!hdVideo) "✓  SD (480p)" else "SD (480p)") },
+                                onClick = { selectCameraQuality(false) })
+                        }
+                    }
+                }
             }
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .background(Color.Black.copy(alpha = .72f)).padding(bottom = 16.dp),
+                .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .76f))))
+                .navigationBarsPadding().padding(top = 24.dp, bottom = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 error?.let {
                     Text(it, Modifier.padding(8.dp), color = Color.White)
                     if (!streaming) TextButton({ error = null; previewAttempt++ }) { Text("Retry camera") }
                 }
-                AnimatedVisibility(recording == null && !expanded) {
-                    Column(Modifier.fillMaxWidth().pointerInput(Unit) {
-                        var drag = 0f
-                        detectVerticalDragGestures(onDragStart = { drag = 0f }, onDragEnd = {
-                            if (drag < -30.dp.toPx()) showGallery()
-                        }) { change, down -> change.consume(); drag += down }
-                    }.padding(top = 8.dp, bottom = 3.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Box(Modifier.size(30.dp, 3.dp).background(Color.White.copy(alpha = .7f), CircleShape))
-                        if (recent.isEmpty()) TextButton(::showGallery) { Text("Recent media", color = Color.White) }
-                        else LazyRow(Modifier.fillMaxWidth(), contentPadding = PaddingValues(10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(recent.take(16).size) { index ->
-                                RecentCameraTile(recent[index], Modifier.size(57.dp), 0) {
-                                    toggleMedia(it)
-                                    expanded = true
-                                }
-                            }
-                        }
+                if (!expanded) Box(Modifier.fillMaxWidth().padding(horizontal = 36.dp, vertical = 10.dp).height(76.dp)) {
+                    if (recording == null) Box(Modifier.align(Alignment.CenterStart)) {
+                        CameraAction("Gallery", R.drawable.ic_profile_image, action = ::showGallery)
                     }
-                }
-                if (!expanded && recording == null) Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-                    TextButton({ useVideo(false) }, enabled = !pending && recordRequest == null) {
-                        Text("Photo", color = if (!videoMode) MaterialTheme.colorScheme.primary else Color.White)
-                    }
-                    TextButton({ useVideo(true) }, enabled = !pending && recordRequest == null) {
-                        Text("Video", color = if (videoMode) MaterialTheme.colorScheme.primary else Color.White)
-                    }
-                }
-                if (!expanded) Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp).height(72.dp)) {
-                    Box(Modifier.align(Alignment.CenterStart)) { CameraAction("Gallery", R.drawable.ic_profile_image, enabled = recording == null, action = ::showGallery) }
                     if (videoMode) VideoRecordButton(recording != null, !pending && recordRequest == null && (recording != null || streaming),
                         Modifier.align(Alignment.Center), ::video)
-                    else IconButton(::photo, Modifier.align(Alignment.Center).size(72.dp).border(2.dp, Color.White, CircleShape),
+                    else IconButton(::photo, Modifier.align(Alignment.Center).size(72.dp).border(3.dp, Color.White, CircleShape),
                         enabled = !pending && streaming) {
                         Box(Modifier.size(54.dp).background(Color.White, CircleShape).semantics { contentDescription = "Take photo" })
                     }
+                    if (recording == null) Box(Modifier.align(Alignment.CenterEnd)) {
+                        CameraAction("Switch camera", R.drawable.ic_camera_switch_round, enabled = streaming && recordRequest == null, action = ::flipCamera)
+                    }
+                }
+                if (!expanded) Row(Modifier.height(58.dp), horizontalArrangement = Arrangement.spacedBy(30.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (recording == null) {
+                        CameraModeLabel("Photo", !videoMode, !pending && recordRequest == null) { useVideo(false) }
+                        CameraModeLabel("Video", videoMode, !pending && recordRequest == null) { useVideo(true) }
+                    }
                 }
             }
-            AnimatedVisibility(expanded, Modifier.fillMaxSize().padding(top = 68.dp),
+            AnimatedVisibility(expanded, Modifier.fillMaxSize().statusBarsPadding().padding(top = 58.dp).navigationBarsPadding(),
                 enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
             Surface(Modifier.fillMaxSize(), color = Color(0xff111315),
                 shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)) {
@@ -374,19 +410,31 @@ internal fun TogetherChatCamera(close: () -> Unit, openPicker: () -> Unit, onPic
 
 @Composable
 internal fun VideoRecordButton(recording: Boolean, enabled: Boolean, modifier: Modifier = Modifier, action: () -> Unit) {
-    val size by animateDpAsState(if (recording) 30.dp else 54.dp, tween(160), label = "record size")
-    val radius by animateDpAsState(if (recording) 7.dp else 27.dp, tween(160), label = "record shape")
-    IconButton(action, modifier.size(72.dp).border(2.dp, Color.White.copy(alpha = if (enabled) 1f else .5f), CircleShape),
+    val size by animateDpAsState(if (recording) 30.dp else 22.dp, tween(160), label = "record size")
+    val radius by animateDpAsState(if (recording) 7.dp else 11.dp, tween(160), label = "record shape")
+    IconButton(action, modifier.size(72.dp).border(3.dp, Color.White.copy(alpha = if (enabled) 1f else .5f), CircleShape),
         enabled = enabled) {
-        Box(Modifier.size(size).background(Color(0xffef4444).copy(alpha = if (enabled) 1f else .5f), RoundedCornerShape(radius))
+        Box(Modifier.size(size).background((if (recording) Color(0xffef4444) else MaterialTheme.colorScheme.primary)
+            .copy(alpha = if (enabled) 1f else .5f), RoundedCornerShape(radius))
             .then(Modifier.semantics { contentDescription = if (recording) "Stop recording" else "Record video" }))
     }
 }
 
 @Composable
 private fun CameraAction(label: String, icon: Int, enabled: Boolean = true, action: () -> Unit) {
-    IconButton(action, Modifier.size(46.dp).background(Color.Black.copy(alpha = .55f), CircleShape), enabled = enabled) {
-        Icon(painterResource(icon), label, tint = Color.White.copy(alpha = if (enabled) 1f else .45f))
+    IconButton(action, Modifier.size(48.dp).background(Color.White.copy(alpha = .10f), RoundedCornerShape(14.dp)), enabled = enabled) {
+        Icon(painterResource(icon), label, Modifier.size(25.dp), tint = Color.White.copy(alpha = if (enabled) 1f else .45f))
+    }
+}
+
+@Composable
+private fun CameraModeLabel(label: String, selected: Boolean, enabled: Boolean, action: () -> Unit) {
+    val accent = MaterialTheme.colorScheme.primary
+    Column(Modifier.widthIn(min = 66.dp).clickable(enabled = enabled, onClick = action).padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(label.uppercase(java.util.Locale.ROOT), color = if (selected) accent else Color.White.copy(alpha = .72f),
+            fontSize = 14.sp, letterSpacing = 1.5.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+        Box(Modifier.size(42.dp, 3.dp).background(if (selected) accent else Color.Transparent, CircleShape))
     }
 }
 
