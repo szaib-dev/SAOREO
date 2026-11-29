@@ -441,6 +441,9 @@ class Extractor(private val context: Context) {
                                 else -> null
                             }
                             val activeProxy = localProxy ?: proxy
+                            val safeCallback: ((Float, Long, String) -> Unit)? = callback?.let { report ->
+                                { progress, eta, message -> report(progress, eta, activeProxy.redact(message)) }
+                            }
                             trace?.add("proxy.startup", SystemClock.elapsedRealtimeNanos() - proxyStart)
                             try {
                                 val clients = if (link.source == Source.YOUTUBE && replayInfo == null &&
@@ -468,9 +471,9 @@ class Extractor(private val context: Context) {
                                     val entered = SystemClock.elapsedRealtimeNanos()
                                     try {
                                         payload = if (trace == null || trace.mode == YoutubeTraceMode.WRAPPER) {
-                                            if (link.source in setOf(Source.YOUTUBE, Source.INSTAGRAM)) transport.execute(request.buildCommand(), callback) { json ->
+                                            if (link.source in setOf(Source.YOUTUBE, Source.INSTAGRAM)) transport.execute(request.buildCommand(), safeCallback) { json ->
                                                 (context.applicationContext as SaoreoApp).youtubeDiagnostics.recordHttp(json)
-                                            } else current.execute(request, id, callback).also { response ->
+                                            } else current.execute(request, id, safeCallback).also { response ->
                                                 trace?.add("wrapper.return", SystemClock.elapsedRealtimeNanos() - entered)
                                                 if (trace != null) response.err.lineSequence().filter(String::isNotBlank).forEach {
                                                     trace.add(YoutubeVerbose.summary(it))
@@ -483,7 +486,12 @@ class Extractor(private val context: Context) {
                                         if (trace != null) failure.message.orEmpty().lineSequence().filter(String::isNotBlank).forEach {
                                             trace.add(YoutubeVerbose.summary(it))
                                         }
-                                        if (attempt == clients.lastIndex || !shouldRetryYoutubeClient(failure)) throw failure
+                                        if (attempt == clients.lastIndex || !shouldRetryYoutubeClient(failure)) {
+                                            val message = failure.message.orEmpty()
+                                            val safe = activeProxy.redact(message)
+                                            if (safe != message) throw IOException(safe)
+                                            throw failure
+                                        }
                                         trace?.add("youtube.client_fallback_${attempt + 1}")
                                         callback?.invoke(0f, 0L, "SAOREO_REFRESH")
                                         Log.i(TAG, "youtube_client_fallback attempt=${attempt + 1}")

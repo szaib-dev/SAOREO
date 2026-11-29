@@ -10,6 +10,9 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.concurrent.Executors
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.RejectedExecutionException
@@ -88,7 +91,11 @@ internal class MediaProxy(
     private val slots = Semaphore(16)
     private val active = ConcurrentHashMap.newKeySet<Socket>()
     private val family = java.util.concurrent.atomic.AtomicInteger(0)
-    val url = "http://127.0.0.1:${server.localPort}"
+    private val password = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(SecureRandom()::nextBytes))
+    private val authorization = "Basic " + Base64.getEncoder().encodeToString("saoreo:$password".toByteArray(Charsets.US_ASCII))
+    val url = "http://saoreo:$password@127.0.0.1:${server.localPort}"
+
+    fun redact(value: String): String = value.replace(password, "[redacted]").replace(authorization, "[redacted]")
 
     init {
         thread(isDaemon = true, name = "media-proxy") {
@@ -127,11 +134,20 @@ internal class MediaProxy(
             return
         }
         var remaining = 16_384
+        var supplied: String? = null
         do {
             val line = readLine(input) ?: return
             remaining -= line.length + 2
             if (remaining <= 0) return
+            if (line.substringBefore(':').equals("Proxy-Authorization", ignoreCase = true)) {
+                if (supplied != null) { reply(client, "400 Bad Request"); return }
+                supplied = line.substringAfter(':', "").trim()
+            }
         } while (line.isNotEmpty())
+        if (!MessageDigest.isEqual(authorization.toByteArray(Charsets.US_ASCII), supplied.orEmpty().toByteArray(Charsets.US_ASCII))) {
+            client.getOutputStream().write("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"SAOREO\"\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+            return
+        }
         val category = when {
             target[0].endsWith(".youtube.com") || target[0] == "youtube.com" -> "youtube"
             target[0].endsWith(".googlevideo.com") -> "googlevideo"
