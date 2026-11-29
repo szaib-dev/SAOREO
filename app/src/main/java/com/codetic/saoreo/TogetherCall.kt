@@ -521,7 +521,8 @@ internal class TogetherCall(private val context: Context, private val session: T
             val roomSecret = session.roomCallSecret
             val exchange = runCatching {
                 if (roomSecret == null && room.pairKind == null) null
-                else identity.exchange(room.room, room.member, other.id, roomSecret)
+                else identity.exchange(room.pairedCallId?.let { "${room.room}:$it:${room.pairKind?.wire}" } ?: room.room,
+                    room.member, other.id, roomSecret)
             }.getOrElse {
                 mutable.value = mutable.value.copy(connection = "Verification unavailable", error = "Android could not open the device’s call key.")
                 return
@@ -923,6 +924,13 @@ internal class TogetherCall(private val context: Context, private val session: T
     }
 
     fun stop() = stopCall(notifyPartner = true)
+
+    fun revokePairedSession() {
+        if (session.state.value.pairKind != null) {
+            stopCall(notifyPartner = false)
+            session.leave()
+        }
+    }
 
     private fun stopCall(notifyPartner: Boolean) {
         if (mutable.value.active) session.state.value.pairedCallId?.let { id ->

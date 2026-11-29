@@ -224,7 +224,7 @@ class TogetherActivity : ComponentActivity() {
             it.isHierarchical && (it.scheme == "saoreo" && it.host == "together" ||
                 it.scheme == "https" && it.host == "szaibdev.duckdns.org" && it.port == 8765 && it.path == "/together/join")
         }?.let { if (it.scheme == "saoreo" && it.path == "/join") it.toString() else it.getQueryParameter("invite") }.orEmpty()
-        notificationAnswer = intent.getStringExtra(EXTRA_PAIR_ANSWER)
+        notificationAnswer = pairing.consumeNotificationAnswer(intent.getStringExtra(EXTRA_PAIR_ANSWER), intent.getStringExtra("pairAnswerNonce"))
         notificationHistory = intent.getBooleanExtra("openCallHistory", false)
         notificationChat = intent.getBooleanExtra(EXTRA_OPEN_PAIRED_CHAT, false)
     }
@@ -415,6 +415,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         }
     }
     var pendingCall by remember { mutableStateOf("voice") }
+    var pendingCallRoom by remember { mutableStateOf<String?>(null) }
     var outgoingMuted by rememberSaveable { mutableStateOf(false) }
     var outgoingSpeaker by rememberSaveable { mutableStateOf(false) }
     var outgoingMinimized by rememberSaveable { mutableStateOf(false) }
@@ -436,6 +437,8 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         }
     }
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (pendingCall != "camera" && pendingCall != "unmute" &&
+            (pendingCallRoom == null || session.state.value.room != pendingCallRoom)) return@rememberLauncherForActivityResult
         val mic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val camera = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (!mic) {
@@ -456,6 +459,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         }
     }
     fun startCall(video: Boolean) {
+        pendingCallRoom = session.state.value.room.takeIf { it.isNotEmpty() } ?: return
         pendingCall = if (video) "video" else "voice"
         permissions.launch(if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA, Manifest.permission.BLUETOOTH_CONNECT)
             else arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.BLUETOOTH_CONNECT))

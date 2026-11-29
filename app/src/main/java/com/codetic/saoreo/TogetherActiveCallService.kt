@@ -79,6 +79,10 @@ class TogetherActiveCallService : Service() {
             }
         private var activeService: TogetherActiveCallService? = null
 
+        internal fun revokePairedCall() {
+            owner?.revokePairedSession()
+        }
+
         internal fun begin(context: Context, call: TogetherCall, cameraAllowed: Boolean, video: Boolean, muted: Boolean = false, speaker: Boolean = false): Boolean {
             if (owner != null && owner !== call) return false
             owner = call

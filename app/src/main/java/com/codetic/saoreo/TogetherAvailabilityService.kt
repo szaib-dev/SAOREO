@@ -128,7 +128,7 @@ class TogetherAvailabilityService : Service() {
 
     private fun openTogether(request: Int, answer: String? = null, showRing: Boolean = false): PendingIntent = PendingIntent.getActivity(this, request,
         Intent(this, TogetherActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            .putExtra(EXTRA_PAIR_ANSWER, answer).putExtra(EXTRA_SHOW_RING, showRing), pendingFlags)
+            .putExtra(EXTRA_PAIR_ANSWER, answer).putExtra("pairAnswerNonce", answer?.let(pairing::notificationAnswerToken)).putExtra(EXTRA_SHOW_RING, showRing), pendingFlags)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {

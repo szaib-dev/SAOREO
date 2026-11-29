@@ -719,7 +719,14 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
             room = host = None
             if kind == 'watch' and data.get('room'):
                 room, host = self.service.paired_watch_host(data['room'], data.get('roomToken', ''))
-            ring = Ring(secrets.token_hex(8), identifier, partner, kind, started + 30_000,
+            call_id = data.get('id')
+            if call_id is None:
+                call_id = secrets.token_hex(8)
+            elif not isinstance(call_id, str) or not re.fullmatch(r'[a-f0-9]{16}', call_id):
+                raise ValueError('Invalid call ID')
+            if any(active.id == call_id for active in self.rings.values()) or self.db.execute('SELECT 1 FROM paired_call WHERE id=?', (call_id,)).fetchone():
+                raise ValueError('Call ID already used')
+            ring = Ring(call_id, identifier, partner, kind, started + 30_000,
                         room.id if room else None, host.id if host else None)
             if kind != 'watch':
                 with self.db:

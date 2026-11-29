@@ -69,6 +69,23 @@ internal data class PairState(
 internal class TogetherPairing(app: Application, val chat: PairedChat = PairedChat(app)) {
     private val application = app
     private val callIdentity = CallIdentity(app)
+    private val callConsent = PairCallConsent()
+    private var outgoingCallId: String? = null
+    private var notificationGrant: Pair<String, String>? = null
+
+    private fun consentPeer(): String? = chatPeer?.let { "${server}:${it.conversation}:${it.partner}" }
+
+    fun notificationAnswerToken(id: String): String {
+        val nonce = newCallPairingSecret()
+        notificationGrant = id to nonce
+        return nonce
+    }
+
+    fun consumeNotificationAnswer(id: String?, nonce: String?): String? {
+        if (id == null || nonce == null || notificationGrant != (id to nonce)) return null
+        notificationGrant = null
+        return id.takeIf { state.value.ring?.let { ring -> ring.id == id && ring.incoming && ring.until > SystemClock.elapsedRealtime() } == true }
+    }
     val appearance = PairedAppearance(app)
     private val chatViewers = mutableSetOf<Any>()
     private val storagePrefs = app.getSharedPreferences("paired-chat-storage", 0)
@@ -137,6 +154,12 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     }
 
     private fun setChatPeer(peer: ChatPeer?) {
+        if (peer != chatPeer) {
+            if (chatPeer != null) TogetherActiveCallService.revokePairedCall()
+            callConsent.clear()
+            outgoingCallId = null
+            notificationGrant = null
+        }
         chatPeer = peer
         preferences.edit().putString("chatConversation", peer?.conversation)
             .putString("chatSelf", peer?.self).putString("chatPartner", peer?.partner).apply()
@@ -451,6 +474,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     }
 
     suspend fun respondRing(id: String, accepted: Boolean) {
+        if (accepted) return // Acceptance must be a local UI action.
         val endpoint = server ?: return
         post(endpoint, "answer", JSONObject().put("id", id).put("accepted", accepted))
     }
@@ -619,6 +643,10 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                     val remaining = item.getLong("remaining").coerceIn(0L, 30_000L)
                     PairRing(item.getString("id"), kind, item.getBoolean("incoming"), SystemClock.elapsedRealtime() + remaining, silent, item.optBoolean("delivered"), item.optLong("started", System.currentTimeMillis()))
                 }
+                if (ring?.incoming == false && ring.id == outgoingCallId && ring.kind == mutable.value.requesting) {
+                    consentPeer()?.let { callConsent.allow(it, ring.id, ring.kind, ring.until + 45_000L) }
+                    outgoingCallId = null
+                }
                 if (ring?.incoming == true && ring.kind != PairKind.WATCH && TogetherActiveCallService.inCall.value) {
                     scope.launch { runCatching { post(endpoint, "answer", JSONObject().put("id", ring.id).put("busy", true)) } }
                     return
@@ -669,6 +697,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 val ring = mutable.value.ring
                 if (ring?.id == message.getString("id")) {
                     lastResolvedRing = ring
+                    if (message.optString("outcome") != "accepted") callConsent.clear()
                     mutable.value = mutable.value.copy(ring = null)
                     if (!ring.incoming) when (message.getString("outcome")) {
                         "declined" -> error("Your partner declined.")
@@ -679,6 +708,8 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             "pairLaunch" -> {
                 val kind = PairKind.fromWire(message.getString("kind")) ?: return
                 val id = message.getString("id")
+                val peerKey = consentPeer() ?: return
+                if (!callConsent.consume(peerKey, id, kind, SystemClock.elapsedRealtime())) return
                 chatPeer?.let { peer ->
                     val incoming = message.optBoolean("incoming", lastResolvedRing?.incoming == true)
                     val started = message.optLong("started", lastResolvedRing?.started ?: System.currentTimeMillis())
@@ -704,30 +735,47 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             kind != PairKind.WATCH && TogetherActiveCallService.inCall.value) return
         cancelPending = false
         val attempt = ++requestGeneration
+        val id = ByteArray(8).also(random::nextBytes).joinToString("") { "%02x".format(it) }
+        outgoingCallId = id
         mutable.value = mutable.value.copy(requesting = kind, error = null)
-        if (!send("ring", (room ?: JSONObject()).put("kind", if (silent && kind != PairKind.WATCH) "${kind.wire}_silent" else kind.wire))) {
+        if (!send("ring", (room ?: JSONObject()).put("id", id).put("kind", if (silent && kind != PairKind.WATCH) "${kind.wire}_silent" else kind.wire))) {
+            outgoingCallId = null
             mutable.value = mutable.value.copy(requesting = null)
             return
         }
         scope.launch {
             delay(10000)
-            if (attempt == requestGeneration && mutable.value.requesting != null) mutable.value = mutable.value.copy(requesting = null,
-                error = "The call request was not acknowledged. Please try again.")
+            if (attempt == requestGeneration && mutable.value.requesting != null) {
+                outgoingCallId = null
+                callConsent.clear()
+                mutable.value = mutable.value.copy(requesting = null, error = "The call request was not acknowledged. Please try again.")
+            }
         }
     }
     fun answer(id: String, accepted: Boolean): Boolean {
-        val kind = mutable.value.ring?.kind
+        val ring = mutable.value.ring?.takeIf { it.incoming && it.id == id && it.until > SystemClock.elapsedRealtime() } ?: return false
+        val kind = ring.kind
         val busy = TogetherActiveCallService.inCall.value && kind != PairKind.WATCH
-        return send("answer", JSONObject().put("id", id).put("accepted", accepted && !busy).put("busy", busy))
+        if (accepted && !busy) {
+            val peer = consentPeer() ?: return false
+            callConsent.allow(peer, id, kind, ring.until + 45_000L)
+        } else callConsent.clear()
+        return send("answer", JSONObject().put("id", id).put("accepted", accepted && !busy).put("busy", busy)).also { if (!it) callConsent.clear() }
     }
     fun cancelPendingCall() {
         if (mutable.value.requesting == null) return
         cancelPending = true
+        outgoingCallId = null
+        callConsent.clear()
         mutable.value = mutable.value.copy(requesting = null)
         scope.launch { delay(10_000); cancelPending = false }
     }
 
-    fun cancel(id: String) = send("cancel", JSONObject().put("id", id))
+    fun cancel(id: String): Boolean {
+        callConsent.clear()
+        outgoingCallId = null
+        return send("cancel", JSONObject().put("id", id))
+    }
     fun joined(launch: PairLaunch) {
         if (mutable.value.launch?.id == launch.id) mutable.value = mutable.value.copy(launch = null)
         send("ack", JSONObject().put("id", launch.id))
