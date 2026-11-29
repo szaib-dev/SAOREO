@@ -440,6 +440,10 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
 
     fun cachedAttachment(message: PairedMessage): java.io.File? = chatPeer?.let { chat.cachedAttachment(it, message) }
 
+    fun setDownloadPaused(message: PairedMessage, paused: Boolean) {
+        chatPeer?.let { chat.setDownloadPaused(it, message, paused) }
+    }
+
     suspend fun openPreview(message: PairedMessage): java.io.File? {
         val preview = message.attachment?.preview ?: return null
         val peer = chatPeer ?: return null

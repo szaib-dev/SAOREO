@@ -143,14 +143,17 @@ internal fun ChatGroupedMediaViewer(pairing: TogetherPairing, group: List<Paired
                     val aspect = item.preview?.let { it.width.toFloat() / it.height }
                         ?: preview?.let { it.width.toFloat() / it.height } ?: 1f
                     var downloadRequested by remember(item.id) { mutableStateOf(false) }
-                    var paused by remember(item.id) { mutableStateOf(false) }
+                    var downloadFailed by remember(item.id) { mutableStateOf(false) }
+                    val pausedDownloads by pairing.chat.pausedDownloads.collectAsState()
+                    val paused = "${pairing.conversationId}:${item.id}" in pausedDownloads
                     val transferStats by pairing.chat.transferProgress.collectAsState()
                     val complete = pairing.cachedAttachment(entry) != null
-                    LaunchedEffect(item.id, downloadRequested, paused) {
-                        if (downloadRequested && !paused && !complete) {
+                    LaunchedEffect(item.id, downloadRequested, paused, downloadFailed) {
+                        if (downloadRequested && !paused && !downloadFailed && !complete) {
                             try { pairing.openAttachment(entry) }
                             catch (cancel: CancellationException) { throw cancel }
-                            catch (_: Exception) { paused = true }
+                            catch (_: AttachmentDownloadPaused) { }
+                            catch (_: Exception) { downloadFailed = true }
                         }
                     }
                     Box(Modifier.fillMaxWidth().aspectRatio(aspect.coerceIn(.4f, 3f)).clickable { opened = entry },
@@ -160,9 +163,15 @@ internal fun ChatGroupedMediaViewer(pairing: TogetherPairing, group: List<Paired
                             Modifier.size(36.dp), Color.White)
                         ChatThumbnailTransferFooter(pairing, listOf(entry), true,
                             Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(8.dp),
-                            cancelDownload = if (downloadRequested && !entry.outgoing) ({ paused = true }) else null,
-                            retryDownload = { paused = false; downloadRequested = true }, downloadPaused = paused && !complete)
-                        if (!entry.outgoing && !complete && !paused && item.id !in transferStats && !downloadRequested) {
+                            cancelDownload = if (!entry.outgoing && (downloadRequested || item.id in transferStats))
+                                ({ pairing.setDownloadPaused(entry, true) }) else null,
+                            retryDownload = {
+                                pairing.setDownloadPaused(entry, false)
+                                downloadFailed = false
+                                downloadRequested = true
+                            },
+                            downloadPaused = (paused || downloadFailed) && !complete)
+                        if (!entry.outgoing && !complete && !paused && !downloadFailed && item.id !in transferStats && !downloadRequested) {
                             TextButton({ downloadRequested = true }, Modifier.align(Alignment.TopEnd)) { Text("Download") }
                         }
                     }
@@ -303,7 +312,10 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
                 if (error == null) ChatTransferStatus(pairing, item, fallback = true)
                 else Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(error.orEmpty(), color = Color.White)
-                    TextButton({ attempt++ }) { Text("Retry") }
+                    TextButton({
+                        pairing.setDownloadPaused(activeMessage, false)
+                        attempt++
+                    }) { Text("Retry") }
                 }
             }
             if (active && !scrolling && (controls || source == null)) Row(Modifier.align(Alignment.TopCenter).fillMaxWidth()

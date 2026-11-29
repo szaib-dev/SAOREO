@@ -119,6 +119,8 @@ internal data class ChatTransferProgress(val bytes: Long, val initialBytes: Long
     }
 }
 
+internal class AttachmentDownloadPaused : IOException("Download paused")
+
 internal class PairedAttachments(private val context: Context) {
     private val root = File(context.filesDir, "paired-media")
     private val downloads = Semaphore(2)
@@ -127,6 +129,21 @@ internal class PairedAttachments(private val context: Context) {
     private val downloadLocks = Array(16) { Mutex() }
     private val mutableProgress = kotlinx.coroutines.flow.MutableStateFlow<Map<String, ChatTransferProgress>>(emptyMap())
     val progress: kotlinx.coroutines.flow.StateFlow<Map<String, ChatTransferProgress>> = mutableProgress
+    private val downloadPreferences = context.getSharedPreferences("paired-download-state", Context.MODE_PRIVATE)
+    private val paused = kotlinx.coroutines.flow.MutableStateFlow(
+        downloadPreferences.getStringSet("paused", emptySet()).orEmpty().toSet())
+    val pausedDownloads: kotlinx.coroutines.flow.StateFlow<Set<String>> = paused
+
+    fun setDownloadPaused(peer: ChatPeer, id: String, value: Boolean) {
+        require(attachmentId.matches(id))
+        val key = "${peer.conversation}:$id"
+        synchronized(paused) {
+            val next = if (value) paused.value + key else paused.value - key
+            if (next == paused.value) return
+            downloadPreferences.edit().putStringSet("paused", next).apply()
+            paused.value = next
+        }
+    }
     private fun report(id: String, bytes: Long?) {
         synchronized(mutableProgress) {
             val now = android.os.SystemClock.elapsedRealtime()
@@ -327,6 +344,11 @@ internal class PairedAttachments(private val context: Context) {
             val verified = File(dir, "verified")
             val legacy = File(dir, item.storedName)
             if (!verified.isFile || !final.isFile) {
+                fun checkpoint() {
+                    if (!preview && author != peer.self && "${peer.conversation}:${item.id}" in paused.value)
+                        throw AttachmentDownloadPaused()
+                }
+                checkpoint()
                 if (author != peer.self) report(item.id, 0)
                 val partial = File(viewDir, "opening")
                 val digest = MessageDigest.getInstance("SHA-256")
@@ -336,6 +358,7 @@ internal class PairedAttachments(private val context: Context) {
                         FileOutputStream(partial).use { output ->
                             for (part in 0 until item.parts) {
                                 coroutineContext.ensureActive()
+                                checkpoint()
                                 val stored = File(dir, part.toString())
                                 val bytes = if (old != null) {
                                     old.readNBytes(PART_BYTES).also {
@@ -357,6 +380,7 @@ internal class PairedAttachments(private val context: Context) {
                             }
                         }
                     }
+                    checkpoint()
                     if (partial.length() != item.size || digest.digest().hex() != item.hash) {
                         if (author != peer.self && !verified.isFile) {
                             for (part in 0 until item.parts) File(dir, part.toString()).delete()

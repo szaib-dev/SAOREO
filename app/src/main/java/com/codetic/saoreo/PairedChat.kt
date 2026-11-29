@@ -434,7 +434,8 @@ internal class PairedChat(private val context: Context, private val databaseName
         }
         val candidates = recent.filter { message ->
             val item = message.attachment
-            !message.outgoing && item != null && message.remoteTransferState !in setOf("cancelled", "failed") && !attachments.contains(peer, peer.partner, item)
+            !message.outgoing && item != null && message.remoteTransferState !in setOf("cancelled", "failed") &&
+                "${peer.conversation}:${item.id}" !in pausedDownloads.value && !attachments.contains(peer, peer.partner, item)
         }.sortedBy { it.attachment?.size }.take(20)
         val slots = Semaphore(if (BulkTransferBudget.realtime()) 1 else 2)
         val deferred = coroutineScope {
@@ -442,6 +443,7 @@ internal class PairedChat(private val context: Context, private val databaseName
                 slots.withPermit {
                     try { openAttachment(peer, message, transfer = transfer); false }
                     catch (cancel: CancellationException) { throw cancel }
+                    catch (_: AttachmentDownloadPaused) { false }
                     catch (error: ChatHttpError) { error.code != 410 }
                     catch (_: java.io.IOException) { true }
                 }
@@ -636,6 +638,12 @@ internal class PairedChat(private val context: Context, private val databaseName
         val peer = active ?: return@onDatabase emptyList()
         if (query.isBlank()) return@onDatabase mutable.value
         readMessages(peer, 150, query.trim())
+    }
+
+    val pausedDownloads get() = attachments.pausedDownloads
+
+    fun setDownloadPaused(peer: ChatPeer, message: PairedMessage, paused: Boolean) {
+        if (!message.outgoing) message.attachment?.let { attachments.setDownloadPaused(peer, it.id, paused) }
     }
 
     fun cachedAttachment(peer: ChatPeer, message: PairedMessage): File? = message.attachment?.let {
