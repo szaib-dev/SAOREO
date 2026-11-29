@@ -755,8 +755,9 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                     val silent = wire.endsWith("_silent")
                     val kind = PairKind.fromWire(wire.removeSuffix("_silent")) ?: return@let null
                     val remaining = item.getLong("remaining").coerceIn(0L, 30_000L)
-                    if (lifecycle.isFinished(item.getString("id"))) return@let null
-                    PairRing(item.getString("id"), kind, item.getBoolean("incoming"), SystemClock.elapsedRealtime() + remaining, silent, item.optBoolean("delivered"), item.optLong("started", System.currentTimeMillis()))
+                    val id = item.getString("id")
+                    if (lifecycle.isFinished(id) || joinedCallId == id || mutable.value.launch?.id == id) return@let null
+                    PairRing(id, kind, item.getBoolean("incoming"), SystemClock.elapsedRealtime() + remaining, silent, item.optBoolean("delivered"), item.optLong("started", System.currentTimeMillis()))
                 }
                 val pendingOutgoing = outgoingCallId
                 if (ring?.incoming == false && pendingOutgoing != null && ring.kind == mutable.value.requesting) {
