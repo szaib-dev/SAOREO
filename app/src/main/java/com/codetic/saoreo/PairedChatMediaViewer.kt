@@ -22,6 +22,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -147,8 +149,10 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, toggleControls: () -> Unit,
-    poster: android.graphics.Bitmap? = null, padNavigationBars: Boolean = true) {
+    poster: android.graphics.Bitmap? = null, padNavigationBars: Boolean = true,
+    draftPreview: Boolean = false, trimRange: DraftTrimRange? = null, previewSeek: DraftPreviewSeek? = null) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val currentInteract by rememberUpdatedState(interact)
     val currentToggle by rememberUpdatedState(toggleControls)
     val player = remember(uri) {
@@ -165,6 +169,8 @@ internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, 
     var muted by remember(player) { mutableStateOf(false) }
     var scrub by remember(player) { mutableStateOf<Float?>(null) }
     var playbackError by remember(player) { mutableStateOf(false) }
+    var resumeAfterScrub by remember(player) { mutableStateOf(false) }
+    val latestRange by rememberUpdatedState(trimRange)
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
@@ -179,22 +185,37 @@ internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, 
     LaunchedEffect(lifecycleState, player) {
         if (lifecycleState != androidx.lifecycle.Lifecycle.State.RESUMED) player.pause()
     }
-    LaunchedEffect(player, controls, playing) {
+    LaunchedEffect(player, previewSeek) {
+        if (draftPreview && previewSeek != null) {
+            player.pause()
+            player.seekTo(previewSeek.position.coerceAtLeast(0L))
+            position = previewSeek.position
+        }
+    }
+    LaunchedEffect(player, controls, playing, draftPreview) {
         while (controls || !playing) {
             position = player.currentPosition
             duration = player.duration.coerceAtLeast(0)
-            delay(150)
+            val range = latestRange
+            if (draftPreview && playing && range != null && position >= range.end) player.pause()
+            delay(if (draftPreview) 90 else 150)
         }
     }
+    val start = trimRange?.start ?: 0L
+    val end = (trimRange?.end ?: duration).coerceAtLeast(start)
+    val selectedDuration = end - start
     Box(Modifier.fillMaxSize()) {
-        AndroidView(factory = { PlayerView(it).apply { useController = false } },
+        AndroidView(factory = { PlayerView(it).apply {
+            useController = false
+            resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+        } },
             modifier = Modifier.fillMaxSize(), update = { it.player = player })
         if (poster != null && (!frameRendered || !playing && position == 0L)) {
             androidx.compose.foundation.Image(poster.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
         }
         Box(Modifier.fillMaxSize().pointerInput(player) {
             detectTapGestures(onTap = { currentToggle() }, onDoubleTap = {
-                if (player.duration > 0) player.seekTo((player.currentPosition + 10_000).coerceAtMost(player.duration))
+                if (!draftPreview && player.duration > 0) player.seekTo((player.currentPosition + 10_000).coerceAtMost(player.duration))
                 currentInteract()
             })
         })
@@ -202,12 +223,14 @@ internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, 
         if ((controls || !playing) && !playbackError) Box(
             Modifier.align(Alignment.Center).background(Color.Black.copy(alpha = .52f), CircleShape)) {
             IconButton({
+                if (draftPreview) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 if (playing) player.pause() else {
-                    if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+                    if (player.playbackState == Player.STATE_ENDED || player.currentPosition < start || player.currentPosition >= end)
+                        player.seekTo(start)
                     player.play()
                 }
                 interact()
-            }, Modifier.size(52.dp)) {
+            }, Modifier.size(if (draftPreview) 48.dp else 52.dp)) {
                 Icon(painterResource(if (playing) R.drawable.ic_media_pause else R.drawable.ic_media_play),
                     if (playing) "Pause video" else "Play video", tint = Color.White)
             }
@@ -216,15 +239,23 @@ internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, 
             Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .then(if (padNavigationBars) Modifier.navigationBarsPadding() else Modifier)
                 .padding(horizontal = 10.dp, vertical = 9.dp)
-                .background(Color(0xba1a1d20), CircleShape).height(46.dp).padding(start = 12.dp, end = 4.dp),
+                .background(Color(0xba1a1d20), CircleShape).height(if (draftPreview) 40.dp else 46.dp).padding(start = 12.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val fraction = scrub ?: if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
-                Text(chatMediaDuration((fraction * duration).toLong()), color = Color.White,
+                val fraction = scrub ?: if (selectedDuration > 0) ((position - start).toFloat() / selectedDuration).coerceIn(0f, 1f) else 0f
+                Text(chatMediaDuration((fraction * selectedDuration).toLong()), color = Color.White,
                     style = MaterialTheme.typography.labelMedium)
-                Slider(value = fraction, onValueChange = { scrub = it; interact() },
-                    enabled = duration > 0, modifier = Modifier.weight(1f).height(46.dp),
+                Slider(value = fraction, onValueChange = {
+                    if (draftPreview) {
+                        if (scrub == null) { resumeAfterScrub = player.isPlaying; player.pause() }
+                        player.seekTo(start + (it * selectedDuration).toLong())
+                    }
+                    scrub = it; interact()
+                },
+                    enabled = selectedDuration > 0, modifier = Modifier.weight(1f).height(if (draftPreview) 40.dp else 46.dp),
                     onValueChangeFinished = {
-                        scrub?.let { player.seekTo((it * duration).toLong()) }
+                        scrub?.let { player.seekTo(start + (it * selectedDuration).toLong()) }
+                        if (draftPreview && resumeAfterScrub && (scrub ?: 0f) < 1f) player.play()
+                        resumeAfterScrub = false
                         scrub = null
                         interact()
                     }, thumb = { Box(Modifier.size(9.dp).background(Color.White, CircleShape)) },
@@ -234,8 +265,9 @@ internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, 
                             drawRect(Color.White, size = androidx.compose.ui.geometry.Size(size.width * fraction, size.height))
                         }
                     })
-                Text(chatMediaDuration(duration), color = Color.White, style = MaterialTheme.typography.labelMedium)
+                Text(chatMediaDuration(selectedDuration), color = Color.White, style = MaterialTheme.typography.labelMedium)
                 IconButton({
+                    if (draftPreview) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     muted = !muted
                     player.volume = if (muted) 0f else 1f
                     interact()

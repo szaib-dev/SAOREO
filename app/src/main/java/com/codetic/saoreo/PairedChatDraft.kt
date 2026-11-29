@@ -11,6 +11,11 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
 import android.text.format.Formatter
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.CircleShape
@@ -39,6 +44,8 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,6 +56,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -167,53 +176,51 @@ internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCa
     add: () -> Unit, remove: (Uri) -> Unit, replace: (Uri, Uri) -> Unit, close: () -> Unit, send: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val draftAccent = Color(LocalPairedTheme.current.bubble).let { if (it.luminance() < .3f) lerp(it, Color.White, .4f) else it }
     var index by remember { mutableIntStateOf(0) }
     val current = items[index.coerceIn(items.indices)]
     val mime = remember(current) { context.contentResolver.getType(current).orEmpty() }
     val video = mime.startsWith("video/")
     val photo = mime.startsWith("image/")
-    var editing by remember { mutableStateOf(false) }
+    var editing by remember(current) { mutableStateOf(false) }
+    var expandedPreview by remember(current) { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var editingFile by remember { mutableStateOf(false) }
     val busy = editingFile || submitting
-    val duration by produceState(0L, current, video) {
-        value = if (video) withContext(Dispatchers.IO) {
-            runCatching { MediaMetadataRetriever().use {
-                it.setDataSource(context, current)
-                it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            } }.getOrDefault(0L)
-        } else 0L
-    }
-    val poster by produceState<Bitmap?>(null, current, video) {
-        value = if (video) withContext(Dispatchers.IO) {
-            runCatching { MediaMetadataRetriever().use {
-                it.setDataSource(context, current)
-                it.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 640, 640)
-            } }.getOrNull()
-        } else null
-    }
-    val frames by produceState(emptyList<Bitmap>(), current, duration, editing) {
-        value = if (editing && video && duration > 0) withContext(Dispatchers.IO) {
-            runCatching { MediaMetadataRetriever().use { retriever ->
-                retriever.setDataSource(context, current)
-                (0..7).mapNotNull { index ->
-                    retriever.getScaledFrameAtTime(duration * 1000 * index / 8,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 144, 96)
-                }
-            } }.getOrDefault(emptyList())
-        } else emptyList()
-    }
-    val fileSize by produceState<Long?>(null, current) {
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                context.contentResolver.query(current, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)
-                    ?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null }
-            }.getOrNull()
+    val mediaInfo by key(current) { produceState(DraftMediaInfo(), current, video) {
+        value = withContext(Dispatchers.IO) { readDraftMediaInfo(context, current, video) }
+    } }
+    val duration = mediaInfo.duration
+    val poster = mediaInfo.poster
+    val fileSize = mediaInfo.size
+    var prepareTimeline by remember(current) { mutableStateOf(false) }
+    LaunchedEffect(editing) { if (editing) prepareTimeline = true }
+    val timeline by key(current) { produceState(DraftTimelineInfo(), current, duration, prepareTimeline) {
+        if (prepareTimeline && video && duration > 0) value = withContext(Dispatchers.IO) { readDraftTimeline(context, current, duration) }
+    } }
+    var range by remember(current, duration) { mutableStateOf(DraftTrimRange(0, duration)) }
+    var previewSeek by remember(current) { mutableStateOf<DraftPreviewSeek?>(null) }
+    var draggingTimeline by remember(current) { mutableStateOf(false) }
+    fun seek(position: Long) { previewSeek = DraftPreviewSeek(position, (previewSeek?.revision ?: 0L) + 1L) }
+    LaunchedEffect(timeline.keyframes, draggingTimeline, editing) {
+        if (editing && !draggingTimeline && timeline.keyframes.isNotEmpty() && range.start > 0L) {
+            val snapped = previousTrimKeyframe(range.start, timeline.keyframes)
+            if (snapped != range.start) { range = range.copy(start = snapped); seek(snapped) }
         }
     }
-    var range by remember(current, duration) { mutableStateOf(0f..duration.toFloat()) }
+    val changedRange = video && duration > 0 && (range.start != 0L || range.end != duration)
+    fun toggleTrim() {
+        if (busy || !video || duration <= 0) return
+        if (editing) editing = false
+        else { range = DraftTrimRange(0, duration); editing = true; expandedPreview = false; prepareTimeline = true }
+    }
     fun applyEdit() {
         if (busy) return
+        if (video && !changedRange) { editing = false; return }
+        val selectedRange = if (video && timeline.keyframes.isNotEmpty())
+            range.copy(start = previousTrimKeyframe(range.start, timeline.keyframes)) else range
+        if (video && selectedRange.start == 0L && selectedRange.end == duration) { range = selectedRange; editing = false; return }
         editingFile = true
         error = null
         scope.launch {
@@ -221,7 +228,7 @@ internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCa
                 val output = withContext(Dispatchers.IO) {
                     val (file, uri) = chatDraftFile(context, if (video) ".mp4" else ".jpg")
                     try {
-                        if (video) trimChatVideo(context, current, file, range.start.toLong(), range.endInclusive.toLong())
+                        if (video) trimChatVideo(context, current, file, selectedRange.start, selectedRange.end)
                         else {
                             val source = ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, current)) { decoder, info, _ ->
                                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
@@ -244,86 +251,197 @@ internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCa
             finally { editingFile = false }
         }
     }
-    Dialog(onDismissRequest = { if (!busy) close() },
+    Dialog(onDismissRequest = { if (!busy) { if (expandedPreview) expandedPreview = false else if (editing) toggleTrim() else close() } },
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        MaterialTheme(colorScheme = darkColorScheme(primary = draftAccent, onPrimary = Color(0xff13180d),
+            background = Color(0xff101214), surface = Color(0xff101214), onSurface = Color.White,
+            onSurfaceVariant = Color(0xffb7b9bf), outline = Color(0xff55585f))) {
         Surface(Modifier.fillMaxSize(), color = Color(0xff101214), contentColor = Color.White) {
-            Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
-                Row(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 10.dp),
+            Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(horizontal = 10.dp)) {
+                Row(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    DraftTool("Back", enabled = !busy, action = close) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, null) }
-                    Text("${index.coerceIn(items.indices) + 1} of ${items.size}", Modifier.weight(1f).padding(start = 10.dp),
-                        style = MaterialTheme.typography.titleSmall)
+                    DraftTool("Back", enabled = !busy, action = { if (expandedPreview) expandedPreview = false else if (editing) toggleTrim() else close() }) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, null, Modifier.size(21.dp))
+                    }
+                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                        Text(if (editing && video) "Trim video" else if (video) "Video preview" else "Media preview",
+                            style = MaterialTheme.typography.titleMedium)
+                        Text("${index.coerceIn(items.indices) + 1} of ${items.size}", color = Color(0xffb7b9bf), style = MaterialTheme.typography.labelMedium)
+                    }
+                    if (video && duration > 0 && !expandedPreview) OutlinedButton(
+                        onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); if (editing) applyEdit() else toggleTrim() }, enabled = !busy && (!editing || range.duration >= minOf(500L, duration)),
+                        shape = CircleShape, border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = .45f)),
+                        contentPadding = PaddingValues(horizontal = 15.dp, vertical = 6.dp),
+                        modifier = Modifier.semantics { contentDescription = if (editing) "Apply trim" else "Open trimming" }) { Text("Trim") }
+                }
+                Box(Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color(0xff101214)), contentAlignment = Alignment.Center) {
+                    if (photo) AsyncImage(current, "Attachment preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                    else if (video) key(current) { ChatViewerVideo(current, controls = true, interact = {}, toggleControls = {},
+                        poster = poster, padNavigationBars = false, draftPreview = true, trimRange = range.takeIf { editing }, previewSeek = previewSeek) }
+                    else Text("Attachment")
+                    if (video || photo) IconButton({ expandedPreview = !expandedPreview },
+                        Modifier.align(Alignment.TopEnd).padding(8.dp).size(36.dp).background(Color.Black.copy(alpha = .55f), CircleShape), enabled = !busy) {
+                        Icon(painterResource(if (expandedPreview) R.drawable.ic_room_exit_fullscreen else R.drawable.ic_room_fullscreen),
+                            if (expandedPreview) "Exit expanded preview" else "Expand preview", Modifier.size(18.dp), Color.White)
+                    }
+                }
+                AnimatedVisibility(editing && video && duration > 0 && !expandedPreview,
+                    enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 7.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Surface(shape = CircleShape, color = Color(0xff202226), contentColor = Color(0xffe2e4e8)) {
+                            Text("${draftTrimTime(range.start)} – ${draftTrimTime(range.end)}", Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
+                                style = MaterialTheme.typography.labelMedium)
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        ChatTrimTimeline(timeline.frames, duration, range, !busy, onRangeChange = { next, edge ->
+                            range = next
+                            seek(if (edge == DraftTrimEdge.START) next.start else next.end.coerceAtLeast(1L) - 1L)
+                        }, onSeek = ::seek, onFinish = { next, edge ->
+                            val snapped = if (edge == DraftTrimEdge.START && timeline.keyframes.isNotEmpty())
+                                next.copy(start = previousTrimKeyframe(next.start, timeline.keyframes)) else next
+                            range = snapped
+                            if (edge == DraftTrimEdge.START) seek(snapped.start)
+                        }, onDraggingChanged = { draggingTimeline = it })
+                        Text("Lossless trim · start aligns to a keyframe", Modifier.padding(top = 5.dp),
+                            style = MaterialTheme.typography.labelSmall, color = Color(0xffa9adb3))
+                    }
+                }
+                if (!expandedPreview && (video || photo)) Row(Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                    horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                    if (video) DraftTool("Trim video", enabled = !busy && duration > 0, action = ::toggleTrim, selected = editing) {
+                        Icon(painterResource(R.drawable.ic_chat_trim), null, Modifier.size(21.dp))
+                    }
                     if (photo) DraftTool("Rotate photo", enabled = !busy, action = ::applyEdit) {
                         Icon(painterResource(R.drawable.ic_camera_flip), null, Modifier.size(21.dp))
                     }
-                    if (video && duration > 0) TextButton({ editing = !editing }, enabled = !busy) { Text("Trim") }
                 }
-                Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black), contentAlignment = Alignment.Center) {
-                    if (photo) AsyncImage(current, "Attachment preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                    else if (video) ChatViewerVideo(current, controls = true, interact = {}, toggleControls = {},
-                        poster = poster, padNavigationBars = false)
-                    else Text("Attachment")
-                }
-                if (editing && video && duration > 0) Column(Modifier.padding(horizontal = 13.dp, vertical = 8.dp)) {
-                    if (frames.isNotEmpty()) Row(Modifier.fillMaxWidth().height(47.dp)
-                        .clip(RoundedCornerShape(8.dp)).border(1.dp, Color.White.copy(alpha = .72f), RoundedCornerShape(8.dp))
-                        .clickable { editing = !editing }) {
-                        frames.forEach { frame -> androidx.compose.foundation.Image(frame.asImageBitmap(), null,
-                            Modifier.weight(1f).fillMaxHeight(), contentScale = ContentScale.Crop) }
-                    }
-                    if (editing) {
-                        RangeSlider(range, { range = it }, valueRange = 0f..duration.toFloat())
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("${chatMediaDuration(range.start.toLong())} – ${chatMediaDuration(range.endInclusive.toLong())}", Modifier.weight(1f))
-                            TextButton(::applyEdit, enabled = !busy && range.endInclusive - range.start >= 500) { Text("Apply trim") }
-                        }
-                    }
-                }
-                LazyRow(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                if (!expandedPreview) {
+                HorizontalDivider(color = Color.White.copy(alpha = .07f))
+                Row(Modifier.fillMaxWidth().padding(top = 9.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                LazyRow(Modifier.widthIn(max = 96.dp), contentPadding = PaddingValues(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     itemsIndexed(items) { position, uri ->
                         val shape = RoundedCornerShape(10.dp)
                         val selected = current == uri
-                        Box(Modifier.size(49.dp).clip(shape).background(Color(0xff25282a))
+                        Box(Modifier.size(44.dp).clip(shape).background(Color(0xff25282a))
                             .then(if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape) else Modifier)
                             .clickable(enabled = !busy) { index = position; editing = false }, contentAlignment = Alignment.Center) {
-                            if (context.contentResolver.getType(uri)?.startsWith("image/") == true)
+                            if (remember(uri) { context.contentResolver.getType(uri)?.startsWith("image/") == true })
                                 AsyncImage(uri, "Attachment ${position + 1}", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                             else if (selected && poster != null) androidx.compose.foundation.Image(poster!!.asImageBitmap(),
                                 "Selected video", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                             else Icon(painterResource(R.drawable.ic_camera), "Video ${position + 1}", Modifier.size(19.dp))
                         }
                     }
-                    item { DraftTool("Add media", enabled = !busy, action = add) { Icon(Icons.Outlined.Add, null) } }
+                }
+                DraftTool("Add media", enabled = !busy, action = add) { Icon(Icons.Outlined.Add, null, Modifier.size(21.dp)) }
+                OutlinedTextField(caption, { changeCaption(it.take(2000)) }, Modifier.weight(1f),
+                    placeholder = { Text("Add a caption…", style = MaterialTheme.typography.bodyMedium) },
+                    textStyle = MaterialTheme.typography.bodyMedium, shape = CircleShape, maxLines = 2, enabled = !busy,
+                    colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, unfocusedTextColor = Color.White,
+                        unfocusedBorderColor = Color.White.copy(alpha = .25f), focusedBorderColor = MaterialTheme.colorScheme.primary))
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 (sendError ?: error)?.let { Text(it, Modifier.padding(horizontal = 14.dp), color = MaterialTheme.colorScheme.error) }
-                OutlinedTextField(caption, { changeCaption(it.take(2000)) }, Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                    placeholder = { Text("Add a caption") }, shape = RoundedCornerShape(24.dp), maxLines = 3, enabled = !busy)
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    val details = listOfNotNull(duration.takeIf { it > 0 }?.let(::chatMediaDuration),
-                        fileSize?.let { Formatter.formatShortFileSize(context, it) })
-                    Text(details.joinToString(" · "), Modifier.weight(1f), color = Color(0xffbec3c5),
-                        style = MaterialTheme.typography.labelMedium)
+                    val selectedDuration = if (editing && video) range.duration else duration
+                    val details = listOfNotNull(selectedDuration.takeIf { it > 0 }?.let(::draftTrimTime),
+                        fileSize?.let { bytes ->
+                            if (editing && changedRange && duration > 0) "≈" + Formatter.formatShortFileSize(context,
+                                estimateTrimBytes(bytes, duration, range, timeline.byteBuckets, timeline.bucketMillis))
+                            else Formatter.formatShortFileSize(context, bytes)
+                        })
+                    Column(Modifier.weight(1f)) {
+                        Text(details.joinToString(" · "), color = Color(0xffbec3c5), style = MaterialTheme.typography.labelMedium)
+                        if (editing && changedRange) Text("Estimated size · apply trim", color = Color(0xffbec3c5), style = MaterialTheme.typography.labelSmall)
+                    }
                     DraftTool("Remove attachment", enabled = !busy, action = { if (items.size == 1) close() else remove(current) }) {
                         Icon(Icons.Outlined.Delete, null)
                     }
-                    Button(send, enabled = !busy) {
+                    Button(send, enabled = !busy && !(editing && changedRange), shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
                         Icon(Icons.AutoMirrored.Outlined.Send, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(if (submitting) "Preparing…" else "Send")
                     }
                 }
+                }
             }
+        }
         }
     }
 }
 
 @Composable
-private fun DraftTool(label: String, enabled: Boolean, action: () -> Unit, icon: @Composable () -> Unit) {
-    IconButton(action, Modifier.size(44.dp).background(Color(0xff25282a), CircleShape)
-        .semantics { contentDescription = label }, enabled = enabled, content = icon)
+private fun DraftTool(label: String, enabled: Boolean, action: () -> Unit, selected: Boolean = false, icon: @Composable () -> Unit) {
+    val accent = MaterialTheme.colorScheme.primary
+    val haptic = LocalHapticFeedback.current
+    IconButton({ haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); action() }, Modifier.size(42.dp).background(if (selected) accent.copy(alpha = .14f) else Color(0xff25282a), CircleShape)
+        .then(if (selected) Modifier.border(1.dp, accent.copy(alpha = .7f), CircleShape) else Modifier)
+        .semantics { contentDescription = label }, enabled = enabled,
+        colors = IconButtonDefaults.iconButtonColors(contentColor = if (selected) accent else Color.White), content = icon)
+}
+
+private data class DraftMediaInfo(val duration: Long = 0, val poster: Bitmap? = null, val size: Long? = null)
+private data class DraftTimelineInfo(val frames: List<Bitmap> = emptyList(), val keyframes: List<Long> = emptyList(),
+    val byteBuckets: LongArray = longArrayOf(), val bucketMillis: Long = 0L)
+
+private fun readDraftMediaInfo(context: Context, uri: Uri, video: Boolean): DraftMediaInfo {
+    val resolver = context.contentResolver
+    val size = runCatching {
+        resolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)
+            ?.use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0).takeIf { bytes -> bytes >= 0 } else null }
+    }.getOrNull() ?: runCatching { resolver.openAssetFileDescriptor(uri, "r")?.use { it.length.takeIf { bytes -> bytes >= 0 } } }.getOrNull()
+    if (!video) return DraftMediaInfo(size = size)
+    return runCatching {
+        MediaMetadataRetriever().use { retriever ->
+            retriever.setDataSource(context, uri)
+            val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+            val poster = runCatching { retriever.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 640, 640) }.getOrNull()
+            DraftMediaInfo(duration, poster, size)
+        }
+    }.getOrDefault(DraftMediaInfo(size = size))
+}
+
+private suspend fun readDraftTimeline(context: Context, uri: Uri, duration: Long): DraftTimelineInfo {
+    val jobContext = currentCoroutineContext()
+    val frames = runCatching { MediaMetadataRetriever().use { retriever ->
+        retriever.setDataSource(context, uri)
+        (0..7).mapNotNull { index ->
+            jobContext.ensureActive()
+            retriever.getScaledFrameAtTime(duration * 1000 * index / 8, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 144, 96)
+        }
+    } }.getOrElse { if (it is CancellationException) throw it else emptyList() }
+    val bucketMillis = maxOf(100L, (duration + 4095L) / 4096L)
+    val byteBuckets = LongArray(((duration + bucketMillis - 1) / bucketMillis).toInt().coerceIn(1, 4096))
+    var scanned = false
+    val keyframes = runCatching {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(context, uri, null)
+            val videoTrack = (0 until extractor.trackCount).lastOrNull {
+                extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+            } ?: return@runCatching emptyList<Long>()
+            for (track in 0 until extractor.trackCount) {
+                val mime = extractor.getTrackFormat(track).getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/") || mime.startsWith("audio/")) extractor.selectTrack(track)
+            }
+            buildList {
+                while (extractor.sampleTrackIndex >= 0) {
+                    jobContext.ensureActive()
+                    val time = (extractor.sampleTime / 1000).coerceAtLeast(0)
+                    val index = (time / bucketMillis).coerceIn(0L, byteBuckets.lastIndex.toLong()).toInt()
+                    byteBuckets[index] += extractor.sampleSize.coerceAtLeast(0L)
+                    if (extractor.sampleTrackIndex == videoTrack && extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0)
+                        add(((extractor.sampleTime + 999) / 1000).coerceAtLeast(0))
+                    extractor.advance()
+                }
+            }.distinct().sorted().also { scanned = true }
+        } finally { extractor.release() }
+    }.getOrElse { if (it is CancellationException) throw it else emptyList() }
+    return DraftTimelineInfo(frames, keyframes, byteBuckets.takeIf { scanned && it.sum() > 0 } ?: longArrayOf(), bucketMillis)
 }
 
 private fun trimChatVideo(context: Context, input: Uri, output: File, start: Long, end: Long) {
