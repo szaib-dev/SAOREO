@@ -285,13 +285,10 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
                     error = null
                     try {
                         val file = local?.takeIf(File::isFile) ?: pairing.openAttachment(message).also { local = it }
-                        opening = false
                         play(file)
                     } catch (cancel: CancellationException) { throw cancel }
-                    catch (failure: Exception) {
-                        opening = false
-                        error = attachmentFailure(failure)
-                    }
+                    catch (failure: Exception) { error = attachmentFailure(failure) }
+                    finally { opening = false }
                 }
             }, modifier = if (compact) Modifier.size(36.dp) else Modifier, enabled = !opening && interactive) {
                 val glyph = painterResource(if (playing) R.drawable.ic_media_pause else R.drawable.ic_media_play)
@@ -337,8 +334,7 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
             }
         }
     }
-    if (opening && item.voice) LinearProgressIndicator(if (compact) Modifier.width(180.dp) else Modifier.fillMaxWidth())
-    if (interactive) ChatRetryUploads(pairing, listOf(message))
+    ChatThumbnailTransferFooter(pairing, listOf(message), interactive, Modifier.widthIn(max = 180.dp))
     error?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
 }
 

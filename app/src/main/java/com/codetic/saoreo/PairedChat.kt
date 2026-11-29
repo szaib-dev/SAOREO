@@ -128,6 +128,8 @@ internal class PairedChat(private val context: Context, private val databaseName
     }
     private val lock = Mutex()
     private val preparationSlots = Semaphore(2)
+    private val downloads = ChatDownloads(kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO))
+    val downloadStates get() = downloads.states
     private val preparing = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val mutable = MutableStateFlow(emptyList<PairedMessage>())
     val messages = mutable.asStateFlow()
@@ -143,6 +145,7 @@ internal class PairedChat(private val context: Context, private val databaseName
     suspend fun activate(peer: ChatPeer?) = onDatabase {
         if (peer != active) {
             ChatThumbnailCache.clear()
+            downloads.retainConversation(peer?.conversation)
             limit = 80
             callLimit = 80
         }
@@ -643,14 +646,39 @@ internal class PairedChat(private val context: Context, private val databaseName
     val pausedDownloads get() = attachments.pausedDownloads
 
     fun setDownloadPaused(peer: ChatPeer, message: PairedMessage, paused: Boolean) {
-        if (!message.outgoing) message.attachment?.let { attachments.setDownloadPaused(peer, it.id, paused) }
+        if (!message.outgoing) message.attachment?.let {
+            attachments.setDownloadPaused(peer, it.id, paused)
+            if (paused) downloads.cancel("${peer.conversation}:${it.id}")
+        }
     }
 
     fun cachedAttachment(peer: ChatPeer, message: PairedMessage): File? = message.attachment?.let {
         attachments.cached(peer, if (message.outgoing) peer.self else peer.partner, it).takeIf(File::isFile)
     }
 
-    suspend fun openAttachment(peer: ChatPeer, message: PairedMessage, preview: Boolean = false, transfer: suspend (AttachmentRequest) -> String): File {
+    fun startDownload(peer: ChatPeer, message: PairedMessage, transfer: suspend (AttachmentRequest) -> String): kotlinx.coroutines.Deferred<File> {
+        val item = requireNotNull(message.attachment)
+        return downloads.start("${peer.conversation}:${item.id}") {
+            suspend fun download(attempt: Int): File {
+                return try {
+                    openAttachmentFile(peer, message, false, transfer)
+                } catch (failure: ChatHttpError) {
+                    if (failure.code != 404 || attempt == 4) throw failure
+                    kotlinx.coroutines.delay(1500L shl attempt)
+                    download(attempt + 1)
+                }
+            }
+            download(0)
+        }
+    }
+
+    suspend fun openAttachment(peer: ChatPeer, message: PairedMessage, preview: Boolean = false,
+        transfer: suspend (AttachmentRequest) -> String): File =
+        if (message.outgoing || preview) openAttachmentFile(peer, message, preview, transfer)
+        else startDownload(peer, message, transfer).await()
+
+    private suspend fun openAttachmentFile(peer: ChatPeer, message: PairedMessage, preview: Boolean,
+        transfer: suspend (AttachmentRequest) -> String): File {
         val item = requireNotNull(message.attachment)
         if (item.hash == "0".repeat(64)) throw java.io.IOException("Attachment is still preparing")
         check(onDatabase { peer == active })

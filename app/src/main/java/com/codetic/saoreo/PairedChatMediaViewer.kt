@@ -142,38 +142,13 @@ internal fun ChatGroupedMediaViewer(pairing: TogetherPairing, group: List<Paired
                     val preview = remember(item) { item.previewBitmap() }
                     val aspect = item.preview?.let { it.width.toFloat() / it.height }
                         ?: preview?.let { it.width.toFloat() / it.height } ?: 1f
-                    var downloadRequested by remember(item.id) { mutableStateOf(false) }
-                    var downloadFailed by remember(item.id) { mutableStateOf(false) }
-                    val pausedDownloads by pairing.chat.pausedDownloads.collectAsState()
-                    val paused = "${pairing.conversationId}:${item.id}" in pausedDownloads
-                    val transferStats by pairing.chat.transferProgress.collectAsState()
-                    val complete = pairing.cachedAttachment(entry) != null
-                    LaunchedEffect(item.id, downloadRequested, paused, downloadFailed) {
-                        if (downloadRequested && !paused && !downloadFailed && !complete) {
-                            try { pairing.openAttachment(entry) }
-                            catch (cancel: CancellationException) { throw cancel }
-                            catch (_: AttachmentDownloadPaused) { }
-                            catch (_: Exception) { downloadFailed = true }
-                        }
-                    }
                     Box(Modifier.fillMaxWidth().aspectRatio(aspect.coerceIn(.4f, 3f)).clickable { opened = entry },
                         contentAlignment = Alignment.Center) {
                         ChatTilePreview(pairing, entry, Modifier.fillMaxSize(), scale = ContentScale.Fit)
                         if (item.mime.startsWith("video/")) Icon(painterResource(R.drawable.ic_media_play), "Play video",
                             Modifier.size(36.dp), Color.White)
                         ChatThumbnailTransferFooter(pairing, listOf(entry), true,
-                            Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(8.dp),
-                            cancelDownload = if (!entry.outgoing && (downloadRequested || item.id in transferStats))
-                                ({ pairing.setDownloadPaused(entry, true) }) else null,
-                            retryDownload = {
-                                pairing.setDownloadPaused(entry, false)
-                                downloadFailed = false
-                                downloadRequested = true
-                            },
-                            downloadPaused = (paused || downloadFailed) && !complete)
-                        if (!entry.outgoing && !complete && !paused && !downloadFailed && item.id !in transferStats && !downloadRequested) {
-                            TextButton({ downloadRequested = true }, Modifier.align(Alignment.TopEnd)) { Text("Download") }
-                        }
+                            Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(8.dp))
                     }
                 }
             }
@@ -193,33 +168,22 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
         DateTimeFormatter.ofPattern("MMMM d, h:mm a", java.util.Locale.getDefault())
             .withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(activeMessage.time))
     }
-    var file by remember(item.id) { mutableStateOf(pairing.cachedAttachment(activeMessage)?.takeIf(File::isFile)) }
-    var error by remember(item.id) { mutableStateOf<String?>(null) }
-    var attempt by remember(item.id) { mutableIntStateOf(0) }
+    val downloadStates by pairing.chat.downloadStates.collectAsState()
+    val downloadState = downloadStates["${pairing.conversationId}:${item.id}"]
+    val cached = remember(item.id, item.hash, downloadState) { pairing.cachedAttachment(activeMessage) }
+    var outgoingFile by remember(item.id, item.hash) { mutableStateOf<File?>(null) }
+    val file = outgoingFile ?: cached
     var controls by remember(item.id) { mutableStateOf(true) }
     var playing by remember(item.id) { mutableStateOf(false) }
     var interaction by remember(item.id) { mutableIntStateOf(0) }
     fun showControls() { controls = true; interaction++ }
     fun toggleControls() { if (controls) controls = false else showControls() }
-    LaunchedEffect(item.id, item.hash, attempt, active, activeMessage.remoteTransferState) {
-        if (!activeMessage.outgoing && activeMessage.remoteTransferState in setOf("cancelled", "failed") && file == null) {
-            error = "Sender paused this transfer"
-        } else if (active && file == null && item.hash != "0".repeat(64)) {
-            var wait = 1500L
-            while (file == null) try {
-                error = null
-                file = pairing.openAttachment(activeMessage)
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (failure: ChatHttpError) {
-                if (!activeMessage.outgoing && failure.code == 404) {
-                    delay(wait)
-                    wait = (wait * 2).coerceAtMost(10_000)
-                } else { error = attachmentFailure(failure); break }
-            } catch (failure: Exception) {
-                error = attachmentFailure(failure)
-                break
-            }
+    LaunchedEffect(item.id, item.hash, active, activeMessage.remoteTransferState) {
+        if (active && file == null && item.hash != "0".repeat(64)) {
+            if (!activeMessage.outgoing) pairing.downloadAttachment(activeMessage)
+            else try { outgoingFile = pairing.openAttachment(activeMessage) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: java.io.IOException) { }
         }
     }
     LaunchedEffect(file, active) { if (active) file?.let(onLoaded) }
@@ -309,14 +273,9 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
             else if (thumbnail != null) androidx.compose.foundation.Image(thumbnail.asImageBitmap(), if (video) "Video" else "Photo",
                 Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
             if (source == null && active && !scrolling) {
-                if (error == null) ChatTransferStatus(pairing, item, fallback = true)
-                else Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(error.orEmpty(), color = Color.White)
-                    TextButton({
-                        pairing.setDownloadPaused(activeMessage, false)
-                        attempt++
-                    }) { Text("Retry") }
-                }
+                ChatThumbnailTransferFooter(pairing, listOf(activeMessage), true,
+                    Modifier.align(Alignment.BottomCenter).navigationBarsPadding().widthIn(max = 240.dp)
+                        .fillMaxWidth().padding(horizontal = 12.dp, vertical = 16.dp))
             }
             if (active && !scrolling && (controls || source == null)) Row(Modifier.align(Alignment.TopCenter).fillMaxWidth()
                 .background(Color.Black.copy(alpha = .72f)).statusBarsPadding(),

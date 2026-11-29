@@ -2,7 +2,6 @@ package com.codetic.saoreo
 
 import android.media.AudioDeviceInfo
 import androidx.annotation.DrawableRes
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -22,7 +21,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -30,10 +28,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 
-private val PanelInk = Color(0xFF161720)
-private val PanelText = Color(0xFFF4F1FF)
-private val PanelMuted = Color(0xFFCFCBDD)
-private val PanelEdge = Color(0x38DAD4F2)
+private val PanelText: Color
+    @Composable get() = MaterialTheme.colorScheme.onSurface
+private val PanelMuted: Color
+    @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant
+private val PanelEdge: Color
+    @Composable get() = MaterialTheme.colorScheme.outlineVariant
 internal val LocalCallPanelAccent = compositionLocalOf { Color(0xFFCFBAFF) }
 private val PanelAccent: Color
     @Composable get() = LocalCallPanelAccent.current
@@ -50,54 +50,35 @@ internal fun TogetherCallOptionsPanel(
     shareScreen: () -> Unit,
     toggleTorch: () -> Unit,
     toggleRemote: () -> Unit,
-    hideControls: () -> Unit,
     modifier: Modifier = Modifier,
     audioOnly: Boolean = false,
-    openMessage: (() -> Unit)? = null,
-    showDiagnostics: (() -> Unit)? = null,
 ) {
     CallPanel(modifier) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OptionTile("Audio input", R.drawable.ic_mic, Modifier.weight(1f),
-                calling.active, accent = true, onClick = showAudio)
-            OptionTile("Audio output", R.drawable.ic_speaker, Modifier.weight(1f),
+            OptionTile("Audio", R.drawable.ic_call_audio_devices, Modifier.weight(1f),
                 calling.active, onClick = showAudio)
             OptionTile("Stream", R.drawable.ic_call_stream, Modifier.weight(1f),
                 calling.active, onClick = openStream)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OptionTile(if (calling.sharing) "Stop sharing" else "Share screen", R.drawable.ic_call_share_screen,
                 Modifier.weight(1f), calling.active, accent = calling.sharing, onClick = shareScreen)
-            OptionTile(if (calling.remoteMuted) "Unmute partner" else "Mute partner", R.drawable.ic_mic_off,
-                Modifier.weight(1f), calling.active, checked = calling.remoteMuted, onClick = toggleRemote)
-            OptionTile("Message", R.drawable.ic_chat, Modifier.weight(1f),
-                openMessage != null, onClick = { openMessage?.invoke() })
-        }
-        if (!audioOnly) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OptionTile("Hide self view", R.drawable.ic_call_hide_preview, Modifier.weight(1f),
-                hasSelfVideo, checked = previewHidden, onClick = togglePreview)
-            OptionTile("Flashlight", R.drawable.ic_call_torch, Modifier.weight(1f),
-                calling.active && calling.hasTorch, checked = calling.torch, onClick = toggleTorch)
-            OptionTile("Video quality", R.drawable.ic_camera, Modifier.weight(1f), calling.active, onClick = showVideo)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OptionTile("Diagnostics", R.drawable.ic_call_options, Modifier.weight(1f),
-                showDiagnostics != null, onClick = { showDiagnostics?.invoke() })
-            OptionTile("Hide controls", R.drawable.ic_call_hide_preview, Modifier.weight(1f), true, onClick = hideControls)
-            Spacer(Modifier.weight(1f))
+            OptionTile(if (calling.remoteMuted) "Unmute partner" else "Mute partner", R.drawable.ic_mic_off,
+                Modifier.weight(1f), calling.active, checked = calling.remoteMuted, onClick = toggleRemote)
+            if (!audioOnly) {
+                OptionTile(if (previewHidden) "Show self-view" else "Hide self-view", R.drawable.ic_call_hide_preview,
+                    Modifier.weight(1f), hasSelfVideo, checked = previewHidden, onClick = togglePreview)
+                OptionTile("Flashlight", R.drawable.ic_call_torch, Modifier.weight(1f),
+                    calling.active && calling.hasTorch, checked = calling.torch, onClick = toggleTorch)
+            } else {
+                OptionTile("Video quality", R.drawable.ic_camera, Modifier.weight(1f), calling.active, onClick = showVideo)
+                Spacer(Modifier.weight(1f))
+            }
         }
-    }
-}
-
-@Composable
-internal fun TogetherCallDiagnosticsPanel(call: TogetherCall, close: () -> Unit, modifier: Modifier = Modifier) {
-    val diagnostics by call.videoDiagnostics.collectAsState()
-    CallPanel(modifier) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Call diagnostics", Modifier.weight(1f), color = PanelText)
-            IconButton(close) { Icon(Icons.Outlined.Close, "Back", tint = PanelText) }
+        if (!audioOnly) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OptionTile("Video quality", R.drawable.ic_camera, Modifier.weight(1f), calling.active, onClick = showVideo)
+            Spacer(Modifier.weight(2f))
         }
-        Text(diagnostics ?: "Waiting for media statistics", color = PanelMuted, style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -152,7 +133,7 @@ internal fun TogetherCallAudioPanel(
     CallPanel(modifier) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Surface(shape = RoundedCornerShape(12.dp), color = Color(0xFF292A37)) {
+            Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                 Icon(painterResource(R.drawable.ic_call_audio_devices), null,
                     Modifier.padding(10.dp).size(23.dp), tint = PanelAccent)
             }
@@ -172,16 +153,8 @@ internal fun TogetherCallAudioPanel(
 
 @Composable
 private fun CallPanel(modifier: Modifier, content: @Composable ColumnScope.() -> Unit) {
-    val shape = RoundedCornerShape(28.dp)
-    Surface(modifier, shape = shape, color = PanelInk, border = BorderStroke(1.dp, PanelEdge)) {
-        Column(Modifier.background(Brush.verticalGradient(listOf(Color(0xFF252632), PanelInk)))
-            .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(9.dp), content = {
-                Box(Modifier.align(Alignment.CenterHorizontally).size(width = 30.dp, height = 4.dp)
-                    .clip(CircleShape).background(PanelMuted.copy(alpha = .75f)))
-                content()
-            })
-    }
+    Column(modifier.verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
 }
 
 @Composable
@@ -192,8 +165,8 @@ private fun OptionTile(
     val shape = RoundedCornerShape(17.dp)
     val action = if (checked == null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick)
         else Modifier.toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = { onClick() })
-    Surface(modifier.height(76.dp).clip(shape).then(action), shape = shape,
-        color = if (accent || checked == true) PanelAccent.copy(alpha = .20f) else Color(0xFF242530)) {
+    Surface(modifier.height(64.dp).clip(shape).then(action), shape = shape,
+        color = if (accent || checked == true) PanelAccent.copy(alpha = .20f) else MaterialTheme.colorScheme.surfaceContainerHigh) {
         Column(Modifier.fillMaxSize().padding(horizontal = 5.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(painterResource(icon), null, Modifier.size(25.dp),
@@ -250,10 +223,9 @@ private fun AudioRouteGrid(
             row.forEach { route ->
                 val selected = route.available && route.device?.id == selectedId
                 val shape = RoundedCornerShape(14.dp)
-                Surface(Modifier.weight(1f).height(74.dp).clip(shape).selectable(
+                Surface(Modifier.weight(1f).height(58.dp).clip(shape).selectable(
                     selected, enabled = route.available, role = Role.RadioButton, onClick = { select(route.device) }),
-                    shape = shape, color = if (selected) Color(0xFF393847) else Color(0xFF252631),
-                    border = BorderStroke(1.dp, if (selected) PanelAccent.copy(alpha = .65f) else PanelEdge)) {
+                    shape = shape, color = if (selected) PanelAccent.copy(alpha = .20f) else MaterialTheme.colorScheme.surfaceContainerHigh) {
                     Box(Modifier.fillMaxSize()) {
                         Column(Modifier.fillMaxSize().padding(horizontal = 3.dp, vertical = 4.dp),
                             verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -265,7 +237,7 @@ private fun AudioRouteGrid(
                         }
                         if (selected) Box(Modifier.align(Alignment.TopEnd).padding(4.dp).size(15.dp)
                             .clip(CircleShape).background(PanelAccent), contentAlignment = Alignment.Center) {
-                            Icon(Icons.Outlined.Check, null, Modifier.size(11.dp), tint = PanelInk)
+                            Icon(Icons.Outlined.Check, null, Modifier.size(11.dp), tint = Color(0xFF181818))
                         }
                     }
                 }

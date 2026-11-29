@@ -35,7 +35,7 @@ import java.util.Locale
 private val CallAccent = Color(0xFFC2B1FF)
 private val CallGlass = Color(0xBA211E2A)
 private val CallGlassBorder = Color(0x35E4DCFA)
-private enum class CallPanelContent { OPTIONS, AUDIO, VIDEO, DIAGNOSTICS }
+private enum class CallPanelContent { OPTIONS, AUDIO, VIDEO }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -123,6 +123,7 @@ internal fun TogetherCallView(
                 if (localMain) calling.localVideo else calling.remoteVideo,
                 if (localMain) localVideoOn else peerVideoOn, call, localMain && !calling.sharing,
                 Modifier.fillMaxSize(), rounded = false, showLabel = false, overlay = false, clipVideo = true,
+                fill = !chatOpen && if (localMain) !calling.sharing else !calling.remoteSharing,
                 onFrameRendered = if (localMain) null else onRemoteFrame,
             )
             if (calling.remoteBackground) Text("$peerName is using other apps",
@@ -180,7 +181,6 @@ internal fun TogetherCallView(
                     }
                 }
                 val safeSides = if (chatOpen) WindowInsetsSides.Horizontal else WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
-                val panelHeight = (maxHeight - 94.dp).coerceAtLeast(64.dp)
                 Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().zIndex(3f)
                     .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .88f))))
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(safeSides))
@@ -232,7 +232,7 @@ internal fun TogetherCallView(
         }
     }
     if (panel != null) ModalBottomSheet(onDismissRequest = { panel = null },
-        containerColor = Color(0xff202229), contentColor = Color.White) {
+        containerColor = MaterialTheme.colorScheme.surfaceContainer, contentColor = MaterialTheme.colorScheme.onSurface) {
         val panelModifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).heightIn(max = 560.dp)
         CompositionLocalProvider(LocalCallPanelAccent provides MaterialTheme.colorScheme.primary) {
             when (panel) {
@@ -244,14 +244,11 @@ internal fun TogetherCallView(
                     shareScreen = { panel = null; toggleScreenShare() },
                     toggleTorch = { call.torch(!calling.torch) },
                     toggleRemote = { call.muteRemote(!calling.remoteMuted) },
-                    hideControls = ::toggleControls, modifier = panelModifier,
+                    modifier = panelModifier,
                     audioOnly = standaloneKind == PairKind.AUDIO && !calling.videoUpgraded && !calling.sharing && !calling.remoteSharing,
-                    openMessage = { panel = null; if (!chatOpen) toggleChat() },
-                    showDiagnostics = { panel = CallPanelContent.DIAGNOSTICS },
                 )
                 CallPanelContent.AUDIO -> TogetherCallAudioPanel(calling, call, { panel = CallPanelContent.OPTIONS }, panelModifier)
                 CallPanelContent.VIDEO -> TogetherCallVideoPanel(calling, call, { panel = CallPanelContent.OPTIONS }, panelModifier)
-                CallPanelContent.DIAGNOSTICS -> TogetherCallDiagnosticsPanel(call, { panel = CallPanelContent.OPTIONS }, panelModifier)
                 null -> Unit
             }
         }

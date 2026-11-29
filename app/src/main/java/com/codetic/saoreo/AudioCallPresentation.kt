@@ -163,7 +163,6 @@ internal fun PremiumConnectedAudio(calling: TogetherCallState, call: TogetherCal
     partner: String, photo: File?, revision: Int, endCall: () -> Unit, toggleChat: () -> Unit,
     openStream: () -> Unit, shareScreen: () -> Unit, notice: String?, chatPreviews: List<TogetherChat>) {
     var panel by remember { mutableStateOf<String?>(null) }
-    var controlsHidden by remember { mutableStateOf(false) }
     val speaker = calling.output == "Speaker"
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     DisposableEffect(call, lifecycle, calling.active) {
@@ -184,8 +183,7 @@ internal fun PremiumConnectedAudio(calling: TogetherCallState, call: TogetherCal
             AudioWaveform(call)
             if (calling.retryAvailable) TextButton(call::retryConnection) { Text("Retry connection") }
             Spacer(Modifier.weight(1f))
-            if (controlsHidden) TextButton({ controlsHidden = false }) { Text("Show controls", color = audioAccent()) }
-            else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 PremiumCallButton("Speaker", R.drawable.ic_speaker, {
                     val type = if (speaker) android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE else android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
                     call.output(call.devices().firstOrNull { it.type == type })
@@ -194,6 +192,7 @@ internal fun PremiumConnectedAudio(calling: TogetherCallState, call: TogetherCal
                     { call.microphone(!calling.mic) }, selected = !calling.mic, enabled = calling.active)
                 PremiumCallButton("Video", R.drawable.ic_camera, call::requestVideoUpgrade,
                     selected = calling.videoUpgrade != null, enabled = calling.active && calling.connection == "Connected" && calling.videoUpgrade == null)
+                PremiumCallButton("Chat", R.drawable.ic_chat, toggleChat)
                 PremiumCallButton("More", R.drawable.ic_audio_call_more, { panel = "options" })
             }
             Spacer(Modifier.height(28.dp))
@@ -203,22 +202,18 @@ internal fun PremiumConnectedAudio(calling: TogetherCallState, call: TogetherCal
         TogetherChatPreviewStack(chatPreviews, Modifier.align(Alignment.TopCenter).safeDrawingPadding()
             .padding(top = 66.dp, start = 16.dp, end = 16.dp))
     }
-    if (panel != null) ModalBottomSheet(onDismissRequest = { panel = null }, containerColor = Color(0xff202229), contentColor = Color.White) {
+    if (panel != null) ModalBottomSheet(onDismissRequest = { panel = null }, containerColor = MaterialTheme.colorScheme.surfaceContainer, contentColor = MaterialTheme.colorScheme.onSurface) {
         CompositionLocalProvider(LocalCallPanelAccent provides audioAccent()) {
-        Column(Modifier.fillMaxWidth().padding(12.dp)) {
             when (panel) {
                 "audio" -> TogetherCallAudioPanel(calling, call, { panel = "options" })
                 "video" -> TogetherCallVideoPanel(calling, call, { panel = "options" })
-                "diagnostics" -> TogetherCallDiagnosticsPanel(call, { panel = "options" })
                 else -> {
                     TogetherCallOptionsPanel(calling, false, calling.camera || calling.sharing, {},
                         showAudio = { panel = "audio" }, showVideo = { panel = "video" }, openStream = { panel = null; openStream() },
                         shareScreen = { panel = null; shareScreen() }, toggleTorch = { call.torch(!calling.torch) },
-                        toggleRemote = { call.muteRemote(!calling.remoteMuted) }, hideControls = { panel = null; controlsHidden = true },
-                        audioOnly = true, openMessage = { panel = null; toggleChat() }, showDiagnostics = { panel = "diagnostics" })
+                        toggleRemote = { call.muteRemote(!calling.remoteMuted) }, audioOnly = true)
                 }
             }
-        }
         }
     }
 }

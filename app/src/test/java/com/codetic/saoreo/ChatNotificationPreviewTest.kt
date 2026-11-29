@@ -21,15 +21,15 @@ class ChatNotificationPreviewTest {
 
     @Test fun authenticatedMediaGroupsUpdateSilentlyAndDeduplicateAttachments() {
         val first = message(1, "private.jpg", NotificationMedia.Photo, "bulk")
-        assertEquals("🖼️ Photo", chatNotificationSnapshot(listOf(first), 1, 0, 0).lines.single().text)
+        assertEquals("Photo", chatNotificationSnapshot(listOf(first), 1, 0, 0).lines.single().text)
         val second = message(2, "private2.jpg", NotificationMedia.Photo, "bulk", known = true)
         val third = message(3, "private.mp4", NotificationMedia.Video, "bulk", known = true)
         val mixed = chatNotificationSnapshot(listOf(first, second, third, third), 3, 0, 1)
-        assertEquals("🖼️ 2 Photos  ·  🎥 1 Video", mixed.lines.single().text)
+        assertEquals("2 Photos  ·  1 Video", mixed.lines.single().text)
         assertFalse(mixed.alert)
         val voice = message(4, "recording.m4a", NotificationMedia.Voice)
         val updated = chatNotificationSnapshot(listOf(first, second, third, voice), 4, 0, 3)
-        assertEquals("🎙️ Voice message", updated.lines.last().text)
+        assertEquals("Voice message", updated.lines.last().text)
         assertTrue(updated.alert)
     }
 

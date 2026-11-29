@@ -444,6 +444,19 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         chatPeer?.let { chat.setDownloadPaused(it, message, paused) }
     }
 
+    fun downloadAttachment(message: PairedMessage, retry: Boolean = false) {
+        val peer = chatPeer ?: return
+        val endpoint = server ?: return
+        val item = message.attachment ?: return
+        val key = "${peer.conversation}:${item.id}"
+        if (message.outgoing || cachedAttachment(message) != null ||
+            message.remoteTransferState in setOf("cancelled", "failed")) return
+        if (retry) chat.setDownloadPaused(peer, message, false)
+        if (key in chat.pausedDownloads.value ||
+            !retry && chat.downloadStates.value[key] == ChatDownloads.State.Failed) return
+        chat.startDownload(peer, message) { request -> transferAttachment(endpoint, peer, request) }
+    }
+
     suspend fun openPreview(message: PairedMessage): java.io.File? {
         val preview = message.attachment?.preview ?: return null
         val peer = chatPeer ?: return null

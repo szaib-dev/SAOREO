@@ -642,7 +642,6 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                                 gallery = shown.filter { it.attachment?.isVisualMedia == true }, onSelect = { toggleSelection(item) }, mediaFooter = if (visual) {
                                 { ChatMessageMetadata(item, Color(0xff17171a), Color.White) }
                             } else null)
-                            item.attachment?.takeUnless { it.isVisualMedia }?.let { ChatTransferStatus(pairing, it) }
                             if (item.attachment != null && !item.attachment.voice &&
                                 item.body.isNotBlank() && item.body != item.attachment.name) {
                                 Text(item.body, Modifier.padding(horizontal = if (visual) 9.dp else 0.dp, vertical = 4.dp),

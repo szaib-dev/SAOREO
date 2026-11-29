@@ -69,28 +69,29 @@ internal fun chatDraftFile(context: Context, extension: String): Pair<File, Uri>
 }
 
 @Composable
-internal fun ChatTransferStatus(pairing: TogetherPairing, item: ChatAttachment,
-    compact: Boolean = false, fallback: Boolean = false) {
-    val stats by pairing.chat.transferProgress.collectAsStateWithLifecycle()
-    val done = stats[item.id]?.bytes
-    if (done == null && !fallback) return
-    ChatTransferBadge(item.size, done, compact)
-}
-
-@Composable
 internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<PairedMessage>,
-    interactive: Boolean, modifier: Modifier = Modifier, cancelDownload: (() -> Unit)? = null,
-    retryDownload: (() -> Unit)? = null, downloadPaused: Boolean = false, metadata: (@Composable () -> Unit)? = null) {
+    interactive: Boolean, modifier: Modifier = Modifier, metadata: (@Composable () -> Unit)? = null) {
     val stats by pairing.chat.transferProgress.collectAsStateWithLifecycle()
+    val downloads by pairing.chat.downloadStates.collectAsStateWithLifecycle()
+    val paused by pairing.chat.pausedDownloads.collectAsStateWithLifecycle()
     val attachments = items.mapNotNull { message -> message.attachment?.let { it to message } }
     val pending = attachments.filter { (_, message) -> message.outgoing && message.status in setOf(0, -2) }
     val failed = attachments.filter { (_, message) -> message.outgoing && message.status in setOf(-1, -3) }
-    val transferring = attachments.filter { (item, message) -> item.id in stats && (!message.outgoing || message.status == 0) }
-    val receiving = attachments.any { (_, message) -> !message.outgoing && pairing.cachedAttachment(message) == null }
-    val remoteStopped = receiving && attachments.any { (_, message) -> !message.outgoing && message.remoteTransferState in setOf("cancelled", "failed") }
-    val showProgress = !downloadPaused && (pending.isNotEmpty() || transferring.isNotEmpty() || receiving)
-    val showRetry = downloadPaused || !showProgress && failed.isNotEmpty()
-    if (!showProgress && !showRetry) {
+    val receiving = attachments.filter { (_, message) -> !message.outgoing && pairing.cachedAttachment(message) == null }
+    val stopped = receiving.filter { (_, message) -> message.remoteTransferState in setOf("cancelled", "failed") }
+    fun downloadKey(item: ChatAttachment) = "${pairing.conversationId}:${item.id}"
+    val available = receiving - stopped.toSet()
+    val requested = available.filter { (item, _) ->
+        downloadKey(item) !in paused && downloads[downloadKey(item)] == ChatDownloads.State.Downloading
+    }
+    val retryDownloads = available.filter { (item, _) ->
+        downloadKey(item) in paused || downloads[downloadKey(item)] == ChatDownloads.State.Failed
+    }
+    val idle = available - requested.toSet() - retryDownloads.toSet()
+    val showProgress = pending.isNotEmpty() || requested.isNotEmpty()
+    val showRetry = !showProgress && (failed.isNotEmpty() || retryDownloads.isNotEmpty())
+    val showDownload = !showProgress && !showRetry && idle.isNotEmpty()
+    if (!showProgress && !showRetry && !showDownload && stopped.isEmpty()) {
         if (metadata != null) Box(modifier, contentAlignment = Alignment.CenterEnd) {
             Surface(shape = CircleShape, color = Color(0xb317171a), contentColor = Color.White) {
                 Box(Modifier.padding(horizontal = 7.dp, vertical = 4.dp)) { metadata() }
@@ -100,86 +101,54 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
     }
     val total = attachments.sumOf { (item, _) -> item.size }.coerceAtLeast(1)
     val done = attachments.sumOf { (item, message) ->
-        when {
-            message.outgoing && message.status > 0 -> item.size
-            !message.outgoing && pairing.cachedAttachment(message) != null -> item.size
-            else -> stats[item.id]?.bytes?.coerceIn(0, item.size) ?: 0L
-        }
+        if (message.outgoing && message.status > 0 || !message.outgoing && pairing.cachedAttachment(message) != null) item.size
+        else stats[item.id]?.bytes?.coerceIn(0, item.size) ?: 0L
     }
     val fraction = (done.toDouble() / total).coerceIn(0.0, 1.0).toFloat()
-    val speed = transferring.sumOf { (item, _) ->
-        val sample = stats.getValue(item.id)
-        val elapsed = sample.updatedAt - sample.startedAt
-        if (elapsed >= 400) (sample.bytes - sample.initialBytes).coerceAtLeast(0) * 1000.0 / elapsed else 0.0
-    }
-    val estimate = if (speed > 0) kotlin.math.ceil((total - done).coerceAtLeast(0) / speed).toLong() else null
     val themeAccent = Color(LocalPairedTheme.current.bubble)
     val accent = if (themeAccent.luminance() < .3f) lerp(themeAccent, Color.White, .4f) else themeAccent
+    val label = when {
+        showProgress -> "${(fraction * 100).toInt()}%"
+        showRetry -> "Retry"
+        showDownload -> "Download"
+        else -> "Sender paused"
+    }
     Surface(modifier, shape = RoundedCornerShape(24.dp), color = Color(0xcc17171a), contentColor = Color.White) {
         Row(Modifier.padding(horizontal = 6.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            if (showProgress || showRetry) {
-                val cancellable = interactive && (pending.isNotEmpty() || cancelDownload != null && receiving) && done < total
-                val retryable = interactive && showRetry
-                Box(Modifier.size(32.dp).clip(CircleShape).then(if (cancellable || retryable) Modifier.clickable {
-                    if (downloadPaused) retryDownload?.invoke()
-                    else if (retryable) failed.forEach { (_, message) -> pairing.retryMessage(message.id) }
-                    else {
-                        cancelDownload?.invoke()
-                        pending.forEach { (_, message) -> pairing.cancelUpload(message.id) }
+            if (showProgress || showRetry || showDownload) {
+                val action = when {
+                    showProgress -> "Cancel transfer"
+                    showRetry -> "Retry transfer"
+                    else -> "Download"
+                }
+                Box(Modifier.size(40.dp).clip(CircleShape).clickable(enabled = interactive, onClickLabel = action) {
+                    when {
+                        showProgress -> {
+                            requested.forEach { (_, message) -> pairing.setDownloadPaused(message, true) }
+                            pending.forEach { (_, message) -> pairing.cancelUpload(message.id) }
+                        }
+                        showRetry -> {
+                            retryDownloads.forEach { (_, message) -> pairing.downloadAttachment(message, retry = true) }
+                            failed.forEach { (_, message) -> pairing.retryMessage(message.id) }
+                        }
+                        else -> idle.forEach { (_, message) -> pairing.downloadAttachment(message) }
                     }
-                } else Modifier), contentAlignment = Alignment.Center) {
-                    if (showProgress) CircularProgressIndicator(progress = { fraction }, modifier = Modifier.size(28.dp),
-                        color = accent, strokeWidth = 2.5.dp, trackColor = Color.White.copy(alpha = .25f))
-                    if (showRetry) Icon(painterResource(R.drawable.ic_chat_retry), "Retry upload", Modifier.size(17.dp), Color.White)
-                    else if (cancellable) Icon(Icons.Outlined.Close, "Cancel upload", Modifier.size(17.dp), Color.White)
+                }, contentAlignment = Alignment.Center) {
+                    if (showProgress) {
+                        CircularProgressIndicator(progress = { fraction }, modifier = Modifier.size(28.dp),
+                            color = accent, strokeWidth = 2.5.dp, trackColor = Color.White.copy(alpha = .25f))
+                        Icon(Icons.Outlined.Close, action, Modifier.size(17.dp), Color.White)
+                    } else {
+                        val icon = if (showRetry) R.drawable.ic_chat_retry else R.drawable.ic_nav_downloads
+                        Icon(painterResource(icon), action, Modifier.size(18.dp), Color.White)
+                    }
                 }
-                val text = when {
-                    remoteStopped -> if (attachments.any { it.second.remoteTransferState == "failed" }) "Transfer failed" else "Cancelled"
-                    downloadPaused -> "Download paused"
-                    showRetry -> if (failed.any { it.second.status == -3 }) "Cancelled · retry" else "Retry upload"
-                    pending.any { it.second.status == -2 } -> "Preparing…"
-                    estimate != null -> "${(fraction * 100).toInt()}% (${estimate}s left)"
-                    else -> "${(fraction * 100).toInt()}%"
-                }
-                Text(text, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (metadata != null) Box(Modifier.width(1.dp).height(17.dp).background(Color.White.copy(alpha = .3f)))
             }
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (metadata != null) Box(Modifier.width(1.dp).height(17.dp).background(Color.White.copy(alpha = .3f)))
             metadata?.invoke()
-        }
-    }
-}
-
-@Composable
-internal fun ChatRetryUploads(pairing: TogetherPairing, messages: List<PairedMessage>, modifier: Modifier = Modifier) {
-    val failed = messages.filter { it.outgoing && it.status in setOf(-1, -3) }
-    if (failed.isNotEmpty()) FilledTonalButton(
-        onClick = { failed.forEach { pairing.retryMessage(it.id) } }, modifier = modifier,
-    ) {
-        Icon(painterResource(R.drawable.ic_chat_retry), null, Modifier.size(16.dp))
-        Spacer(Modifier.width(5.dp))
-        Text("Retry upload")
-    }
-}
-
-@Composable
-private fun ChatTransferBadge(size: Long, done: Long?, compact: Boolean) {
-    val context = LocalContext.current
-    val fraction = ((done ?: 0L).toFloat() / size).coerceIn(0f, 1f)
-    val accent = MaterialTheme.colorScheme.primary
-    val total = Formatter.formatShortFileSize(context, size)
-    Surface(shape = RoundedCornerShape(18.dp), color = Color(0xe017191c), contentColor = Color.White) {
-        Column(Modifier.padding(horizontal = if (compact) 7.dp else 13.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally) {
-            Box(Modifier.size(if (compact) 30.dp else 46.dp), contentAlignment = Alignment.Center) {
-                if (done == null) CircularProgressIndicator(Modifier.fillMaxSize(), color = accent, strokeWidth = 3.dp)
-                else CircularProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxSize(),
-                    color = accent, strokeWidth = 3.dp, trackColor = Color.White.copy(alpha = .2f))
-                if (done != null) Text("${(fraction * 100).toInt()}%", style = MaterialTheme.typography.labelSmall)
-            }
-            if (!compact) Text(if (done == null) total else "${Formatter.formatShortFileSize(context, done)} / $total",
-                Modifier.padding(top = 5.dp), style = MaterialTheme.typography.labelSmall)
         }
     }
 }
@@ -494,7 +463,9 @@ internal fun ChatTilePreview(pairing: TogetherPairing, message: PairedMessage, m
     val item = message.attachment ?: return
     val video = item.mime.startsWith("video/")
     val transfers by pairing.chat.transferProgress.collectAsStateWithLifecycle()
-    val cached = remember(item.id, item.hash, transfers[item.id]) { pairing.cachedAttachment(message) }
+    val downloads by pairing.chat.downloadStates.collectAsStateWithLifecycle()
+    val state = downloads["${pairing.conversationId}:${item.id}"]
+    val cached = remember(item.id, item.hash, transfers[item.id], state) { pairing.cachedAttachment(message) }
     val local by produceState<File?>(null, message.id, supplied, item.hash, cached) {
         value = supplied ?: cached
         if (value == null && loadOriginal && message.outgoing && item.isVisualMedia && item.hash != "0".repeat(64)) {

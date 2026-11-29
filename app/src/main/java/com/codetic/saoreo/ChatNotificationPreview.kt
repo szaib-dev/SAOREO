@@ -1,15 +1,15 @@
 package com.codetic.saoreo
 
-internal enum class NotificationMedia(val singular: String, val plural: String, val icon: String) {
-    Photo("Photo", "Photos", "🖼️"),
-    Video("Video", "Videos", "🎥"),
-    Voice("Voice message", "Voice messages", "🎙️"),
-    Attachment("Attachment", "Attachments", "📎");
+internal enum class NotificationMedia(val singular: String, val plural: String) {
+    Photo("Photo", "Photos"),
+    Video("Video", "Videos"),
+    Voice("Voice message", "Voice messages"),
+    Attachment("Attachment", "Attachments");
 
     fun label(count: Int, mixed: Boolean) = when {
-        count > 1 -> "$icon $count $plural"
-        mixed -> "$icon 1 $singular"
-        else -> "$icon $singular"
+        count > 1 -> "$count $plural"
+        mixed -> "1 $singular"
+        else -> "$singular"
     }
 
     companion object {

@@ -166,10 +166,10 @@ internal object PairedChatNotifications {
 
         val generic = if (snapshot.unreadCount == 1) "New message" else "${snapshot.unreadCount} unread messages"
         val latestTime = snapshot.lines.last().time
-        val publicVersion = Notification.Builder(context, channel).setSmallIcon(R.drawable.ic_chat)
+        val publicVersion = Notification.Builder(context, channel).setSmallIcon(R.drawable.ic_together_notification)
             .setContentTitle("Together").setContentText("New message")
             .setWhen(latestTime).setShowWhen(true).setContentIntent(open).build()
-        val builder = NotificationCompat.Builder(context, channel).setSmallIcon(R.drawable.ic_chat)
+        val builder = NotificationCompat.Builder(context, channel).setSmallIcon(R.drawable.ic_together_notification)
             .setColor(accent).setCategory(Notification.CATEGORY_MESSAGE)
             .setSubText(if (snapshot.unreadCount > 1) "Together · ${snapshot.unreadCount} unread" else "Together")
             .setWhen(latestTime).setShowWhen(true).setNumber(snapshot.unreadCount)
@@ -188,7 +188,7 @@ internal object PairedChatNotifications {
                 .setIcon(IconCompat.createWithBitmap(avatar(context, name, accent))).build()
             for (line in snapshot.lines) style.addMessage(line.text, line.time, sender)
             builder.setStyle(style)
-            val reply = NotificationCompat.Action.Builder(R.drawable.ic_chat, "Reply", action(REPLY, mutable = true))
+            val reply = NotificationCompat.Action.Builder(R.drawable.ic_notification_reply, "Reply", action(REPLY, mutable = true))
                 .setAuthenticationRequired(true).setAllowGeneratedReplies(false)
                 .setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY)
                 .addRemoteInput(RemoteInput.Builder(REPLY_TEXT).setLabel("Reply").build()).build()
@@ -199,7 +199,7 @@ internal object PairedChatNotifications {
         if (!locked) builder.addAction(NotificationCompat.Action.Builder(R.drawable.ic_chat_ticks, "Mark as read", action(READ))
             .setAuthenticationRequired(true)
             .setSemanticAction(Notification.Action.SEMANTIC_ACTION_MARK_AS_READ).build())
-        builder.addAction(NotificationCompat.Action.Builder(0, "Dismiss", action(DISMISS)).build())
+        builder.addAction(NotificationCompat.Action.Builder(R.drawable.ic_notification_dismiss, "Dismiss", action(DISMISS)).build())
         manager.cancel(MESSAGE_NOTIFICATION) // Remove the untagged notification left by the previous version.
         try {
             manager.notify(peer.conversation, MESSAGE_NOTIFICATION, builder.build())

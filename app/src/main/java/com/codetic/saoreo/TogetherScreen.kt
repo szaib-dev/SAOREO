@@ -647,7 +647,10 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         }
     }
     val incomingVideoCoversCall = videoStage != IncomingVideoStage.Finished && !revealCall
-    TogetherWindow(fullscreen && !incomingVideoCoversCall, callView && !incomingVideoCoversCall) { fullMovie = false }
+    val visibleCall = callView && !incomingVideoCoversCall
+    val immersiveVideo = visibleCall && !callChat &&
+        (room.pairKind != PairKind.AUDIO || calling.videoUpgraded || calling.sharing || calling.remoteSharing)
+    TogetherWindow(fullscreen && !incomingVideoCoversCall, visibleCall, immersiveVideo) { fullMovie = false }
     val previewAllowed = IncomingVideoPreviewAccess(videoId.takeIf {
         !pipMode && videoStage != IncomingVideoStage.Finished
     }, call)
@@ -1327,7 +1330,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
 }
 
 @Composable
-private fun TogetherWindow(fullscreen: Boolean, callView: Boolean, exitFullscreen: () -> Unit) {
+private fun TogetherWindow(fullscreen: Boolean, callView: Boolean, immersiveVideo: Boolean, exitFullscreen: () -> Unit) {
     val activity = LocalActivity.current ?: return
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val exit by rememberUpdatedState(exitFullscreen)
@@ -1343,17 +1346,17 @@ private fun TogetherWindow(fullscreen: Boolean, callView: Boolean, exitFullscree
         }
         if (activity.requestedOrientation != orientation) activity.requestedOrientation = orientation
     }
-    DisposableEffect(activity, fullscreen, callView) {
+    DisposableEffect(activity, fullscreen, callView, immersiveVideo) {
         val window = activity.window
         val insets = WindowCompat.getInsetsController(window, window.decorView)
         val originalBehavior = insets.systemBarsBehavior
         val hiddenBars = when {
-            fullscreen -> WindowInsetsCompat.Type.systemBars()
+            fullscreen || immersiveVideo -> WindowInsetsCompat.Type.systemBars()
             // Keep Android Back available in the call, including on a fresh install.
             callView -> WindowInsetsCompat.Type.statusBars()
             else -> 0
         }
-        if (fullscreen) insets.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (fullscreen || immersiveVideo) insets.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         if (hiddenBars != 0) insets.hide(hiddenBars)
         onDispose {
             if (hiddenBars != 0) insets.show(hiddenBars)
