@@ -44,7 +44,7 @@ class CallControlsTest {
             compose.onNodeWithText("Video quality").performClick()
             compose.onNodeWithText("Show diagnostics").assertIsDisplayed()
             compose.onNodeWithContentDescription("Back to call settings").performClick()
-            androidx.test.espresso.Espresso.pressBack()
+            compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
             compose.mainClock.advanceTimeBy(4500)
             compose.waitForIdle()
             compose.onNodeWithContentDescription("Call options").assertDoesNotExist()

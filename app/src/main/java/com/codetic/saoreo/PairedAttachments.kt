@@ -349,7 +349,11 @@ internal class PairedAttachments(private val context: Context) {
                         throw AttachmentDownloadPaused()
                 }
                 checkpoint()
-                if (author != peer.self) report(item.id, 0)
+                val retainedParts = if (author != peer.self) {
+                    val saved = (0 until item.parts).firstOrNull { !File(dir, it.toString()).isFile } ?: item.parts
+                    report(item.id, minOf(item.size, saved.toLong() * PART_BYTES))
+                    saved
+                } else 0
                 val partial = File(viewDir, "opening")
                 val digest = MessageDigest.getInstance("SHA-256")
                 val decrypter = DirectDecrypter(key)
@@ -376,7 +380,8 @@ internal class PairedAttachments(private val context: Context) {
                                 }
                                 digest.update(bytes)
                                 output.write(bytes)
-                                if (author != peer.self) report(item.id, minOf(item.size, (part + 1L) * PART_BYTES))
+                                if (author != peer.self && part >= retainedParts)
+                                    report(item.id, minOf(item.size, (part + 1L) * PART_BYTES))
                             }
                         }
                     }
