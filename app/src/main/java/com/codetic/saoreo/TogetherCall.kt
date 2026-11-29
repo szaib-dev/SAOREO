@@ -173,9 +173,24 @@ internal class TogetherCall(private val context: Context, private val session: T
     private val journal = CallDiagnosticJournal()
     private val diagnosticPrefs = context.getSharedPreferences("saoreo_call_diagnostics", Context.MODE_PRIVATE)
     private var diagnosticStart = SystemClock.elapsedRealtime()
-    private var acceptedAt = 0L
+    private data class Acceptance(val id: String, val time: Long, val estimated: Boolean)
+    private var pendingAcceptance: Acceptance? = null
+    private var activeAcceptance: Acceptance? = null
     private var firstAudioObserved = false
-    internal fun markLocalAcceptance() { acceptedAt = SystemClock.elapsedRealtime() }
+    internal fun markLocalAcceptance(id: String) {
+        pendingAcceptance = Acceptance(id, SystemClock.elapsedRealtime(), estimated = false)
+    }
+
+    internal fun markLaunchAcceptance(launch: PairLaunch) {
+        if (pendingAcceptance?.id == launch.id) return
+        pendingAcceptance = launch.estimatedAcceptanceAt?.let { Acceptance(launch.id, it, estimated = true) }
+    }
+
+    private fun timeSinceAcceptance(observedAt: Long): String {
+        val acceptance = activeAcceptance ?: return ""
+        val origin = if (acceptance.estimated) "server_estimate" else "local"
+        return "accept_to_observed_ms=${(observedAt - acceptance.time).coerceAtLeast(0L)}; origin=$origin"
+    }
     private var lastQualityEvent = ""
     private var cameraRequested = false
     private var cameraAttempts = 0
@@ -191,10 +206,15 @@ internal class TogetherCall(private val context: Context, private val session: T
     private var lastRefresh = -30_000L
     @Volatile private var remoteFirstFrame = false
     private val remoteFrameSink = VideoSink {
-        lastRemoteFrame = SystemClock.elapsedRealtime()
+        val observedAt = SystemClock.elapsedRealtime()
+        lastRemoteFrame = observedAt
         if (!remoteFirstFrame) {
             remoteFirstFrame = true
-            main.post { if (mutable.value.active) record("FIRST_REMOTE_VIDEO_FRAME") }
+            val generation = peerGeneration
+            main.post {
+                if (mutable.value.active && generation == peerGeneration)
+                    record("FIRST_REMOTE_VIDEO_FRAME", timeSinceAcceptance(observedAt))
+            }
         }
     }
     private fun record(event: String, details: String = "") {
@@ -326,7 +346,7 @@ internal class TogetherCall(private val context: Context, private val session: T
                         ((it.members["packetsReceived"] as? Number)?.toLong() ?: 0L) > 0L
                 }) {
                     firstAudioObserved = true
-                    record("FIRST_AUDIO_RTP_OBSERVED")
+                    record("FIRST_AUDIO_RTP_OBSERVED", timeSinceAcceptance(SystemClock.elapsedRealtime()))
                 }
                 if (!negotiating && mediaConnected() && recovering) connected()
                 if (mutable.value.camera && screenTrack == null && mediaConnected()) {
@@ -459,8 +479,9 @@ internal class TogetherCall(private val context: Context, private val session: T
         journal.clear()
         lastQualityEvent = ""
         record("CALL_STARTED")
-        if (acceptedAt > 0) record("LOCAL_ACCEPT_TO_START", "ms=${diagnosticStart-acceptedAt}")
-        acceptedAt = 0L
+        activeAcceptance = pendingAcceptance?.takeIf { it.id == session.state.value.pairedCallId }
+        pendingAcceptance = null
+        activeAcceptance?.takeUnless { it.estimated }?.let { record("LOCAL_ACCEPT_TO_START", "ms=${diagnosticStart - it.time}") }
         firstAudioObserved = false
         if (session.attachTime > 0) record("ROOM_ATTACH_TO_START", "ms=${diagnosticStart-session.attachTime}")
         if (session.socketOpenTime > 0) record("ROOM_SOCKET_OPEN", "ms=${session.socketOpenTime-session.attachTime}")
@@ -1350,6 +1371,10 @@ internal class TogetherCall(private val context: Context, private val session: T
 
     fun stop() = stopCall(notifyPartner = true)
 
+    fun terminatePairedCall(id: String) {
+        if (session.state.value.pairedCallId == id) revokePairedSession()
+    }
+
     fun revokePairedSession() {
         if (session.state.value.pairKind != null) {
             stopCall(notifyPartner = false)
@@ -1368,6 +1393,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         }
         firstMediaWallTime = 0L
         firstMediaTick = 0L
+        activeAcceptance = null
         main.removeCallbacks(networkChanged)
         if (monitoringNetwork) {
             connectivity.unregisterNetworkCallback(networkCallback)

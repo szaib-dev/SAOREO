@@ -114,6 +114,9 @@ class TogetherActiveCallService : Service() {
         internal fun revokePairedCall() {
             (ownership.active ?: ownership.pending)?.call?.revokePairedSession()
         }
+        internal fun terminatePairedCall(id: String) {
+            (ownership.active ?: ownership.pending)?.call?.terminatePairedCall(id)
+        }
         private val ownership = CallServiceGate<TogetherCall>()
         private var activeService: TogetherActiveCallService? = null
         private val main = Handler(Looper.getMainLooper())

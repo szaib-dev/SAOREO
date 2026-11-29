@@ -390,7 +390,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         acceptingVideoId = ring.id
         acceptingVideoUntil = ring.until
         videoSetupDeadline = SystemClock.elapsedRealtime() + 45_000
-        call.markLocalAcceptance()
+        call.markLocalAcceptance(ring.id)
         val sent = pairing.answer(ring.id, true)
         if (!sent) acceptingVideoId = null
         return sent
@@ -408,6 +408,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         if (room.room != launch.ticket.optString("room") &&
             !(launch.kind == PairKind.VIDEO && call.keepsIncomingPreview(launch.id))) call.stop()
         session.enterPair(launch)
+        call.markLaunchAcceptance(launch)
     }
     LaunchedEffect(notificationAnswer, paired.ring?.id, paired.connected) {
         val id = notificationAnswer ?: return@LaunchedEffect
@@ -718,7 +719,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
             alertActive = { if (paired.visible) pairing.acknowledgeIncomingAlert(incoming.id) },
             message = { incomingChat = true; openConversation() }, photo = partnerPhoto, photoRevision = partnerPhotoRevision) { accepted ->
             pairing.answer(incoming.id, accepted).also { sent -> if (sent && accepted) {
-                call.markLocalAcceptance()
+                call.markLocalAcceptance(incoming.id)
                 acceptedAudioRing = incoming.id
             } }
         }

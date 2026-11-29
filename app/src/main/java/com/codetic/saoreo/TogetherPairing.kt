@@ -51,7 +51,10 @@ internal enum class PairKind(val wire: String, val title: String) {
 }
 
 internal data class PairRing(val id: String, val kind: PairKind, val incoming: Boolean, val until: Long, val silent: Boolean, val delivered: Boolean = false, val started: Long = 0L)
-internal data class PairLaunch(val id: String, val server: String, val kind: PairKind, val ticket: JSONObject, val recoverable: Boolean = false)
+internal data class PairLaunch(
+    val id: String, val server: String, val kind: PairKind, val ticket: JSONObject,
+    val recoverable: Boolean = false, val estimatedAcceptanceAt: Long? = null,
+)
 internal data class PairState(
     val partner: String? = null,
     val online: Boolean = false,
@@ -849,7 +852,10 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             val started = message.optLong("started", lastResolvedRing?.started ?: System.currentTimeMillis())
             scope.launch { chat.acceptedCall(peer, id, kind, incoming, started) }
         }
-        mutable.value = mutable.value.copy(launch = PairLaunch(id, endpoint, kind, message.getJSONObject("ticket"), recoverable))
+        val estimatedAcceptanceAt = message.optLong("acceptedAgo", -1).takeIf { it in 0..60_000L }
+            ?.let { (SystemClock.elapsedRealtime() - it).coerceAtLeast(1L) }
+        mutable.value = mutable.value.copy(launch = PairLaunch(id, endpoint, kind,
+            message.getJSONObject("ticket"), recoverable, estimatedAcceptanceAt))
     }
 
     private suspend fun callCommand(endpoint: String, id: String, type: String, fields: JSONObject = JSONObject()) =
@@ -877,6 +883,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 failedIncomingVideo = id.takeIf { json.optBoolean("incoming") } ?: mutable.value.failedIncomingVideo,
                 error = if (phase == CallPhase.Failed) "Couldn’t connect the call." else mutable.value.error)
             callConsent.clear()
+            TogetherActiveCallService.terminatePairedCall(id)
             return
         }
         if (phase >= CallPhase.Accepted) {
