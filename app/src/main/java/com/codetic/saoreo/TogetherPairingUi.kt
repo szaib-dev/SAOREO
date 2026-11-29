@@ -203,7 +203,7 @@ internal fun TogetherPairDialogs(pairing: TogetherPairing, state: PairState, lin
 }
 
 @Composable
-internal fun TogetherIncomingCall(ring: PairRing, partner: String, alertActive: () -> Unit = {}, message: (() -> Unit)? = null, photo: java.io.File? = null, photoRevision: Int = 0, answer: (Boolean) -> Boolean) {
+internal fun IncomingCallAlert(ring: PairRing, alertActive: () -> Unit) {
     val context = LocalContext.current
     val activity = androidx.activity.compose.LocalActivity.current
     DisposableEffect(ring.id) {
@@ -221,6 +221,11 @@ internal fun TogetherIncomingCall(ring: PairRing, partner: String, alertActive: 
             activity?.setTurnScreenOn(false)
         }
     }
+}
+
+@Composable
+internal fun TogetherIncomingCall(ring: PairRing, partner: String, alertActive: () -> Unit = {}, message: (() -> Unit)? = null, photo: java.io.File? = null, photoRevision: Int = 0, answer: (Boolean) -> Boolean) {
+    IncomingCallAlert(ring, alertActive)
     androidx.activity.compose.BackHandler { answer(false) }
     val callIcon = if (ring.kind == PairKind.VIDEO) R.drawable.ic_camera else R.drawable.ic_call
     if (ring.kind == PairKind.AUDIO) {

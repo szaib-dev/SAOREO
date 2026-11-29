@@ -381,19 +381,35 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     }
 
     fun endRoom() { call.stop(); session.leave() }
+    var acceptingVideoId by rememberSaveable { mutableStateOf<String?>(null) }
+    var acceptingVideoUntil by rememberSaveable { mutableLongStateOf(0L) }
+    var videoSetupDeadline by rememberSaveable { mutableLongStateOf(0L) }
+    var dismissedVideoId by rememberSaveable { mutableStateOf<String?>(null) }
+    fun answerIncomingVideo(ring: PairRing): Boolean {
+        if (acceptingVideoId != null || dismissedVideoId == ring.id || SystemClock.elapsedRealtime() >= ring.until) return false
+        acceptingVideoId = ring.id
+        acceptingVideoUntil = ring.until
+        videoSetupDeadline = SystemClock.elapsedRealtime() + 45_000
+        call.markLocalAcceptance()
+        val sent = pairing.answer(ring.id, true)
+        if (!sent) acceptingVideoId = null
+        return sent
+    }
     LaunchedEffect(paired.launch?.id) {
         val launch = paired.launch ?: return@LaunchedEffect
         pairedPage = null
         returnPage = null
-        if (room.room != launch.ticket.optString("room")) call.stop()
+        if (room.room != launch.ticket.optString("room") &&
+            !(launch.kind == PairKind.VIDEO && call.keepsIncomingPreview(launch.id))) call.stop()
         session.enterPair(launch)
         pairing.joined(launch)
     }
     LaunchedEffect(notificationAnswer, paired.ring?.id, paired.connected) {
         val id = notificationAnswer ?: return@LaunchedEffect
-        if (paired.connected && paired.ring?.let { it.incoming && it.id == id } == true) {
-            pairing.answer(id, true)
-            clearNotificationAnswer()
+        val ring = paired.ring?.takeIf { it.incoming && it.id == id }
+        if (paired.connected && ring != null) {
+            val sent = if (ring.kind == PairKind.VIDEO) answerIncomingVideo(ring) else pairing.answer(id, true)
+            if (sent || acceptingVideoId == id) clearNotificationAnswer()
         } else if (paired.connected) clearNotificationAnswer()
     }
     LaunchedEffect(room.room, room.connected, peer?.id, peer?.online, peer?.call) {
@@ -419,7 +435,6 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     }
     var browseYouTube by rememberSaveable { mutableStateOf(false) }
     var showNetflix by remember { mutableStateOf(false) }
-    TogetherWindow(fullscreen, callView) { fullMovie = false }
     var showMedia by remember { mutableStateOf(false) }
     var showOutput by remember { mutableStateOf(false) }
     var showRoomOptions by remember { mutableStateOf(false) }
@@ -491,7 +506,11 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         pendingCall = if (video) "video" else "voice"
         val needed = if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA, Manifest.permission.BLUETOOTH_CONNECT)
             else arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.BLUETOOTH_CONNECT)
-        val missing = needed.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
+        val retainedPreview = session.state.value.pairedCallId?.let(call::keepsIncomingPreview) == true
+        val missing = needed.filter {
+            !(retainedPreview && it == Manifest.permission.BLUETOOTH_CONNECT) &&
+                ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
         if (missing.isEmpty()) {
             val camera = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
             if (!TogetherActiveCallService.begin(context, call, camera, video && camera,
@@ -515,8 +534,12 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     var askUpgradeCamera by remember(room.room) { mutableStateOf(false) }
     LaunchedEffect(calling.videoUpgraded) { if (calling.videoUpgraded) askUpgradeCamera = true }
     var startedStandalone by rememberSaveable(room.room) { mutableStateOf(false) }
-    LaunchedEffect(room.room, standalone, room.connected) {
-        if ((standalone || room.pairKind == PairKind.WATCH) && room.room.isNotEmpty() && !startedStandalone && !calling.active) {
+    val callLifecycle by lifecycle.lifecycle.currentStateFlow.collectAsState()
+    val incomingVideoReady = acceptingVideoId == null || room.pairedCallId != acceptingVideoId ||
+        callLifecycle == Lifecycle.State.RESUMED
+    LaunchedEffect(room.room, standalone, room.connected, incomingVideoReady) {
+        if (incomingVideoReady && (standalone || room.pairKind == PairKind.WATCH) &&
+            room.room.isNotEmpty() && !startedStandalone && !calling.active) {
             startedStandalone = true
             startCall(room.pairKind == PairKind.VIDEO)
         }
@@ -581,7 +604,64 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         }
     }
     LaunchedEffect(callView) { if (!callView) callChat = false }
-    val incoming = paired.ring?.takeIf { it.incoming && it.kind != PairKind.WATCH }
+    val videoRing = paired.ring?.takeIf { it.incoming && it.kind == PairKind.VIDEO && it.id != dismissedVideoId }
+    val videoId = acceptingVideoId ?: videoRing?.id
+    val videoUntil = if (acceptingVideoId != null) acceptingVideoUntil else videoRing?.until ?: 0L
+    var videoExpired by remember(videoId, videoUntil) { mutableStateOf(false) }
+    LaunchedEffect(videoId, videoUntil) {
+        if (videoId != null) {
+            delay((videoUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+            videoExpired = true
+        }
+    }
+    val videoStage = if (videoId == null || activePairLink != null) IncomingVideoStage.Finished else incomingVideoStage(
+        videoId, videoRing?.id, acceptingVideoId == videoId, room.pairedCallId, paired.failedIncomingVideo,
+        if (videoExpired) videoUntil else SystemClock.elapsedRealtime(), videoUntil,
+    )
+    LaunchedEffect(videoId, videoStage) {
+        if (videoStage == IncomingVideoStage.Finished && acceptingVideoId == videoId) acceptingVideoId = null
+    }
+    if (videoStage == IncomingVideoStage.Ringing && videoRing != null) {
+        IncomingCallAlert(videoRing) { if (paired.visible) pairing.acknowledgeIncomingAlert(videoRing.id) }
+    }
+    var revealCall by rememberSaveable(videoId) { mutableStateOf(false) }
+    val connectingInCallView = videoStage == IncomingVideoStage.Connecting && room.pairedCallId == videoId &&
+        calling.active && callView
+    LaunchedEffect(connectingInCallView, calling.connectedAtMs, peer?.camera) {
+        if (connectingInCallView && calling.connectedAtMs > 0L && !revealCall) {
+            delay(if (peer?.camera == true) 4000L else 500L)
+            revealCall = true
+        }
+    }
+    LaunchedEffect(acceptingVideoId, revealCall) {
+        val id = acceptingVideoId ?: return@LaunchedEffect
+        if (revealCall) return@LaunchedEffect
+        delay((videoSetupDeadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+        if (acceptingVideoId == id) {
+            dismissedVideoId = id
+            acceptingVideoId = null
+            call.updateIncomingPreview(null)
+            if (session.state.value.pairedCallId == id) endRoom()
+            session.error("The incoming video call could not be connected.")
+        }
+    }
+    val incomingVideoCoversCall = videoStage != IncomingVideoStage.Finished && !revealCall
+    TogetherWindow(fullscreen && !incomingVideoCoversCall, callView && !incomingVideoCoversCall) { fullMovie = false }
+    val previewAllowed = IncomingVideoPreviewAccess(videoId.takeIf {
+        !pipMode && videoStage != IncomingVideoStage.Finished
+    }, call)
+    val videoPreview = calling.localVideo.takeIf {
+        previewAllowed && calling.camera && (calling.incomingPreviewReady || calling.active) && !calling.sharing
+    }
+    fun endIncomingVideo() {
+        if (videoId == null) return
+        dismissedVideoId = videoId
+        acceptingVideoId = null
+        call.updateIncomingPreview(null)
+        if (videoStage == IncomingVideoStage.Ringing) pairing.answer(videoId, false)
+        if (room.pairedCallId == videoId) endRoom()
+    }
+    val incoming = paired.ring?.takeIf { it.incoming && it.kind == PairKind.AUDIO }
     var acceptedAudioRing by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(acceptedAudioRing, room.room) {
         if (acceptedAudioRing != null) {
@@ -598,11 +678,29 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         }
     }
     val callActivity = LocalActivity.current
-    LaunchedEffect(incoming?.id, expiredIncoming, callActivity) {
-        if (incoming == null || expiredIncoming) {
+    LaunchedEffect(incoming?.id, expiredIncoming, videoStage, callActivity) {
+        if ((incoming == null || expiredIncoming) && videoStage != IncomingVideoStage.Ringing) {
             callActivity?.setShowWhenLocked(false)
             callActivity?.setTurnScreenOn(false)
         }
+    }
+    val videoPresentation = IncomingVideoPresentation(
+        paired.partner ?: "Your partner", partnerPhoto, partnerPhotoRevision, Color(chatTheme.bubble),
+        videoPreview, videoStage == IncomingVideoStage.Ringing,
+        ::endIncomingVideo, { videoRing?.let(::answerIncomingVideo) },
+    )
+    val incomingVideoScreen = remember(videoId, call) {
+        movableContentOf<IncomingVideoPresentation, Boolean> { incomingVideo, actionsEnabled ->
+            IncomingVideoCallScreen(incomingVideo.partner, incomingVideo.photo, incomingVideo.photoRevision,
+                incomingVideo.accent, incomingVideo.ringing, actionsEnabled, incomingVideo.decline, incomingVideo.accept,
+                preview = {
+                    incomingVideo.preview?.let { IncomingVideoCamera(call, it, Modifier.matchParentSize()) }
+                })
+        }
+    }
+    if (incomingVideoCoversCall && !connectingInCallView) {
+        incomingVideoScreen(videoPresentation, videoStage == IncomingVideoStage.Ringing || room.pairedCallId == videoId)
+        return
     }
     if (acceptedAudioRing != null && room.room.isEmpty() && activePairLink == null) {
         PremiumCallBackground {
@@ -1091,7 +1189,12 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                     else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Connecting secure call chat…") }
                 }) else null,
                 partnerDisplayName = paired.partner, partnerPhoto = partnerPhoto, partnerPhotoRevision = partnerPhotoRevision,
+                onRemoteFrame = if (connectingInCallView) ({ revealCall = true }) else null,
             )
+            AnimatedVisibility(connectingInCallView && !revealCall, Modifier.matchParentSize(),
+                enter = EnterTransition.None, exit = fadeOut(tween(230))) {
+                incomingVideoScreen(videoPresentation, connectingInCallView && !revealCall)
+            }
             if (!callView && room.media == null) TogetherChatPreviewStack(chatPreviews,
                 Modifier.align(Alignment.TopCenter).padding(horizontal = 12.dp, vertical = 8.dp))
             if (partnerLeft) Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
@@ -1488,10 +1591,22 @@ private fun MediaChooser(onDismiss: () -> Unit, onYouTube: () -> Unit, onNetflix
     }
 }
 
+private data class IncomingVideoPresentation(
+    val partner: String,
+    val photo: java.io.File?,
+    val photoRevision: Int,
+    val accent: Color,
+    val preview: VideoTrack?,
+    val ringing: Boolean,
+    val decline: () -> Unit,
+    val accept: () -> Unit,
+)
+
 @Composable
 internal fun CameraTile(name: String, track: VideoTrack?, enabled: Boolean, call: TogetherCall, mirror: Boolean, modifier: Modifier,
     fill: Boolean = false, rounded: Boolean = true, showLabel: Boolean = true, overlay: Boolean = true,
     clipVideo: Boolean = false,
+    onFrameRendered: (() -> Unit)? = null,
     chrome: @Composable BoxScope.() -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -1513,7 +1628,10 @@ internal fun CameraTile(name: String, track: VideoTrack?, enabled: Boolean, call
                     runCatching { track.addSink(renderer) }
                     onDispose { runCatching { track.removeSink(renderer) } }
                 }
-                AndroidView(factory = { renderer }, update = { it.configure(fill, mirror) },
+                AndroidView(factory = { renderer }, update = {
+                    it.configure(fill, mirror)
+                    it.onRendered = onFrameRendered
+                },
                     onRelease = { it.release() }, modifier = Modifier.fillMaxSize())
                 }
             } else {

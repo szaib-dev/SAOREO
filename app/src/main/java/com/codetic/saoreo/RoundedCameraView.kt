@@ -22,6 +22,7 @@ internal class RoundedCameraView(context: Context, eglContext: EglBase.Context, 
     @Volatile private var sourceAspect = 0f
     @Volatile private var lastFrame = 0L
     private var lastSurfaceUpdate = 0L
+    var onRendered: (() -> Unit)? = null
 
     init {
         renderer.init(eglContext, EglBase.CONFIG_PLAIN, GlRectDrawer())
@@ -64,6 +65,7 @@ internal class RoundedCameraView(context: Context, eglContext: EglBase.Context, 
     override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = updateLayout()
     override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {
         lastSurfaceUpdate = android.os.SystemClock.elapsedRealtime()
+        onRendered?.invoke()
     }
     fun stalled(): Boolean {
         val now = android.os.SystemClock.elapsedRealtime()

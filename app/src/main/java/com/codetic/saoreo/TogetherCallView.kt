@@ -50,6 +50,7 @@ internal fun TogetherCallView(
     openStream: () -> Unit = onBack,
     pairedChat: (@Composable () -> Unit)? = null,
     partnerDisplayName: String? = null, partnerPhoto: java.io.File? = null, partnerPhotoRevision: Int = 0,
+    onRemoteFrame: (() -> Unit)? = null,
 ) {
     val peer = room.members.firstOrNull { it.id != room.member }
     if (standaloneKind == PairKind.AUDIO && !calling.videoUpgraded && !calling.sharing && !calling.remoteSharing && !chatOpen) {
@@ -122,6 +123,7 @@ internal fun TogetherCallView(
                 if (localMain) calling.localVideo else calling.remoteVideo,
                 if (localMain) localVideoOn else peerVideoOn, call, localMain && !calling.sharing,
                 Modifier.fillMaxSize(), rounded = false, showLabel = false, overlay = false, clipVideo = true,
+                onFrameRendered = if (localMain) null else onRemoteFrame,
             )
             if (calling.remoteBackground) Text("$peerName is using other apps",
                 Modifier.align(Alignment.Center).background(CallGlass, RoundedCornerShape(12.dp)).padding(12.dp),

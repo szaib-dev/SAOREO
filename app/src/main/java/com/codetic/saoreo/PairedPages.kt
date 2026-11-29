@@ -285,6 +285,13 @@ internal fun TogetherSettingsPage(pairing: TogetherPairing, state: PairState, ba
                 }, { error = it })
             }) })
         error?.let { Text(it, Modifier.padding(horizontal = 6.dp), color = MaterialTheme.colorScheme.error) }
+        val previewPreferences = remember(context) { incomingVideoPreferences(context) }
+        var previewEnabled by remember { mutableStateOf(previewPreferences.getBoolean(INCOMING_VIDEO_ENABLED, false)) }
+        TogetherSettingRow("Preview incoming video calls", R.drawable.ic_camera, "Show a live self-preview before you answer.",
+            trailing = { TogetherSettingToggle("Preview incoming video calls", previewEnabled, onCheckedChange = { value ->
+                previewPreferences.edit().putBoolean(INCOMING_VIDEO_ENABLED, value).apply()
+                previewEnabled = value
+            }) })
         Spacer(Modifier.height(3.dp))
         TogetherSettingRow("Notifications", R.drawable.ic_profile_bell, action = { go(PairedPage.Notifications) })
         TogetherSettingRow("Chat theme", R.drawable.ic_together_palette, action = { go(PairedPage.Theme) })

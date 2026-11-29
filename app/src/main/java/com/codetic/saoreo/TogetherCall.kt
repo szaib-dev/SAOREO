@@ -27,6 +27,7 @@ internal data class TogetherCallState(val active: Boolean = false, val mic: Bool
     val remoteMuted: Boolean = false, val torch: Boolean = false, val hasTorch: Boolean = false, val error: String? = null, val remoteBackground: Boolean = false, val remoteSharing: Boolean = false,
     val retryAvailable: Boolean = false, val connectedAtMs: Long = 0L,
     val qualityMode: CallQualityMode = CallQualityMode.SMART, val mediaWarning: String? = null,
+    val incomingPreviewReady: Boolean = false,
     val outputDeviceId: Int? = null, val inputDeviceId: Int? = null, val audioDeviceRevision: Int = 0,
     val videoUpgraded: Boolean = false, val videoUpgrade: VideoUpgrade? = null, val videoRenderRevision: Int = 0,
     val chatSessionId: String? = null)
@@ -111,6 +112,9 @@ internal class TogetherCall(private val context: Context, private val session: T
     private val audioTrack: AudioTrack
     private val videoSource: VideoSource
     private val videoTrack: VideoTrack
+    private val incomingTrack: VideoTrack
+    private val incomingPreview = IncomingPreviewLease()
+    private var continuedIncomingPreview = false
     private var capturer: TorchCamera2Capturer? = null
     private var cameraName: String? = null
     private var switchingCamera = false
@@ -223,6 +227,10 @@ internal class TogetherCall(private val context: Context, private val session: T
         }, "SAOREO-camera-recovery").start()
     }
     private fun requestCameraRecovery(reason: String) {
+        if (incomingPreview.id != null) {
+            failIncomingPreview()
+            return
+        }
         if (closed || !cameraRequested || !mutable.value.active || mutable.value.sharing) return
         if (cameraTeardown || main.hasCallbacks(restartCamera)) return
         if (context.checkSelfPermission(android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -432,6 +440,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         audioTrack = factory.createAudioTrack("saoreo-audio", audioSource).also { it.setEnabled(false) }
         videoSource = factory.createVideoSource(false)
         videoTrack = factory.createVideoTrack("saoreo-camera", videoSource).also { it.setEnabled(false) }
+        incomingTrack = factory.createVideoTrack("saoreo-incoming-preview", videoSource).also { it.setEnabled(false) }
         mutable.value = mutable.value.copy(localVideo = videoTrack)
         session.onSignal = ::signal
         session.onConnectionLost = ::networkLost
@@ -442,6 +451,8 @@ internal class TogetherCall(private val context: Context, private val session: T
     fun start(camera: Boolean, microphoneEnabled: Boolean = true, speaker: Boolean = false) {
         if (closed) return
         if (mutable.value.active) return
+        continuedIncomingPreview = camera && incomingPreview.takeForCall(session.state.value.pairedCallId)
+        if (!continuedIncomingPreview) updateIncomingPreview(null)
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         mutable.value = mutable.value.copy(active = true, mic = microphoneEnabled, connection = "Connecting…", error = null)
         diagnosticStart = SystemClock.elapsedRealtime()
@@ -483,7 +494,28 @@ internal class TogetherCall(private val context: Context, private val session: T
         announce()
     }
     fun previewBeforeCall(enabled: Boolean) {
-        if (!mutable.value.active && peer == null) setCamera(enabled, preview = true)
+        if (!mutable.value.active && peer == null && incomingPreview.id == null) setCamera(enabled, preview = true)
+    }
+
+    fun keepsIncomingPreview(id: String) = incomingPreview.id == id && !mutable.value.active
+
+    fun updateIncomingPreview(id: String?) {
+        if (closed || mutable.value.active || peer != null || id == incomingPreview.id) return
+        if (incomingPreview.id != null) {
+            incomingPreview.clear()
+            setCamera(false, preview = true)
+        }
+        if (id != null && incomingPreview.open(id)) {
+            if (capturer != null) setCamera(false, preview = true)
+            setCamera(true, preview = true)
+            if (capturer == null) incomingPreview.fail(id)
+        }
+    }
+
+    private fun failIncomingPreview() {
+        val id = incomingPreview.id ?: return
+        incomingPreview.fail(id)
+        setCamera(false, preview = true)
     }
 
     fun camera(enabled: Boolean) = setCamera(enabled)
@@ -503,7 +535,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         if (enabled && context.checkSelfPermission(android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             setCamera(false, preview = preview)
             record("CAMERA_PERMISSION_DENIED")
-            mutable.value = mutable.value.copy(camera = false, error = "Camera permission unavailable")
+            if (!preview) mutable.value = mutable.value.copy(camera = false, error = "Camera permission unavailable")
             return
         }
         if (enabled && cameraTeardown) {
@@ -513,14 +545,21 @@ internal class TogetherCall(private val context: Context, private val session: T
         try {
             if (enabled && capturer == null) {
                 val enumerator = Camera2Enumerator(context)
-                val name = recoveryLens?.takeIf { it in enumerator.deviceNames } ?: enumerator.deviceNames.firstOrNull(enumerator::isFrontFacing) ?: enumerator.deviceNames.firstOrNull()
-                    ?: error("No camera is available")
+                val names = enumerator.deviceNames
+                val name = recoveryLens?.takeIf { it in names } ?: names.firstOrNull(enumerator::isFrontFacing)
+                    ?: if (incomingPreview.id != null) error("No front camera is available")
+                    else names.firstOrNull() ?: error("No camera is available")
                 releaseStandaloneTorch()
                 cameraName = name
                 lateinit var capture: TorchCamera2Capturer
                 capture = TorchCamera2Capturer(context, name, object : CameraVideoCapturer.CameraEventsHandler {
                     override fun onFirstFrameAvailable() {
-                        main.post { if (capturer === capture && !closed) { record("CAMERA_FIRST_FRAME"); updateStandaloneTorch() } }
+                        main.post {
+                            if (capturer !== capture || closed) return@post
+                            record("CAMERA_FIRST_FRAME")
+                            if (incomingPreview.id != null) mutable.value = mutable.value.copy(incomingPreviewReady = true)
+                            else updateStandaloneTorch()
+                        }
                     }
                     override fun onCameraOpening(cameraName: String) = Unit
                     override fun onCameraError(errorDescription: String) {
@@ -561,26 +600,49 @@ internal class TogetherCall(private val context: Context, private val session: T
                 lastCaptureFrame = SystemClock.elapsedRealtime()
                 capture.startCapture(if (captureTargetHeight == 1440) 2560 else 1920, captureTargetHeight, 30)
             } else if (!enabled && capturer != null) {
-                torch(false)
-                capturer?.stopCapture(); capturer?.dispose(); capturer = null
-                capturedSize = null
-                texture?.dispose(); texture = null
-                cameraName = null
-                switchingCamera = false
-                captureHasFrame = false
-                lastCaptureFrame = 0L
+                if (!preview) torch(false)
+                releaseCameraCapture()
             }
-            videoTrack.setEnabled(enabled)
+            val localOnly = enabled && incomingPreview.id != null
+            val localTrack = localOnly || continuedIncomingPreview
+            incomingTrack.setEnabled(enabled && localTrack)
+            videoTrack.setEnabled(enabled && !localOnly)
             mutable.value = mutable.value.copy(camera = enabled || recovering && cameraRequested, error = null,
-                mediaWarning = if (cameraRecovering) "Recovering camera…" else null)
+                mediaWarning = if (cameraRecovering) "Recovering camera…" else null,
+                localVideo = when {
+                    mutable.value.sharing -> screenTrack
+                    localTrack -> incomingTrack
+                    else -> videoTrack
+                },
+                incomingPreviewReady = localOnly && mutable.value.incomingPreviewReady)
         } catch (e: Exception) {
+            releaseCameraCapture()
+            incomingTrack.setEnabled(false)
             videoTrack.setEnabled(false)
-            lastCaptureFrame = SystemClock.elapsedRealtime()
-            mutable.value = mutable.value.copy(camera = cameraRequested, error = "Camera unavailable")
-            requestCameraRecovery("CAMERA_EXCEPTION")
+            if (incomingPreview.id != null) {
+                mutable.value = mutable.value.copy(camera = false, incomingPreviewReady = false, mediaWarning = null)
+            } else {
+                lastCaptureFrame = SystemClock.elapsedRealtime()
+                mutable.value = mutable.value.copy(camera = cameraRequested, error = "Camera unavailable")
+                requestCameraRecovery("CAMERA_EXCEPTION")
+            }
         }
         if (!preview && !(recovering && !enabled)) announce()
     }
+    private fun releaseCameraCapture() {
+        val capture = capturer
+        capturer = null
+        runCatching { capture?.stopCapture() }
+        runCatching { capture?.dispose() }
+        capturedSize = null
+        texture?.dispose()
+        texture = null
+        cameraName = null
+        switchingCamera = false
+        captureHasFrame = false
+        lastCaptureFrame = 0L
+    }
+
     private val cameraManager = context.getSystemService(CameraManager::class.java)
     private val flashCameras = runCatching {
         cameraManager.cameraIdList.filter { id ->
@@ -813,6 +875,7 @@ internal class TogetherCall(private val context: Context, private val session: T
     }
 
     private fun createPeer(id: String, initiatesOffers: Boolean) {
+        check(mutable.value.active && authentication?.ready == true && incomingPreview.id == null)
         record("PEER_INITIALIZING")
         disposePeer()
         remoteId = id
@@ -1314,6 +1377,8 @@ internal class TogetherCall(private val context: Context, private val session: T
         remoteAudio = null
         torch(false)
         stopScreenShare()
+        incomingPreview.clear()
+        continuedIncomingPreview = false
         camera(false); audioTrack.setEnabled(false); resetAuthentication()
         mutable.value = mutable.value.copy(active = false, mic = false, camera = false, connection = "Call is off", error = null)
         announce()
@@ -1365,7 +1430,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         configureVideoSender()
         screenSource?.dispose(); screenSource = null
         screenTexture?.dispose(); screenTexture = null
-        mutable.value = mutable.value.copy(sharing = false, localVideo = videoTrack)
+        mutable.value = mutable.value.copy(sharing = false, localVideo = if (continuedIncomingPreview) incomingTrack else videoTrack)
         TogetherActiveCallService.projectionEnded(this)
         announceScreenShare()
         announce()
@@ -1386,7 +1451,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         if (!cameraTeardown) releaseNativeResources()
     }
     private fun releaseNativeResources() {
-        audioTrack.dispose(); audioSource.dispose(); videoTrack.dispose(); videoSource.dispose()
+        audioTrack.dispose(); audioSource.dispose(); incomingTrack.dispose(); videoTrack.dispose(); videoSource.dispose()
         factory.dispose(); adm.release(); egl.release()
     }
     companion object {

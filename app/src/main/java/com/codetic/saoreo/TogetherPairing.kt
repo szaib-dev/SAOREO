@@ -61,6 +61,7 @@ internal data class PairState(
     val ring: PairRing? = null,
     val requesting: PairKind? = null,
     val launch: PairLaunch? = null,
+    val failedIncomingVideo: String? = null,
     val error: String? = null,
 )
 
@@ -740,8 +741,11 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 val ring = mutable.value.ring
                 if (ring?.id == message.getString("id")) {
                     lastResolvedRing = ring
-                    if (message.optString("outcome") != "accepted") callConsent.clear()
-                    mutable.value = mutable.value.copy(ring = null)
+                    val accepted = message.optString("outcome") == "accepted"
+                    if (!accepted) callConsent.clear()
+                    mutable.value = mutable.value.copy(ring = null,
+                        failedIncomingVideo = if (!accepted && ring.incoming && ring.kind == PairKind.VIDEO)
+                            ring.id else mutable.value.failedIncomingVideo)
                     if (!ring.incoming) when (message.getString("outcome")) {
                         "declined" -> error("Your partner declined.")
                         "missed" -> error("Your partner didnâ€™t answer.")
