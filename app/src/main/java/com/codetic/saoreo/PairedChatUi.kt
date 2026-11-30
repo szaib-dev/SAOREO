@@ -49,6 +49,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -338,6 +340,10 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
         return false
     }
     val togetherActivity = androidx.activity.compose.LocalActivity.current as? TogetherActivity
+    val floatingActivity = togetherActivity?.takeIf { callSession == null }
+    DisposableEffect(floatingActivity) {
+        onDispose { floatingActivity?.floatingChatLimitPx = null }
+    }
     var attachmentDraft by rememberSaveable { mutableStateOf<ArrayList<Uri>>(arrayListOf()) }
     var attachmentCaption by rememberSaveable { mutableStateOf("") }
     var attachmentAlbum by rememberSaveable { mutableStateOf<String?>(null) }
@@ -568,7 +574,10 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
     Column(Modifier.fillMaxSize()) {
         if (search) OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(8.dp),
             label = { Text("Search conversation") }, singleLine = true)
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        val messageBounds = if (floatingActivity == null) Modifier else Modifier.onGloballyPositioned {
+            floatingActivity.floatingChatLimitPx = it.boundsInRoot().bottom
+        }
+        Box(Modifier.weight(1f).fillMaxWidth().then(messageBounds)) {
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
             item(key = "older") {

@@ -10,6 +10,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -17,34 +19,42 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 internal fun FloatingTogetherCall(call: TogetherCall, calling: TogetherCallState, partner: String,
-    visible: Boolean, remoteVideoOn: Boolean, expand: () -> Unit) {
+    visible: Boolean, remoteVideoOn: Boolean, chatLimitPx: Float?, expand: () -> Unit) {
     var x by rememberSaveable { mutableFloatStateOf(1f) }
     var y by rememberSaveable { mutableFloatStateOf(0f) }
     if (!visible) return
-    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(start = 12.dp, end = 12.dp, top = 68.dp, bottom = 118.dp)) {
-        if (maxHeight < 100.dp) return@BoxWithConstraints
-        val width = minOf(104.dp, maxWidth, maxHeight * .70f)
-        val height = (width * 1.4f).coerceAtMost(maxHeight)
-        val across = (maxWidth - width).coerceAtLeast(0.dp)
-        val down = (maxHeight - height).coerceAtLeast(0.dp)
-        val density = LocalDensity.current
-        val acrossPx = with(density) { across.toPx().coerceAtLeast(1f) }
-        val downPx = with(density) { down.toPx().coerceAtLeast(1f) }
-        Box(Modifier.absoluteOffset(x = across * x, y = down * y)
-            .size(width, height).clip(RoundedCornerShape(15.dp))
-            .pointerInput(acrossPx, downPx) {
-                detectDragGestures(onDragEnd = {
-                    x = if (x < .5f) 0f else 1f
-                    y = if (y < .5f) 0f else 1f
-                }) { event, drag ->
-                    event.consume()
-                    x = (x + drag.x / acrossPx).coerceIn(0f, 1f)
-                    y = (y + drag.y / downPx).coerceIn(0f, 1f)
-                }
-            }.clickable(onClickLabel = "Return to video call", onClick = expand)) {
-            CameraTile(partner, calling.remoteVideo, remoteVideoOn, call, false,
-                Modifier.fillMaxSize(), fill = !calling.remoteSharing, showLabel = false, rounded = false, clipVideo = true)
+    var topInRootPx by remember { mutableStateOf<Float?>(null) }
+    Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding()
+        .padding(start = 12.dp, end = 12.dp, top = 68.dp, bottom = 12.dp)) {
+        BoxWithConstraints(Modifier.fillMaxSize().onGloballyPositioned { topInRootPx = it.positionInRoot().y }) {
+            val density = LocalDensity.current
+            val topPx = topInRootPx
+            val usableHeight = if (chatLimitPx != null && topPx != null) {
+                minOf(maxHeight, with(density) { (chatLimitPx - topPx).toDp() } - 8.dp)
+            } else maxHeight - 106.dp
+            if (usableHeight < 100.dp) return@BoxWithConstraints
+            val width = minOf(104.dp, maxWidth, usableHeight * .70f)
+            val height = (width * 1.4f).coerceAtMost(usableHeight)
+            val across = (maxWidth - width).coerceAtLeast(0.dp)
+            val down = (usableHeight - height).coerceAtLeast(0.dp)
+            val acrossPx = with(density) { across.toPx().coerceAtLeast(1f) }
+            val downPx = with(density) { down.toPx().coerceAtLeast(1f) }
+            Box(Modifier.absoluteOffset(x = across * x, y = down * y)
+                .size(width, height).clip(RoundedCornerShape(15.dp))
+                .pointerInput(acrossPx, downPx) {
+                    detectDragGestures(onDragEnd = {
+                        x = if (x < .5f) 0f else 1f
+                        y = if (y < .5f) 0f else 1f
+                    }) { event, drag ->
+                        event.consume()
+                        x = (x + drag.x / acrossPx).coerceIn(0f, 1f)
+                        y = (y + drag.y / downPx).coerceIn(0f, 1f)
+                    }
+                }.clickable(onClickLabel = "Return to video call", onClick = expand)) {
+                CameraTile(partner, calling.remoteVideo, remoteVideoOn, call, false,
+                    Modifier.fillMaxSize(), fill = !calling.remoteSharing, showLabel = false, rounded = false, clipVideo = true)
 
+            }
         }
     }
 }

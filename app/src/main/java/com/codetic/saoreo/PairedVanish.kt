@@ -146,7 +146,9 @@ internal fun VanishConversation(pairing: TogetherPairing, modifier: Modifier, ac
         secure = release != null
         onDispose { release?.invoke(); secure = false }
     }
-    LaunchedEffect(activeSession, foreground) {
+    // A local start can succeed over HTTP while the pairing socket is reconnecting.
+    // Resume state checks even before that socket announces the new session.
+    LaunchedEffect(activeSession, foreground, enabled) {
         if (lastAnnouncement != activeSession) {
             lastAnnouncement = activeSession
             snapshot = null

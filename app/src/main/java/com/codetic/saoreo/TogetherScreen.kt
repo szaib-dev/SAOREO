@@ -122,6 +122,7 @@ class TogetherActivity : ComponentActivity() {
     private val pairing get() = (application as SaoreoApp).pairing
     private var pipMode by mutableStateOf(false)
     internal var floatingCall by mutableStateOf(false)
+    internal var floatingChatLimitPx by mutableStateOf<Float?>(null)
     internal var expandCallRequest by mutableIntStateOf(0)
         private set
     internal fun expandFloatingCall() {
@@ -217,7 +218,7 @@ class TogetherActivity : ComponentActivity() {
                             notificationHistory, { notificationHistory = false }, notificationChat, { notificationChat = false })
                         FloatingTogetherCall(session.callController, calling,
                             pair.partner ?: partner?.name ?: "Partner", calling.active && floatingCall && video && pair.vanishSession == null,
-                            partner?.camera == true || calling.remoteSharing, ::expandFloatingCall)
+                            partner?.camera == true || calling.remoteSharing, floatingChatLimitPx, ::expandFloatingCall)
                     } else {
                         var lockError by remember { mutableStateOf<String?>(null) }
                         LaunchedEffect(Unit) { authenticateTogether({ unlocked = true }, { lockError = it }) }
