@@ -7,7 +7,11 @@ plugins {
 }
 
 val separateInstall = providers.gradleProperty("saoreoSeparateInstall").orNull == "true"
-if (!separateInstall && file("google-services.json").isFile) {
+val firebaseConfigured = file("google-services.json").isFile
+val localWithoutFirebase = providers.gradleProperty("saoreoLocalWithoutFirebase").orNull == "true"
+val unsignedApk = providers.gradleProperty("saoreoUnsigned").orNull == "true"
+require(!localWithoutFirebase || unsignedApk) { "Firebase-free local builds must be unsigned." }
+if (!separateInstall && firebaseConfigured) {
     apply(plugin = "com.google.gms.google-services")
 }
 val sourceCommit = providers.environmentVariable("GITHUB_SHA").orElse(providers.exec {
@@ -15,7 +19,6 @@ val sourceCommit = providers.environmentVariable("GITHUB_SHA").orElse(providers.
     workingDir = rootDir
     isIgnoreExitValue = true
 }.standardOutput.asText.map { it.trim() }).get().takeIf { it.matches(Regex("[a-f0-9]{40}")) } ?: "unknown"
-val unsignedApk = providers.gradleProperty("saoreoUnsigned").orNull == "true"
 val selectedAbi = providers.gradleProperty("saoreoAbi").orNull
 val packagedAbis = selectedAbi?.let(::listOf) ?: listOf("arm64-v8a", "x86_64")
 require(selectedAbi == null || selectedAbi in setOf("arm64-v8a", "x86_64")) { "Unsupported SAOREO ABI" }
@@ -28,8 +31,8 @@ android {
         manifestPlaceholders["saoreoLabel"] = "SAOREO"
         minSdk = 33
         targetSdk = 36
-        versionCode = 31
-        versionName = "2.10.11"
+        versionCode = 32
+        versionName = "2.10.12"
         buildConfigField("String", "SOURCE_COMMIT", "\"$sourceCommit\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += packagedAbis }
@@ -52,6 +55,10 @@ android {
 
 tasks.matching { it.name == "preBuild" }.configureEach {
     doFirst {
+        check(separateInstall || firebaseConfigured || localWithoutFirebase) {
+            "Together requires app/google-services.json for com.codetic.saoreo. " +
+                "Use -PsaoreoLocalWithoutFirebase=true -PsaoreoUnsigned=true for local compile/tests only."
+        }
         for (abi in packagedAbis) {
             check(file("src/main/jniLibs/$abi/libsaoreomp3.so").isFile) {
                 "Offline encoder for $abi is missing. Run tools/build-offline-encoder.sh ANDROID_NDK_HOME $abi."

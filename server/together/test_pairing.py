@@ -35,8 +35,8 @@ class PairingTests(unittest.IsolatedAsyncioTestCase):
     def auth(self, token):
         return {'Authorization': f'Bearer {token}'}
 
-    async def post(self, route, token, **values):
-        async with self.client.post('/together/api/pair/' + route, headers=self.auth(token), json=values) as response:
+    async def post(self, route, credential, **values):
+        async with self.client.post('/together/api/pair/' + route, headers=self.auth(credential), json=values) as response:
             return response.status, await response.json()
 
     async def link(self):
@@ -209,6 +209,57 @@ class PairingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.service.pairing.db.execute('SELECT envelope FROM chat_delivery').fetchone()[0])
         await self.post('unpair', self.a)
         self.assertEqual(403, (await self.post('chat-sync', self.a, conversation=room))[0])
+
+    async def test_receipt_wakes_background_sender_after_registration_and_restart(self):
+        await self.pair()
+        _, state = await self.post('state', self.a)
+        conversation = state['conversation']
+        message = secrets.token_hex(16)
+        envelope = 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..AAAAAAAAAAAAAAAA.AAAA.AAAAAAAAAAAAAAAAAAAAAA'
+        self.assertEqual(200, (await self.post('chat-send', self.a, conversation=conversation,
+                                              id=message, envelope=envelope))[0])
+        await self.post('chat-sync', self.b, conversation=conversation, delivered=[message])
+        token = secrets.token_urlsafe(32)
+        with patch('fcm.FcmSender.wake_receipts', return_value=PushResult(PushStatus.FAILED)) as failed:
+            self.assertEqual((200, {'registered': False, 'chatRegistered': True}),
+                             await self.post('push', self.a, token=token, chat=True, enabled=False))
+            pending = self.service.pairing.pending_chat_wakes.get(hashlib.sha256(self.a.encode()).hexdigest())
+            if pending:
+                await asyncio.wait_for(pending, 2)
+            failed.assert_awaited_once_with(token)
+        _, state = await self.post('state', self.b)
+        self.assertFalse(state['online'])
+        self.assertTrue(state['reachableInBackground'])
+        await self.client.close()
+
+        wake = asyncio.Event()
+
+        async def deliver(registered_token):
+            self.assertEqual(token, registered_token)
+            wake.set()
+            return PushResult(PushStatus.SENT)
+
+        with patch('fcm.FcmSender.wake_receipts', side_effect=deliver):
+            await self.start_server()
+            await asyncio.wait_for(wake.wait(), 2)
+        _, sync = await self.post('chat-sync', self.a, conversation=conversation, status=[message])
+        self.assertIsNotNone(sync['status'][0]['delivered'])
+        self.assertIsNone(self.service.pairing.db.execute('SELECT 1 FROM chat_receipt_wake').fetchone())
+
+    async def test_chat_push_registration_reconciles_queued_inbox(self):
+        await self.pair()
+        _, state = await self.post('state', self.a)
+        envelope = 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..AAAAAAAAAAAAAAAA.AAAA.AAAAAAAAAAAAAAAAAAAAAA'
+        message = secrets.token_hex(16)
+        self.assertEqual(200, (await self.post('chat-send', self.a, conversation=state['conversation'],
+                                              id=message, envelope=envelope))[0])
+        token = secrets.token_urlsafe(32)
+        with patch.object(self.service.pairing.fcm, 'send', return_value=PushResult(PushStatus.SENT)) as wake:
+            await self.post('push', self.b, token=token, chat=True)
+            pending = self.service.pairing.pending_chat_wakes.get(hashlib.sha256(self.b.encode()).hexdigest())
+            if pending:
+                await asyncio.wait_for(pending, 2)
+            wake.assert_awaited_once_with(token, None, 86400)
 
     async def test_chat_arrival_during_firebase_request_gets_a_follow_up_wake(self):
         await self.pair()

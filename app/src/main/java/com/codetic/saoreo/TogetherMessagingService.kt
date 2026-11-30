@@ -1,6 +1,11 @@
 package com.codetic.saoreo
 
+import android.content.Context
+import android.util.Log
 import androidx.work.*
+import com.google.firebase.FirebaseApp
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -9,12 +14,12 @@ import java.util.concurrent.TimeUnit
 /** Push carries a wake-up identifier only. Room and call information comes from authenticated HTTPS. */
 class TogetherMessagingService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
-        getSharedPreferences("together-push", MODE_PRIVATE).edit().putString("token", token).apply()
         scheduleRegistration(applicationContext)
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
         if (message.data["type"] == "chat_wake") {
+            Log.i("TogetherDelivery", "Chat push received")
             scheduleInbox(applicationContext, expedite = message.priority == RemoteMessage.PRIORITY_HIGH)
             return
         }
@@ -71,50 +76,105 @@ class TogetherMessagingService : FirebaseMessagingService() {
                     .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build())
         }
 
-        internal fun scheduleInbox(context: android.content.Context, expedite: Boolean = false) {
-            WorkManager.getInstance(context).enqueueUniqueWork("paired-chat-inbox", ExistingWorkPolicy.APPEND_OR_REPLACE,
-                OneTimeWorkRequestBuilder<PairedChatWakeWorker>()
-                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                    .apply { if (expedite) setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST) }
-                    .build())
+        internal fun scheduleInbox(context: Context, expedite: Boolean = false) {
+            InboxWake.signal(context)
+            val work = WorkManager.getInstance(context)
+            work.enqueueUniqueWork("paired-chat-inbox-v2", ExistingWorkPolicy.KEEP,
+                InboxWake.request(expedite).build())
+            // KEEP can drop a wake-up just as a running worker returns. This
+            // second slot drains the persisted signal after the active run ends.
+            work.enqueueUniqueWork("paired-chat-inbox-follow-up", ExistingWorkPolicy.REPLACE,
+                InboxWake.request(false).setInitialDelay(3, TimeUnit.SECONDS).build())
         }
 
         internal fun register(app: android.app.Application) {
-            if (com.google.firebase.FirebaseApp.getApps(app).isEmpty()) return
+            if (!FirebaseApp.getApps(app).any { it.name == FirebaseApp.DEFAULT_APP_NAME }) {
+                Log.w("TogetherDelivery", "Default Firebase configuration unavailable")
+                return
+            }
+            Log.i("TogetherDelivery", "Default Firebase initialized")
             scheduleRegistration(app)
+            WorkManager.getInstance(app).enqueueUniquePeriodicWork("paired-push-recovery",
+                ExistingPeriodicWorkPolicy.KEEP, PeriodicWorkRequestBuilder<CallPushRegistrationWorker>(12, TimeUnit.HOURS)
+                    .setInitialDelay(12, TimeUnit.HOURS).setInputData(workDataOf("periodic" to true))
+                    .setConstraints(InboxWake.network).build())
         }
-        private fun scheduleRegistration(context: android.content.Context) {
-            WorkManager.getInstance(context).enqueueUniqueWork("call-push-registration", ExistingWorkPolicy.APPEND_OR_REPLACE,
+
+        internal fun scheduleRegistration(context: Context) {
+            WorkManager.getInstance(context).enqueueUniqueWork("call-push-registration-v2", ExistingWorkPolicy.REPLACE,
                 OneTimeWorkRequestBuilder<CallPushRegistrationWorker>()
-                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                    .setConstraints(InboxWake.network)
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build())
         }
     }
 }
 
-class CallPushRegistrationWorker(context: android.content.Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result { return try {
+private object InboxWake {
+    val network = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+    val drain = Mutex()
+    private const val REQUESTED = "inbox-requested"
+    private const val COMPLETED = "inbox-completed"
+
+    private fun prefs(context: Context) = context.getSharedPreferences("together-push", Context.MODE_PRIVATE)
+
+    @Synchronized
+    fun signal(context: Context) {
+        val prefs = prefs(context)
+        prefs.edit().putLong(REQUESTED, prefs.getLong(REQUESTED, 0) + 1).apply()
+    }
+
+    fun requested(context: Context) = prefs(context).getLong(REQUESTED, 0)
+    fun completed(context: Context) = prefs(context).getLong(COMPLETED, 0)
+    fun finish(context: Context, generation: Long) {
+        prefs(context).edit().putLong(COMPLETED, generation).apply()
+    }
+
+    fun request(expedite: Boolean) = OneTimeWorkRequestBuilder<PairedChatWakeWorker>()
+        .setConstraints(network).setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
+        .apply { if (expedite) setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST) }
+}
+
+internal enum class PushRegistration { REGISTERED, NOT_PAIRED, INVALID_TOKEN }
+
+class CallPushRegistrationWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result = registration.withLock {
+        if (!FirebaseApp.getApps(applicationContext).any { it.name == FirebaseApp.DEFAULT_APP_NAME }) {
+            Log.w("TogetherDelivery", "Push registration skipped: Firebase unavailable")
+            return@withLock Result.failure()
+        }
         val pairing = (applicationContext as SaoreoApp).pairing
-        val prefs = applicationContext.getSharedPreferences("together-push", 0)
-        if (com.google.firebase.FirebaseApp.getApps(applicationContext).isEmpty()) return Result.failure()
-        if (prefs.getString("token", null) == null) {
-            val token = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                com.google.android.gms.tasks.Tasks.await(FirebaseMessaging.getInstance().token, 10, TimeUnit.SECONDS)
+        if (pairing.server == null) return@withLock Result.success()
+        try {
+            var status = pairing.registerPush(firebaseToken(renew = false))
+            if (status == PushRegistration.INVALID_TOKEN) status = pairing.registerPush(firebaseToken(renew = true))
+            Log.i("TogetherDelivery", "Push registration status=${status.name}")
+            when (status) {
+                PushRegistration.INVALID_TOKEN -> Result.retry()
+                PushRegistration.NOT_PAIRED -> Result.success()
+                PushRegistration.REGISTERED -> {
+                    if (isPeriodic || runAttemptCount > 0) TogetherMessagingService.scheduleInbox(applicationContext)
+                    Result.success()
+                }
             }
-            prefs.edit().putString("token", token).apply()
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            Log.w("TogetherDelivery", "Push registration failed; retry scheduled")
+            Result.retry()
         }
-        if (pairing.registerPush()) {
-            val fresh = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                val messaging = FirebaseMessaging.getInstance()
-                com.google.android.gms.tasks.Tasks.await(messaging.deleteToken(), 10, TimeUnit.SECONDS)
-                com.google.android.gms.tasks.Tasks.await(messaging.token, 10, TimeUnit.SECONDS)
-            }
-            applicationContext.getSharedPreferences("together-push", 0).edit().putString("token", fresh).apply()
-            if (pairing.registerPush()) throw java.io.IOException("FCM registration was rejected")
+    }
+
+    private val isPeriodic get() = inputData.getBoolean("periodic", false)
+
+    private suspend fun firebaseToken(renew: Boolean): String =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val messaging = FirebaseMessaging.getInstance()
+            if (renew) com.google.android.gms.tasks.Tasks.await(messaging.deleteToken(), 10, TimeUnit.SECONDS)
+            com.google.android.gms.tasks.Tasks.await(messaging.token, 10, TimeUnit.SECONDS)
         }
-        Result.success()
-    } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
-    catch (_: Exception) { if (runAttemptCount < 5) Result.retry() else Result.failure() }
+
+    companion object {
+        private val registration = Mutex()
     }
 }
 
@@ -135,16 +195,25 @@ class CallPushWakeWorker(context: android.content.Context, params: WorkerParamet
 }
 
 class PairedChatWakeWorker(context: android.content.Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = InboxWake.drain.withLock {
         val app = applicationContext as SaoreoApp
-        return try {
-            app.pairing.refreshMessages()
-            TogetherMessagingService.scheduleMediaSync(applicationContext)
+        val started = android.os.SystemClock.elapsedRealtime()
+        try {
+            // Persist completion only after the inbox and receipt reconciliation succeeds.
+            while (true) {
+                val generation = InboxWake.requested(applicationContext)
+                if (generation == InboxWake.completed(applicationContext)) break
+                app.pairing.refreshMessages()
+                TogetherMessagingService.scheduleMediaSync(applicationContext)
+                InboxWake.finish(applicationContext, generation)
+            }
+            Log.i("TogetherDelivery", "Inbox worker complete ms=${android.os.SystemClock.elapsedRealtime() - started}")
             Result.success()
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
         } catch (_: java.io.IOException) {
-            if (runAttemptCount < 5) Result.retry() else Result.failure()
+            Log.w("TogetherDelivery", "Inbox worker retry")
+            Result.retry()
         }
     }
 }

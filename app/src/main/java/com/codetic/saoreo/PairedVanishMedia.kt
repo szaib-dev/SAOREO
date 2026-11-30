@@ -13,20 +13,36 @@ import android.os.SystemClock
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import kotlin.math.abs
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -98,7 +114,7 @@ private class VanishAudioVideoSource(private val bytes: ByteArray) : MediaDataSo
 }
 
 @Composable
-internal fun VanishMediaPreview(bytes: ByteArray, kind: VanishMedia, onViewed: () -> Unit) {
+internal fun VanishMediaPreview(bytes: ByteArray, kind: VanishMedia, close: () -> Unit, onViewed: () -> Unit) {
     val viewed by rememberUpdatedState(onViewed)
     if (kind == VanishMedia.PHOTO) {
         var image by remember(bytes) { mutableStateOf<android.graphics.Bitmap?>(null) }
@@ -108,13 +124,70 @@ internal fun VanishMediaPreview(bytes: ByteArray, kind: VanishMedia, onViewed: (
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, dimensions)
                 if (dimensions.outWidth < 1 || dimensions.outHeight < 1) return@withContext null
                 var sample = 1
-                while (maxOf(dimensions.outWidth, dimensions.outHeight) / sample > 1400) sample *= 2
+                while (maxOf(dimensions.outWidth, dimensions.outHeight) / sample > 4096) sample *= 2
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
             }
         }
         image?.let { bitmap ->
-            Image(bitmap.asImageBitmap(), "Disappearing photo", Modifier.sizeIn(maxWidth = 260.dp, maxHeight = 210.dp))
-            LaunchedEffect(bitmap) { withFrameNanos { }; viewed() }
+            val zoom = remember(bitmap) { PhotoZoom() }
+            val image = Size(bitmap.width.toFloat(), bitmap.height.toFloat())
+            val scope = rememberCoroutineScope()
+            var animation by remember(bitmap) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+            var controls by remember(bitmap) { mutableStateOf(true) }
+            val currentClose by rememberUpdatedState(close)
+            val settle = remember(bitmap) { androidx.compose.animation.core.Animatable(0f) }
+            var drag by remember(bitmap) { mutableFloatStateOf(0f) }
+            Dialog(close, DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false,
+                securePolicy = SecureFlagPolicy.SecureOn)) {
+                Box(Modifier.fillMaxSize().background(Color.Black).clipToBounds()
+                    .pointerInput(bitmap) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (zoom.scale > 1f) return@awaitEachGesture
+                            var released = false
+                            do {
+                                val event = awaitPointerEvent()
+                                if (event.changes.count { it.pressed } > 1 || zoom.scale > 1f) break
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.isConsumed) break
+                                val delta = change.position - down.position
+                                if (drag == 0f && abs(delta.x) > viewConfiguration.touchSlop && abs(delta.x) >= delta.y) break
+                                if (drag > 0f || delta.y > viewConfiguration.touchSlop && delta.y > abs(delta.x) * 1.3f) {
+                                    drag = delta.y.coerceAtLeast(0f)
+                                    change.consume()
+                                }
+                                released = !change.pressed
+                            } while (!released)
+                            if (released && drag > size.height * .22f) currentClose()
+                            else if (drag > 0f) {
+                                val distance = drag
+                                scope.launch {
+                                    settle.snapTo(distance)
+                                    drag = 0f
+                                    settle.animateTo(0f, androidx.compose.animation.core.spring())
+                                }
+                            }
+                        }
+                    }.photoTransform(zoom, true, { image }) { animation?.cancel() }) {
+                    Image(bitmap.asImageBitmap(), "Disappearing photo",
+                        Modifier.fillMaxSize().pointerInput(bitmap) {
+                            detectTapGestures(onTap = { controls = !controls }, onDoubleTap = { focus ->
+                                animation?.cancel()
+                                val viewport = size
+                                animation = scope.launch { zoom.toggle(focus, viewport, image) }
+                            })
+                        }.graphicsLayer {
+                            translationY = drag + settle.value
+                            val progress = (translationY / (size.height * .5f).coerceAtLeast(1f)).coerceIn(0f, 1f)
+                            scaleX = 1f - progress * .085f
+                            scaleY = scaleX
+                        }.then(zoom.imageLayer()), contentScale = ContentScale.Fit)
+                    if (controls) TextButton(close, Modifier.align(Alignment.TopStart).safeDrawingPadding()) {
+                        Text("Back", color = Color.White)
+                    }
+                    LaunchedEffect(bitmap) { withFrameNanos { }; viewed() }
+                }
+            }
         }
         return
     }

@@ -862,7 +862,6 @@ internal class PairedChat(private val context: Context, private val databaseName
         val receiptSince = System.currentTimeMillis()
         var reject = emptyList<String>()
         while (true) {
-            var deferred: ChatHttpError? = null
             suspend fun loadPending() = onDatabase {
                 database.readableDatabase.rawQuery(
                     "SELECT id,envelope,attachment FROM message WHERE conversation=? AND outgoing=1 AND status=0 AND envelope IS NOT NULL $pendingFilter ORDER BY " +
@@ -961,17 +960,9 @@ internal class PairedChat(private val context: Context, private val databaseName
                     }.awaitAll().flatten()
                 }
                 failures.firstOrNull()?.let { throw it }
-            } else for (row in pending) {
-                val failure = sendOne(row)
-                if (failure != null) {
-                    if (row.third == null && failure.code in listOf(403, 404)) return false
-                    deferred = failure
-                    break
-                }
             }
 
             if (mediaOnly == true) {
-                deferred?.let { throw it }
                 if (pending.size < 12) return true
                 continue
             }
@@ -1040,12 +1031,22 @@ internal class PairedChat(private val context: Context, private val databaseName
                     publishCalls()
                 }
             }
-            if (added > 0) onInboxPage()
+            if (added > 0) {
+                android.util.Log.i("TogetherDelivery", "Authenticated inbox stored count=$added")
+                onInboxPage()
+            }
+            if (delivered.isNotEmpty()) android.util.Log.i("TogetherDelivery", "Delivery acknowledged count=${delivered.size}")
             val repeatedRejection = reject.isNotEmpty() && rejected == reject
             reject = rejected
-            if (deferred != null) throw deferred
-            if (added == 0 && delivered.isEmpty() && read.isEmpty() && tracked.size < 50 && pending.size < 12 && !reply.optBoolean("moreCalls") &&
-                (reject.isEmpty() || repeatedRejection)) return true
+            if (added > 0 || delivered.isNotEmpty() || read.isNotEmpty() || tracked.size == 50 ||
+                reply.optBoolean("moreCalls") || reject.isNotEmpty() && !repeatedRejection) continue
+
+            for (row in pending) {
+                val failure = sendOne(row) ?: continue
+                if (row.third == null && failure.code in listOf(403, 404)) return false
+                throw failure
+            }
+            if (pending.size < 12) return true
         }
     }
 

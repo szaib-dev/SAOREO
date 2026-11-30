@@ -32,6 +32,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
@@ -195,6 +196,13 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
         }
     }
 
+    val zoom = remember(item.id) { PhotoZoom() }
+    var photoSize by remember(item.id) { mutableStateOf(androidx.compose.ui.geometry.Size.Unspecified) }
+    var zoomAnimation by remember(item.id) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val zoomEnabled = active && !scrolling && file != null && !video
+    LaunchedEffect(active) {
+        if (!active) { zoomAnimation?.cancel(); zoom.reset() }
+    }
     val currentClose by rememberUpdatedState(close)
     val dismissOffset = remember(item.id) { Animatable(0f) }
     var drag by remember(item.id) { mutableFloatStateOf(0f) }
@@ -203,12 +211,12 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
         val height = with(androidx.compose.ui.platform.LocalDensity.current) { maxHeight.toPx() }.coerceAtLeast(1f)
         val progress = (offset / (height * .5f)).coerceIn(0f, 1f)
         Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 1f - progress)))
-        Box(Modifier.fillMaxSize().pointerInput(item.id, active, scrolling) {
+        Box(Modifier.fillMaxSize().clipToBounds().pointerInput(item.id, active, scrolling) {
             if (!active || scrolling) return@pointerInput
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 // Leave system edges, top actions and the seek bar to their own handlers.
-                if (down.position.y < 80.dp.toPx() || down.position.y > size.height - 100.dp.toPx()) return@awaitEachGesture
+                if (zoom.scale > 1f || down.position.y < 80.dp.toPx() || down.position.y > size.height - 100.dp.toPx()) return@awaitEachGesture
                 val velocity = VelocityTracker()
                 velocity.addPosition(down.uptimeMillis, down.position)
                 var tracking = false
@@ -216,7 +224,7 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
                 try {
                     while (true) {
                         val event = awaitPointerEvent()
-                        if (event.changes.count { it.pressed } > 1) break
+                        if (zoom.scale > 1f || event.changes.count { it.pressed } > 1) break
                         val move = event.changes.firstOrNull { it.id == down.id } ?: break
                         if (move.isConsumed && move.pressed) break
                         velocity.addPosition(move.uptimeMillis, move.position)
@@ -251,11 +259,11 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
                     }
                 }
             }
-        }.graphicsLayer {
+        }.photoTransform(zoom, zoomEnabled, { photoSize }) { zoomAnimation?.cancel() }.graphicsLayer {
             translationY = offset
             scaleX = 1f - .085f * progress
             scaleY = scaleX
-        }.clickable(onClick = ::toggleControls), contentAlignment = Alignment.Center) {
+        }.then(if (zoomEnabled) Modifier else Modifier.clickable(onClick = ::toggleControls)), contentAlignment = Alignment.Center) {
             val source = file
             val mediaPreview by produceState<File?>(null, item.id, item.preview, active) {
                 if (active && item.preview != null) {
@@ -265,7 +273,22 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
                 }
             }
             val thumbnail = remember(item) { item.previewBitmap() }
-            if (source != null && !video) AsyncImage(source, "Photo", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            if (source != null && !video) AsyncImage(
+                model = remember(source, pairingMediaContext) {
+                    coil.request.ImageRequest.Builder(pairingMediaContext).data(source).size(4096)
+                        .diskCachePolicy(coil.request.CachePolicy.DISABLED).build()
+                },
+                contentDescription = "Photo",
+                modifier = Modifier.fillMaxSize().pointerInput(item.id, zoomEnabled) {
+                    if (zoomEnabled) detectTapGestures(onTap = { toggleControls() }, onDoubleTap = { focus ->
+                        zoomAnimation?.cancel()
+                        val viewport = size
+                        zoomAnimation = scope.launch { zoom.toggle(focus, viewport, photoSize) }
+                    })
+                }.then(zoom.imageLayer()),
+                onSuccess = { photoSize = it.painter.intrinsicSize },
+                contentScale = ContentScale.Fit
+            )
             else if (source != null && active && !scrolling) {
                 ChatViewerVideo(Uri.fromFile(source), controls, ::showControls, ::toggleControls,
                     textureSurface = true, onPlayingChanged = { playing = it; if (!it) controls = true })

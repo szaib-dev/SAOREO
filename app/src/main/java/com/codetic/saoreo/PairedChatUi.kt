@@ -117,9 +117,15 @@ internal fun PartnerChatHeader(
             Column(Modifier.fillMaxWidth()) {
                 Text(partner, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurface,
                     style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp, letterSpacing = 0.sp))
+                val status = when {
+                    !state.connected -> "Connecting…"
+                    state.typing -> "Typing…"
+                    state.online -> "Online"
+                    state.reachableInBackground -> "Reachable"
+                    else -> "Offline"
+                }
                 if (activeCall != null) ActiveChatCallStatus(activeCall, videoCall)
-                else Text(if (state.typing && state.connected) "Typing…" else if (state.online && state.connected) "Online" else "Offline",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall.copy(
+                else Text(status, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall.copy(
                         fontSize = 12.sp, lineHeight = 14.sp, letterSpacing = 0.sp))
             }
         }
@@ -528,8 +534,17 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateFlow.collectAsState()
     val viewingToken = remember { Any() }
-    DisposableEffect(lifecycleState, viewingToken) {
-        pairing.chatVisible(viewingToken, lifecycleState == androidx.lifecycle.Lifecycle.State.RESUMED)
+    val view = androidx.compose.ui.platform.LocalView.current
+    var windowFocused by remember(view) { mutableStateOf(view.hasWindowFocus()) }
+    DisposableEffect(view) {
+        val listener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { windowFocused = it }
+        val observer = view.viewTreeObserver
+        observer.addOnWindowFocusChangeListener(listener)
+        onDispose { if (observer.isAlive) observer.removeOnWindowFocusChangeListener(listener) }
+    }
+    val chatVisible = windowFocused && lifecycleState == androidx.lifecycle.Lifecycle.State.RESUMED
+    DisposableEffect(viewingToken, chatVisible, anchored, searching, callSession) {
+        pairing.chatVisible(viewingToken, chatVisible && anchored && !searching && callSession == null)
         onDispose { pairing.chatVisible(viewingToken, false) }
     }
     val recording = voiceStage == VoiceStage.Held || voiceStage == VoiceStage.Locked
@@ -552,8 +567,8 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
         }
         finishRecording()
     }
-    LaunchedEffect(list, byKey, lifecycleState) {
-        if (lifecycleState == androidx.lifecycle.Lifecycle.State.RESUMED) {
+    LaunchedEffect(list, byKey, chatVisible) {
+        if (chatVisible) {
             snapshotFlow { list.layoutInfo.visibleItemsInfo.map { it.key } }.distinctUntilChanged().collect { keys ->
                 val visible = keys.flatMap { key ->
                     val item = byKey[key] ?: return@flatMap emptyList()

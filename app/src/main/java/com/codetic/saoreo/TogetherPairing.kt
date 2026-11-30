@@ -58,6 +58,7 @@ internal data class PairLaunch(
 internal data class PairState(
     val partner: String? = null,
     val online: Boolean = false,
+    val reachableInBackground: Boolean = false,
     val typing: Boolean = false,
     val connected: Boolean = false,
     val visible: Boolean = false,
@@ -135,8 +136,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     fun chatVisible(viewer: Any, visible: Boolean) {
         if (visible) {
             chatViewers.add(viewer)
-            PairedChatNotifications.clear(application)
-        } else chatViewers.remove(viewer)
+        } else if (chatViewers.remove(viewer)) scope.launch { updateChatNotification() }
     }
 
     suspend fun storageSize() = chatPeer?.let { chat.storage(it) } ?: Triple(0L, 0L, 0L)
@@ -241,9 +241,11 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         }
     }
 
-    private suspend fun syncChat(endpoint: String, peer: ChatPeer, reconcile: Boolean = true) = chatSync.withLock {
+    private suspend fun syncChat(endpoint: String, peer: ChatPeer, reconcile: Boolean = true, useSocket: Boolean = true) = chatSync.withLock {
         if (chatPeer != peer || server != endpoint) return@withLock
-        chat.sync(peer, { route, body -> chatRequest(endpoint, route, body) },
+        chat.sync(peer, { route, body ->
+            if (useSocket) chatRequest(endpoint, route, body) else post(endpoint, route, body)
+        },
             { request -> transferAttachment(endpoint, peer, request) }, mediaOnly = false,
             reconcileReceipts = reconcile || !socketChat,
             onInboxPage = {
@@ -311,10 +313,11 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     suspend fun refreshMessages() = withContext(Dispatchers.Main.immediate) {
         val endpoint = server ?: return@withContext
         val state = post(endpoint, "state", JSONObject())
+        if (server != endpoint) return@withContext
         val peer = readChatPeer(endpoint, state) ?: return@withContext
         if (chatPeer != peer) setChatPeer(peer)
         chat.activate(peer)
-        syncChat(endpoint, peer)
+        syncChat(endpoint, peer, useSocket = false)
         notifyUnread(peer, state.optString("partner", "Your partner"))
     }
 
@@ -655,6 +658,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                             connect()
                         }
                         if (server != null && state.value.partner != null) {
+                            TogetherMessagingService.register(application)
                             TogetherMessagingService.scheduleInbox(application)
                             TogetherMessagingService.scheduleVoiceDownloads(application)
                         }
@@ -673,12 +677,20 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         })
     }
 
-    suspend fun registerPush(): Boolean {
-        val endpoint = server ?: return false
-        if (state.value.partner == null) return false
-        val token = application.getSharedPreferences("together-push", 0).getString("token", null) ?: return false
-        return post(endpoint, "push", JSONObject().put("token", token)
-            .put("enabled", resumeAvailabilityAtBoot).put("chat", true)).optBoolean("invalidToken")
+    suspend fun registerPush(token: String): PushRegistration {
+        val endpoint = server ?: return PushRegistration.NOT_PAIRED
+        if (readChatPeer(endpoint, post(endpoint, "state", JSONObject())) == null || server != endpoint)
+            return PushRegistration.NOT_PAIRED
+        val callsEnabled = resumeAvailabilityAtBoot
+        val result = post(endpoint, "push", JSONObject().put("token", token)
+            .put("enabled", callsEnabled).put("chat", true))
+        if (result.optBoolean("invalidToken")) return PushRegistration.INVALID_TOKEN
+        // Together 1.3 responds with the call registration flag; newer servers
+        // also confirm chat registration explicitly.
+        if (!result.has("registered") || result.optBoolean("registered") != callsEnabled ||
+            !result.optBoolean("chatRegistered", true)) throw IOException("Push registration was not confirmed")
+        application.getSharedPreferences("together-push", 0).edit().remove("token").apply()
+        return PushRegistration.REGISTERED
     }
 
     suspend fun refreshIncoming(id: String, notify: Boolean = false) {
@@ -859,6 +871,11 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
 
     fun visible(visible: Boolean) {
         mutable.value = mutable.value.copy(visible = visible)
+        if (!visible) {
+            chatViewers.clear()
+            presentedCallMessages.clear()
+            scope.launch { updateChatNotification() }
+        }
         if (listening) connect() else stop()
     }
 
@@ -968,7 +985,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 }
                 if (partner != null && (previousPartner != partner || reconnecting))
                     TogetherMessagingService.register(application)
-                mutable.value = mutable.value.copy(connected = fromSocket || mutable.value.connected, partner = partner?.let(::displayedPartnerName), online = message.optBoolean("online"), ring = ring, requesting = if (ring != null) null else mutable.value.requesting,
+                mutable.value = mutable.value.copy(connected = fromSocket || mutable.value.connected, partner = partner?.let(::displayedPartnerName), online = message.optBoolean("online"), reachableInBackground = message.optBoolean("reachableInBackground"), ring = ring, requesting = if (ring != null) null else mutable.value.requesting,
                     launch = mutable.value.launch.takeIf { partner != null },
                     vanishAvailable = verifiedChat != null && message.optBoolean("vanishV1"),
                     vanishSession = message.optString("vanishSession").takeIf {

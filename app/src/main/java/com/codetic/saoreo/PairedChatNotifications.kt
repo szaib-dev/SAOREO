@@ -205,6 +205,7 @@ internal object PairedChatNotifications {
         manager.cancel(MESSAGE_NOTIFICATION) // Remove the untagged notification left by the previous version.
         try {
             manager.notify(peer.conversation, MESSAGE_NOTIFICATION, builder.build())
+            android.util.Log.i("TogetherDelivery", "Chat notification posted")
         } catch (_: SecurityException) {
             return // The user can revoke notification permission while this snapshot is built.
         }

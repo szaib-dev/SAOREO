@@ -294,7 +294,7 @@ internal fun VanishConversation(pairing: TogetherPairing, modifier: Modifier, ac
                                                 DisposableEffect(mediaBytes) {
                                                     onDispose { synchronized(mediaBytes) { mediaBytes.fill(0) } }
                                                 }
-                                                VanishMediaPreview(mediaBytes, media) { shown = true }
+                                                VanishMediaPreview(mediaBytes, media, close = { opened = null }) { shown = true }
                                             }
                                             if (unavailable) Text("Media unavailable")
                                         }

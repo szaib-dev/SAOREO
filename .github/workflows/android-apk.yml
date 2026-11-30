@@ -39,11 +39,42 @@ jobs:
         run: |
           bash tools/build-offline-encoder.sh "$ANDROID_HOME/ndk/28.2.13676358" arm64-v8a
           bash tools/build-whisper.sh "$ANDROID_HOME/ndk/28.2.13676358" arm64-v8a
-      - name: Compile and test APK
-        run: bash gradlew --no-daemon -PsaoreoAbi=arm64-v8a -PsaoreoUnsigned=true :app:testDebugUnitTest :app:assembleDebug
-      - name: Upload APK
+      - name: Compile and test
+        run: bash gradlew --no-daemon -PsaoreoAbi=arm64-v8a -PsaoreoUnsigned=true -PsaoreoLocalWithoutFirebase=true :app:testDebugUnitTest
+      - name: Build signed ARM64 update
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          FIREBASE_ANDROID_CONFIG: ${{ secrets.SAOREO_FIREBASE_ANDROID_CONFIG }}
+          SAOREO_KEYSTORE_BASE64: ${{ secrets.SAOREO_KEYSTORE_BASE64 }}
+          SAOREO_KEY_ALIAS: ${{ secrets.SAOREO_KEY_ALIAS }}
+          SAOREO_KEYSTORE_PASSWORD: ${{ secrets.SAOREO_KEYSTORE_PASSWORD }}
+          SAOREO_KEY_PASSWORD: ${{ secrets.SAOREO_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$FIREBASE_ANDROID_CONFIG"
+          test -n "$SAOREO_KEYSTORE_BASE64"
+          umask 077
+          signing_dir="$(mktemp -d)"
+          trap 'rm -rf "$signing_dir"; rm -f app/google-services.json' EXIT
+          printf '%s' "$FIREBASE_ANDROID_CONFIG" > app/google-services.json
+          printf '%s' "$SAOREO_KEYSTORE_BASE64" | base64 -d > "$signing_dir/original.keystore"
+          bash gradlew --no-daemon -PsaoreoAbi=arm64-v8a -PsaoreoUnsigned=true :app:assembleDebug
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/zipalign" -f -P 16 4 app/build/outputs/apk/debug/app-debug-unsigned.apk "$signing_dir/aligned.apk"
+          "$tools/apksigner" sign --ks "$signing_dir/original.keystore" --ks-key-alias "$SAOREO_KEY_ALIAS" \
+            --ks-pass env:SAOREO_KEYSTORE_PASSWORD --key-pass env:SAOREO_KEY_PASSWORD \
+            --out "$RUNNER_TEMP/SAOREO-arm64.apk" "$signing_dir/aligned.apk"
+          "$tools/zipalign" -c -P 16 4 "$RUNNER_TEMP/SAOREO-arm64.apk"
+          "$tools/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/SAOREO-arm64.apk" | tee "$signing_dir/verify"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: cba3c28327eb2901838cc40e01503c072b0fefc369e93ecd8a3d12cc3ee34978' "$signing_dir/verify"
+          cd "$RUNNER_TEMP"
+          sha256sum SAOREO-arm64.apk > SAOREO-arm64.apk.sha256
+      - name: Upload signed APK
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: SAOREO-arm64-unsigned-${{ github.sha }}
-          path: app/build/outputs/apk/debug/app-debug-unsigned.apk
+          name: SAOREO-arm64-signed-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/SAOREO-arm64.apk
+            ${{ runner.temp }}/SAOREO-arm64.apk.sha256
           if-no-files-found: error
