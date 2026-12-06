@@ -171,7 +171,10 @@ class TogetherActivity : ComponentActivity() {
             })
     }
     internal var showingExternalPicker = false
-    private var currentSession: TogetherSession? = null
+    private var currentSession by mutableStateOf<TogetherSession?>(null)
+    private var missingCallAccess by mutableStateOf(emptyList<TogetherPermission>())
+    private var callAccessSettingsError by mutableStateOf(false)
+    private var pendingTogetherIntent: Intent? = null
     private var initialInvite by mutableStateOf("")
     private var pairLink by mutableStateOf<PairLink?>(null)
     private var notificationAnswer by mutableStateOf<String?>(null)
@@ -182,22 +185,27 @@ class TogetherActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        readLink(intent)
-        val session = TogetherSessionHost.acquire(application)
-        currentSession = session
+        pendingTogetherIntent = intent
+        refreshCallAccess()
         pipMode = isInPictureInPictureMode
         setContent {
             val app = application as SaoreoApp
             val settings by app.preferences.flow.collectAsStateWithLifecycle(Settings())
             val togetherTheme by pairing.appearance.theme.collectAsStateWithLifecycle()
-            LaunchedEffect(session) {
-                if (initialInvite.isBlank() && pairLink == null && notificationAnswer == null && !intent.hasExtra(EXTRA_SHOW_RING)) {
-                    session.restoreGame()
-                }
-            }
             AppTheme(settings.copy(theme = togetherTheme.mode.name)) {
                 PairedConversationTheme(togetherTheme) {
                     Surface(Modifier.fillMaxSize()) {
+                        if (missingCallAccess.isNotEmpty()) {
+                            TogetherPermissionsScreen(missingCallAccess, callAccessSettingsError,
+                                { callAccessSettingsError = !it.openSettings(this@TogetherActivity) }, ::finish)
+                            return@Surface
+                        }
+                        val session = currentSession ?: return@Surface
+                        LaunchedEffect(session) {
+                            if (initialInvite.isBlank() && pairLink == null && notificationAnswer == null && !intent.hasExtra(EXTRA_SHOW_RING)) {
+                                session.restoreGame()
+                            }
+                        }
                         Box(Modifier.fillMaxSize()) {
                             val calling by session.callController.state.collectAsState()
                             val room by session.state.collectAsState()
@@ -268,15 +276,17 @@ class TogetherActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        readLink(intent)
+        pendingTogetherIntent = intent
+        refreshCallAccess()
         if (intent.action == EXTRA_RESTORE_ACTIVE_CALL && currentSession?.callController?.state?.value?.active == true)
             expandFloatingCall()
     }
 
     override fun onResume() {
         super.onResume()
-        currentSession?.callController?.background(false)
-        pairing.visible(true)
+        refreshCallAccess()
+        if (missingCallAccess.isEmpty()) currentSession?.callController?.background(false)
+        pairing.visible(missingCallAccess.isEmpty())
     }
 
     override fun onPause() {
@@ -284,6 +294,19 @@ class TogetherActivity : ComponentActivity() {
             unlocked = false
         pairing.visible(false)
         super.onPause()
+    }
+
+    private fun refreshCallAccess() {
+        missingCallAccess = missingTogetherPermissions(this)
+        if (missingCallAccess.isNotEmpty()) {
+            setShowWhenLocked(false)
+            setTurnScreenOn(false)
+            return
+        }
+        callAccessSettingsError = false
+        if (currentSession == null) currentSession = TogetherSessionHost.acquire(application)
+        pendingTogetherIntent?.let(::readLink)
+        pendingTogetherIntent = null
     }
 
     private fun readLink(intent: Intent) {

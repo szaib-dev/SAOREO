@@ -87,7 +87,7 @@ internal object TogetherIncomingNotifications {
             setSound(null, null)
             enableVibration(false)
         })
-        notifications.createNotificationChannel(NotificationChannel(RING, "Together calls and invites", NotificationManager.IMPORTANCE_HIGH).apply {
+        notifications.createNotificationChannel(NotificationChannel(RING_CHANNEL, "Together calls and invites", NotificationManager.IMPORTANCE_HIGH).apply {
             setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
                 AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build())
             enableVibration(true)
@@ -95,7 +95,7 @@ internal object TogetherIncomingNotifications {
         // Let SystemUI apply DND and priority exceptions to the regular ringtone channel.
         val quiet = ring.silent || pairing.state.value.visible ||
             context.getSystemService(AudioManager::class.java).ringerMode == AudioManager.RINGER_MODE_SILENT
-        val channel = if (quiet) SILENT_RING else RING
+        val channel = if (quiet) SILENT_RING else RING_CHANNEL
         if (notifications.getNotificationChannel(channel).importance == NotificationManager.IMPORTANCE_NONE) {
             Log.i("TogetherDelivery", "event=notification_skipped call_id=${ring.id} reason=channel_blocked")
             return false
@@ -199,7 +199,7 @@ internal object TogetherIncomingNotifications {
 
     private const val RING_KEY = "saoreo.ring-id"
     private const val RING_QUIET_KEY = "saoreo.ring-quiet"
-    private const val RING = "together-incoming"
+    const val RING_CHANNEL = "together-incoming"
     private const val SILENT_RING = "together-incoming-silent-v2"
     private const val RING_ID = 83
     private const val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
