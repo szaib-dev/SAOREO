@@ -2,9 +2,7 @@ package com.codetic.saoreo
 
 import android.Manifest
 import android.app.NotificationManager
-import android.content.Intent
 import android.net.Uri
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
@@ -22,7 +20,7 @@ import org.junit.Test
 import java.util.UUID
 
 class BackgroundCallNotificationTest {
-    @Test fun closedActivityReceivesSilentDndCallAndCallerGetsRingState() = runBlocking<Unit> {
+    @Test fun closedActivityReceivesFirebaseCallWithoutFullScreenDuringDnd() = runBlocking<Unit> {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val key = InstrumentationRegistry.getArguments().getString("togetherKey")
         assumeTrue(key != null)
@@ -60,20 +58,32 @@ class BackgroundCallNotificationTest {
                     app.pairing.visible(true)
                 }
                 withTimeout(15000) { app.pairing.state.first { it.connected && it.online } }
+                val callerState = Request.Builder().url("$TOGETHER_SERVER/together/api/pair/state")
+                    .header("Authorization", "Bearer $token")
+                    .post("{}".toRequestBody("application/json".toMediaType())).build()
+                withTimeout(30000) {
+                    while (!withContext(Dispatchers.IO) {
+                        client.newCall(callerState).execute().use {
+                            it.isSuccessful && JSONObject(it.body!!.string()).optBoolean("reachableInBackground")
+                        }
+                    }) delay(250)
+                }
                 activity.moveToState(Lifecycle.State.CREATED)
                 withContext(Dispatchers.Main) { app.pairing.visible(false) }
                 instrumentation.uiAutomation.executeShellCommand("cmd notification set_dnd on").close()
                 socket!!.send(JSONObject().put("type", "ring").put("kind", "video").toString())
-                val outgoingRing = event { it.optJSONObject("ring")?.optBoolean("incoming") == false }
-                    .getJSONObject("ring").getString("id")
-                app.pairing.refreshIncoming(outgoingRing, notify = true)
+                val outgoingRing = event { it.optJSONObject("ring")?.optBoolean("incoming") == false }.getJSONObject("ring")
+                assertFalse(outgoingRing.optBoolean("delivered"))
                 val ring = withTimeout(15000) { app.pairing.state.first { it.ring?.incoming == true }.ring!! }
+                assertEquals(outgoingRing.getString("id"), ring.id)
                 val notifications = app.getSystemService(NotificationManager::class.java)
                 withTimeout(10000) { while (notifications.activeNotifications.none { it.id == 83 }) delay(100) }
                 val notification = notifications.activeNotifications.single { it.id == 83 }.notification
-                assertEquals(R.drawable.ic_call_incoming_notification, notification.smallIcon.resId)
-                assertNull(notifications.getNotificationChannel(notification.channelId).sound)
+                assertEquals(incomingCallIcon(PairKind.VIDEO), notification.smallIcon.resId)
                 assertNull(notification.fullScreenIntent)
+                event { message ->
+                    message.optJSONObject("ring")?.let { it.optString("id") == ring.id && it.optBoolean("delivered") } == true
+                }
                 withContext(Dispatchers.Main) { app.pairing.visible(true); app.pairing.answer(ring.id, false) }
                 withTimeout(10000) { app.pairing.state.first { it.ring == null } }
                 withContext(Dispatchers.Main) { app.pairing.ring(PairKind.AUDIO) }
