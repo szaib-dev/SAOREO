@@ -53,8 +53,23 @@ internal fun FloatingTogetherCall(call: TogetherCall, calling: TogetherCallState
                 }.clickable(onClickLabel = "Return to video call", onClick = expand)) {
                 CameraTile(partner, calling.remoteVideo, remoteVideoOn, call, false,
                     Modifier.fillMaxSize(), fill = !calling.remoteSharing, showLabel = false, rounded = false, clipVideo = true)
-
+                if (calling.partnerMicMuted) {
+                    Surface(Modifier.align(Alignment.BottomEnd).padding(6.dp), shape = RoundedCornerShape(12.dp)) {
+                        Icon(painterResource(R.drawable.ic_mic_off), "Partner is muted", Modifier.padding(4.dp).size(16.dp))
+                    }
+                }
             }
+        }
+    }
+}
+
+@Composable
+internal fun PartnerMutedPill(modifier: Modifier = Modifier) {
+    Surface(modifier, shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = .90f)) {
+        Row(Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(painterResource(R.drawable.ic_mic_off), null, Modifier.size(13.dp))
+            Text("Partner is muted", style = MaterialTheme.typography.labelSmall)
         }
     }
 }

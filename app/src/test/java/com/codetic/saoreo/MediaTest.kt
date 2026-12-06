@@ -110,4 +110,36 @@ class MediaTest {
         assertEquals("0", selected.getJSONArray("formats").getJSONObject(0).getString("format_id"))
         assertEquals("Public reel", selected.getString("title"))
     }
+
+    @Test fun recognizesInstagramEmbedsAndDirectXBroadcasts() {
+        assertEquals("https://www.instagram.com/p/9o6LshA7zy/",
+            MediaLink.parse("https://instagram.com/p/9o6LshA7zy/embed/")?.url)
+        assertEquals(Source.X, MediaLink.parse("https://x.com/i/broadcasts/1MKgNNXAZdmxL")?.source)
+    }
+
+    @Test fun xHlsAudioCanCombineWithVideoAndBeExportedSeparately() {
+        assertTrue(isAudioContainer("mp4", "none"))
+        assertFalse(isAudioContainer("mp4", null))
+        val audio = Choice("hls-audio-128000-Audio", null, "mp4", null, audioOnly = true)
+        val video = Choice("hls-716", 720, "mp4", null, hasAudio = false)
+        val choices = outputChoices(listOf(video), listOf(audio))
+        assertEquals("hls-716+hls-audio-128000-Audio", choices.first().selector)
+        assertTrue(choices.first().requiresAudio)
+        assertEquals("mp3:hls-audio-128000-Audio", choices.last().id)
+    }
+
+    @Test fun aChangedFormatIdCanKeepThePreviouslySelectedOutput() {
+        val options = listOf(Choice("new", 720, "mp4", null), Choice("other", 1080, "mp4", null))
+        assertEquals("new", equivalentQueuedChoice(options, "720p · MP4 · Size unavailable")?.id)
+        assertNull(equivalentQueuedChoice(options, "480p · MP4 · Size unavailable"))
+        assertNull(equivalentQueuedChoice(options, "720p · WEBM · Size unavailable"))
+    }
+
+    @Test fun metadataRetryDistinguishesTransientFailuresFromPlatformResponses() {
+        assertTrue(retryPublicMetadata("The read operation timed out"))
+        assertTrue(retryPublicMetadata("Tunnel connection failed: 502 Bad Gateway"))
+        assertFalse(retryPublicMetadata("HTTP Error 500: Domain Not Found"))
+        assertFalse(retryPublicMetadata("HTTP Error 429: Too Many Requests"))
+        assertFalse(retryPublicMetadata("This post requires login"))
+    }
 }

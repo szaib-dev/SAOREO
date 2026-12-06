@@ -32,9 +32,7 @@ import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
 import java.util.Locale
 
-private val CallAccent = Color(0xFFC2B1FF)
-private val CallGlass = Color(0xBA211E2A)
-private val CallGlassBorder = Color(0x35E4DCFA)
+private val CallGlass = Color(0xDB202229)
 private enum class CallPanelContent { OPTIONS, AUDIO, VIDEO }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -59,7 +57,7 @@ internal fun TogetherCallView(
         return
     }
     val localVideoOn = calling.camera || calling.sharing
-    val peerVideoOn = peer?.camera == true
+    val peerVideoOn = peer?.camera == true || calling.remoteSharing
     val localName = if (calling.sharing) "Your screen" else "You"
     val peerName = peer?.name ?: "Partner"
     var controlsVisible by rememberSaveable(room.room) { mutableStateOf(true) }
@@ -72,6 +70,10 @@ internal fun TogetherCallView(
     var previewX by rememberSaveable(room.room) { mutableFloatStateOf(1f) }
     var previewY by rememberSaveable(room.room) { mutableFloatStateOf(0f) }
     val localMain = localFocused && !previewHidden && localVideoOn && peerVideoOn
+    val cameraVisible = if (localMain) calling.localVideo != null else peerVideoOn && calling.remoteVideo != null
+    val colors = MaterialTheme.colorScheme
+    val chrome = if (cameraVisible) Color.Black else colors.background
+    val foreground = if (cameraVisible) Color.White else colors.onBackground
     val hasPreview = localVideoOn && !previewHidden
     val showControls = controlsVisible || chatOpen || panel != null
     var touchedAt by remember { mutableLongStateOf(0L) }
@@ -93,7 +95,7 @@ internal fun TogetherCallView(
     LaunchedEffect(chatOpen, messages.lastOrNull()?.id) {
         if (chatOpen && messages.isNotEmpty()) scroll.scrollToItem(messages.lastIndex)
     }
-    Column(modifier.fillMaxSize().background(Color.Black)) {
+    Column(modifier.fillMaxSize().background(colors.background)) {
         BoxWithConstraints(Modifier.fillMaxWidth().weight(if (chatOpen) 0.55f else 1f)) {
             val compactCallChat = chatOpen && maxHeight < 240.dp
             val insetSides = WindowInsets.safeDrawing.asPaddingValues()
@@ -117,7 +119,7 @@ internal fun TogetherCallView(
                     Surface(Modifier.size(86.dp), shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                         Box(contentAlignment = Alignment.Center) { Icon(painterResource(R.drawable.ic_call), null, Modifier.size(35.dp)) }
                     }
-                    Text(peer?.name ?: "Partner", color = Color.White, style = MaterialTheme.typography.headlineSmall)
+                    Text(peer?.name ?: "Partner", color = foreground, style = MaterialTheme.typography.headlineSmall)
                 }
             } else CameraTile(
                 if (localMain) localName else peerName,
@@ -155,32 +157,39 @@ internal fun TogetherCallView(
                     clipVideo = true,
                 )
             }
-            TogetherChatPreviewStack(chatPreviews,
+            Column(
                 Modifier.align(Alignment.TopCenter).zIndex(2f)
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                    .padding(top = if (showControls) 64.dp else 12.dp, start = 16.dp, end = 16.dp))
+                    .padding(top = if (showControls) 64.dp else 12.dp, start = 16.dp, end = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (calling.partnerMicMuted) PartnerMutedPill()
+                TogetherChatPreviewStack(chatPreviews)
+            }
             if (showControls) {
                 Row(Modifier.fillMaxWidth().align(Alignment.TopCenter)
-                    .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .78f), Color.Transparent)))
+                    .background(Brush.verticalGradient(listOf(chrome.copy(alpha = .86f), Color.Transparent)))
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                     .padding(horizontal = 18.dp, vertical = if (compactCallChat) 4.dp else 12.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     if (standaloneKind == null) Surface(
-                        onClick = onBack, shape = CircleShape, color = CallGlass, contentColor = Color.White,
-                        border = BorderStroke(1.dp, CallGlassBorder), modifier = Modifier.size(48.dp),
+                        onClick = onBack, shape = CircleShape,
+                        color = if (cameraVisible) CallGlass else colors.surfaceContainerHighest, contentColor = foreground,
+                        border = BorderStroke(1.dp, foreground.copy(alpha = .13f)), modifier = Modifier.size(48.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back to watch room")
                         }
                     }
                     Column(Modifier.weight(1f)) {
-                        CallHeader(standaloneKind, calling, calling.mediaWarning ?: connectionNotice, calling.connectedAtMs)
+                        CallHeader(standaloneKind, calling, calling.mediaWarning ?: connectionNotice, calling.connectedAtMs, cameraVisible)
                         if (calling.retryAvailable && !compactCallChat) TextButton(call::retryConnection) { Text("Retry connection") }
                     }
                 }
                 val safeSides = if (chatOpen) WindowInsetsSides.Horizontal else WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
                 Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().zIndex(3f)
-                    .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .88f))))
+                    .background(Brush.verticalGradient(listOf(Color.Transparent, chrome.copy(alpha = .90f))))
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(safeSides))
                     .padding(top = 12.dp, bottom = if (chatOpen) 8.dp else 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -190,21 +199,21 @@ internal fun TogetherCallView(
                         horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
                         CallAction(if (calling.mic) R.drawable.ic_mic else R.drawable.ic_mic_off,
                             if (calling.mic) "Mute microphone" else "Unmute microphone",
-                            { call.microphone(!calling.mic) }, enabled = calling.active, selected = calling.active && !calling.mic)
+                            { call.microphone(!calling.mic) }, enabled = calling.active, selected = calling.active && !calling.mic, overVideo = cameraVisible)
                         if (standaloneKind != PairKind.AUDIO) CallAction(
                             if (calling.camera) R.drawable.ic_camera else R.drawable.ic_camera_off,
-                            if (calling.camera) "Turn camera off" else "Turn camera on", toggleCamera, enabled = calling.active)
+                            if (calling.camera) "Turn camera off" else "Turn camera on", toggleCamera, enabled = calling.active, overVideo = cameraVisible)
                         if (standaloneKind != PairKind.AUDIO || calling.videoUpgraded) CallAction(R.drawable.ic_camera_flip, "Switch camera", {
                             touchedAt = SystemClock.elapsedRealtime()
                             call.flip()
-                        }, enabled = calling.active && calling.camera)
+                        }, enabled = calling.active && calling.camera, overVideo = cameraVisible)
                         CallAction(R.drawable.ic_chat, if (chatOpen) "Close call chat" else "Open call chat", {
                             panel = null
                             toggleChat()
-                        }, selected = chatOpen)
+                        }, selected = chatOpen, overVideo = cameraVisible)
                         CallAction(R.drawable.ic_call_options, "Call options", {
                             panel = if (panel == CallPanelContent.OPTIONS) null else CallPanelContent.OPTIONS
-                        }, selected = panel == CallPanelContent.OPTIONS)
+                        }, selected = panel == CallPanelContent.OPTIONS, overVideo = cameraVisible)
                         CallAction(R.drawable.ic_call_end, "End call", endCall, destructive = true)
                     }
                 }
@@ -255,7 +264,7 @@ internal fun TogetherCallView(
 }
 
 @Composable
-private fun CallHeader(kind: PairKind?, calling: TogetherCallState, connectionNotice: String?, connectedAt: Long) {
+private fun CallHeader(kind: PairKind?, calling: TogetherCallState, connectionNotice: String?, connectedAt: Long, overVideo: Boolean) {
     var seconds by remember(connectedAt) { mutableLongStateOf(0L) }
     LaunchedEffect(connectedAt) {
         if (connectedAt <= 0L) return@LaunchedEffect
@@ -272,12 +281,14 @@ private fun CallHeader(kind: PairKind?, calling: TogetherCallState, connectionNo
         else -> calling.connection
     }
     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        Text(if (kind == PairKind.AUDIO) "Audio call" else "Video call", color = Color.White,
+        Text(if (kind == PairKind.AUDIO) "Audio call" else "Video call",
+            color = if (overVideo) Color.White else MaterialTheme.colorScheme.onBackground,
             style = MaterialTheme.typography.titleMedium)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             Box(Modifier.size(7.dp).background(
                 if (connected && connectionNotice == null) Color(0xFF9BE477) else Color(0xFFF3BE78), CircleShape))
-            Text(status, color = Color(0xFFE2DDEA), style = MaterialTheme.typography.labelMedium)
+            Text(status, color = if (overVideo) Color(0xFFE2E4EA) else MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.labelMedium)
         }
     }
 }
@@ -285,21 +296,24 @@ private fun CallHeader(kind: PairKind?, calling: TogetherCallState, connectionNo
 @Composable
 private fun CallAction(
     @DrawableRes icon: Int, description: String, onClick: () -> Unit,
-    enabled: Boolean = true, selected: Boolean = false, destructive: Boolean = false, size: Int = 48,
+    enabled: Boolean = true, selected: Boolean = false, destructive: Boolean = false, size: Int = 48, overVideo: Boolean = false,
 ) {
+    val colors = MaterialTheme.colorScheme
     val color = when {
-        destructive -> Color(0xFFFF2E48)
-        selected -> Color(0xFF473765)
-        else -> CallGlass
+        destructive -> Color(0xFFC92F40)
+        selected -> colors.primaryContainer
+        overVideo -> CallGlass
+        else -> colors.surfaceContainerHighest
     }
-    val border = when {
-        destructive -> Color(0xFFF87180)
-        selected -> CallAccent
-        else -> CallGlassBorder
+    val foreground = when {
+        destructive -> Color.White
+        selected -> colors.primary
+        overVideo -> Color.White
+        else -> colors.onSurface
     }
     Surface(onClick = onClick, enabled = enabled, modifier = Modifier.size(size.dp), shape = CircleShape,
-        color = color, contentColor = if (enabled) Color.White else Color.White.copy(alpha = .38f),
-        border = BorderStroke(1.dp, border)) {
+        color = color, contentColor = foreground.copy(alpha = if (enabled) 1f else .43f),
+        border = BorderStroke(1.dp, foreground.copy(alpha = if (selected) .65f else .14f))) {
         Box(contentAlignment = Alignment.Center) {
             Icon(painterResource(icon), description, Modifier.size(if (size < 48) 20.dp else 23.dp))
         }

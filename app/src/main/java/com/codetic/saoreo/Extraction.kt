@@ -115,9 +115,19 @@ class Extractor(private val context: Context) {
                 cancellableIo { try { directPreview(link) } catch (_: IOException) { null } }
             } else null
             page?.second?.let { return@withTimeout addDirectSizes(page.first.source, it) }
-            val json = run(page?.first ?: link, timeout, trace = trace) {
+            suspend fun metadata() = run(page?.first ?: link, timeout, trace = trace) {
                 addOption("--dump-single-json")
                 addOption("--skip-download")
+            }
+            val json = try {
+                metadata()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                if (link.source !in setOf(Source.X, Source.INSTAGRAM) || !retryPublicMetadata(failure.message)) throw failure
+                delay(400)
+                Log.i(TAG, "metadata_retry source=${link.source.name}")
+                metadata()
             }
             val parseStart = SystemClock.elapsedRealtimeNanos()
             jsonPreview(json, trace, link.source).also {
@@ -315,7 +325,7 @@ class Extractor(private val context: Context) {
             if (link.source == Source.INSTAGRAM && !choice.audioOnly && choice.extension == "mp4") {
                 // Resolve each format from the public post with its current metadata and CDN headers.
                 // A completed download can still fail Android validation, so isolate each attempt.
-                val formats = instagramVideoFormats(choice.requiresAudio)
+                val formats = (listOf(id) + instagramVideoFormats(choice.requiresAudio)).distinct()
                 var lastFailure: IOException? = null
                 for ((index, format) in formats.withIndex()) {
                     val attempt = withContext(Dispatchers.IO) {
@@ -532,7 +542,6 @@ class Extractor(private val context: Context) {
         trace?.add("app.upstream_formats_${formats?.length() ?: 0}")
         val video = mutableListOf<Choice>()
         val videoExtensions = setOf("mp4", "webm", "mkv", "mov")
-        val audioExtensions = setOf("m4a", "mp3", "webm", "opus", "aac")
         val audio = mutableListOf<Pair<Choice, Double>>()
         for (index in 0 until (formats?.length() ?: 0)) {
             val format = formats?.optJSONObject(index) ?: continue
@@ -548,7 +557,7 @@ class Extractor(private val context: Context) {
             val audioCodec = format.optString("acodec").takeUnless { it.isBlank() || it == "null" }
             val hasVideo = videoCodec?.let { it != "none" } ?: (ext in videoExtensions)
             val hasAudio = audioCodec?.takeUnless { source == Source.INSTAGRAM && it == "unknown" }
-                ?.let { it != "none" } ?: (!hasVideo && ext in audioExtensions || hasVideo && source != Source.INSTAGRAM)
+                ?.let { it != "none" } ?: (!hasVideo && isAudioContainer(ext, videoCodec) || hasVideo && source != Source.INSTAGRAM)
             val bitrate = format.optDouble("tbr", 0.0)
             val size = expectedSize(
                 format.optLong("filesize"), format.optLong("filesize_approx"),
@@ -570,7 +579,7 @@ class Extractor(private val context: Context) {
                 audioOnly = !hasVideo, hasAudio = hasAudio, reusableStreams = listOfNotNull(replay),
                 requiresAudio = hasAudio && audioCodec != null)
             if (hasVideo && ext in videoExtensions) video += choice
-            if (!hasVideo && hasAudio && ext in audioExtensions) {
+            if (!hasVideo && hasAudio && isAudioContainer(ext, videoCodec)) {
                 audio += choice to bitrate
             }
         }
@@ -617,8 +626,8 @@ class Extractor(private val context: Context) {
     }
 
     companion object {
-        internal const val ENGINE_VERSION = "2026.11.20.232656"
-        private const val ENGINE_SHA256 = "03f4e98b9d65d41c509235666439fb3d2f51fb0d10892a06c764ad9def770f0d"
+        internal const val ENGINE_VERSION = "2026.12.06"
+        private const val ENGINE_SHA256 = "72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d"
         private const val TAG = "SAOREO"
         private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"
     }

@@ -55,7 +55,8 @@ data class MediaLink(val url: String, val source: Source) {
                     val media = setOf("p", "reel", "reels", "tv")
                     (sections.size == 2 && sections[0] in media + "share" &&
                         !(sections[0] in setOf("reel", "reels") && sections[1] == "audio")) ||
-                        (sections.size == 3 && (sections[0] == "share" &&
+                        (sections.size == 3 && (sections[0] in media && sections[2] in setOf("embed", "embed_captioned") ||
+                            sections[0] == "share" &&
                             sections[1] in setOf("p", "reel", "reels") ||
                             sections[0].matches(Regex("[A-Za-z0-9._]+")) && sections[0] !in media + "share" &&
                             sections[1] in media))
@@ -66,6 +67,7 @@ data class MediaLink(val url: String, val source: Source) {
                     else -> sections.size >= 3 && sections[0].startsWith("@") && sections[1] == "video"
                 }
                 Source.X -> sections.size >= 3 && sections[1] == "status" ||
+                    sections.size == 3 && sections.take(2) == listOf("i", "broadcasts") ||
                     sections.size == 4 && sections[0] == "i" && sections[1] == "web" && sections[2] == "status"
                 Source.SNAPCHAT -> sections.size >= 2 && sections.first() == "spotlight"
                 Source.PINTEREST -> if (matches("pin.it")) sections.size == 1
@@ -76,8 +78,11 @@ data class MediaLink(val url: String, val source: Source) {
             val query = uri.rawQuery?.let { "?$it" }.orEmpty()
             if (source == Source.INSTAGRAM) {
                 val media = setOf("p", "reel", "reels", "tv")
-                val canonicalParts = if (sections.size == 3 && sections[0] != "share" && sections[1] in media)
-                    sections.drop(1) else sections
+                val canonicalParts = when {
+                    sections.size == 3 && sections[0] in media && sections[2] in setOf("embed", "embed_captioned") -> sections.take(2)
+                    sections.size == 3 && sections[0] != "share" && sections[1] in media -> sections.drop(1)
+                    else -> sections
+                }
                 val canonical = if (canonicalParts.first() == "reels") listOf("reel", canonicalParts[1]) else canonicalParts
                 return MediaLink("https://www.instagram.com/${canonical.joinToString("/")}/$query", source)
             }
@@ -144,10 +149,15 @@ data class Preview(
     val choices: List<Choice>,
 )
 
+private val audioContainers = setOf("m4a", "mp3", "webm", "opus", "aac")
+
+internal fun isAudioContainer(extension: String, videoCodec: String?): Boolean =
+    extension in audioContainers || extension == "mp4" && videoCodec == "none"
+
 internal fun outputChoices(video: List<Choice>, sortedAudio: List<Choice>): List<Choice> {
     val mp4Choices = video.map { item ->
         val compatibleTrack = when (item.extension) {
-            "mp4", "mov" -> sortedAudio.firstOrNull { it.extension in setOf("m4a", "aac") }
+            "mp4", "mov" -> sortedAudio.firstOrNull { it.extension in setOf("m4a", "aac", "mp4") }
             "webm" -> sortedAudio.firstOrNull { it.extension in setOf("webm", "opus") }
             else -> sortedAudio.firstOrNull()
         }
@@ -189,9 +199,25 @@ fun selectChoice(choices: List<Choice>, quality: Quality, preferred: String): Ch
             .thenBy { it.extension == preferred })
 }
 
+internal fun equivalentQueuedChoice(choices: List<Choice>, detail: String?): Choice? {
+    val match = Regex("""^(Video|Audio|\d+p) · ([A-Za-z0-9]+) · """).find(detail.orEmpty()) ?: return null
+    val kind = match.groupValues[1]
+    val height = kind.removeSuffix("p").toIntOrNull()
+    return choices.firstOrNull { choice ->
+        choice.imageUrl == null && choice.audioOnly == (kind == "Audio") && choice.height == height &&
+            choice.extension.equals(match.groupValues[2], ignoreCase = true)
+    }
+}
+
 fun safeName(title: String): String = title
     .replace(Regex("""[^\p{L}\p{N} _().-]"""), "_")
     .take(90).trim(' ', '.').ifEmpty { "SAOREO media" }
+
+internal fun retryPublicMetadata(detail: String?): Boolean {
+    val message = detail.orEmpty().lowercase(Locale.ROOT)
+    return "timed out" in message || "connection reset" in message ||
+        Regex("""(?:http error|tunnel connection failed:) 50[234]\b""").containsMatchIn(message)
+}
 
 fun mediaFailure(detail: String?): String {
     val text = detail.orEmpty().lowercase(Locale.ROOT)

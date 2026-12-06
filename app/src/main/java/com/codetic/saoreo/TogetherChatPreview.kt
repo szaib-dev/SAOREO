@@ -10,7 +10,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -42,15 +41,16 @@ internal fun rememberCallChatPreviews(room: TogetherState, enabled: Boolean, ser
 
 @Composable
 internal fun TogetherChatPreviewStack(messages: List<TogetherChat>, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
     Column(modifier.widthIn(max = 420.dp).animateContentSize(),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         for (message in messages) key(message.id) {
             Surface(
                 modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
                 shape = RoundedCornerShape(16.dp),
-                color = Color(0xCC211E2A),
-                contentColor = Color.White,
-                border = BorderStroke(1.dp, Color.White.copy(alpha = .16f)),
+                color = colors.surfaceContainerHighest,
+                contentColor = colors.onSurface,
+                border = BorderStroke(1.dp, colors.onSurface.copy(alpha = .16f)),
             ) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
                     Text(message.text, style = MaterialTheme.typography.bodyMedium,

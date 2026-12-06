@@ -1750,19 +1750,19 @@
         {
             "type": "application",
             "name": "yt-dlp",
-            "version": "2026.11.20.232656",
+            "version": "2026.12.06",
             "bom-ref": "bundled:yt-dlp",
             "hashes": [
                 {
                     "alg": "SHA-256",
-                    "content": "03f4e98b9d65d41c509235666439fb3d2f51fb0d10892a06c764ad9def770f0d"
+                    "content": "72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d"
                 }
             ]
         },
         {
             "type": "library",
             "name": "yt-dlp-ejs",
-            "version": "0.8.0",
+            "version": "0.9.0",
             "bom-ref": "bundled:yt-dlp-ejs"
         },
         {

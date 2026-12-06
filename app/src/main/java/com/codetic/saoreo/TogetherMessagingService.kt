@@ -31,7 +31,11 @@ class TogetherMessagingService : FirebaseMessagingService() {
             scheduleWake(applicationContext, id, expedite = false, resolved = true)
             return
         }
-        if (!pairing.resumeAvailabilityAtBoot) return
+        if (!pairing.resumeAvailabilityAtBoot) {
+            Log.i("TogetherDelivery", "Call push ignored: background calling disabled")
+            return
+        }
+        Log.i("TogetherDelivery", "Call push received priority=${message.priority}")
         scheduleWake(applicationContext, id, expedite = message.priority == RemoteMessage.PRIORITY_HIGH)
     }
 
@@ -79,7 +83,8 @@ class TogetherMessagingService : FirebaseMessagingService() {
         internal fun scheduleInbox(context: Context, expedite: Boolean = false) {
             InboxWake.signal(context)
             val work = WorkManager.getInstance(context)
-            work.enqueueUniqueWork("paired-chat-inbox-v2", ExistingWorkPolicy.KEEP,
+            val workName = if (expedite) "paired-chat-inbox-urgent" else "paired-chat-inbox-v2"
+            work.enqueueUniqueWork(workName, ExistingWorkPolicy.KEEP,
                 InboxWake.request(expedite).build())
             // KEEP can drop a wake-up just as a running worker returns. This
             // second slot drains the persisted signal after the active run ends.
@@ -184,7 +189,17 @@ class CallPushWakeWorker(context: android.content.Context, params: WorkerParamet
         val id = inputData.getString("ring") ?: return Result.failure()
         return try {
             if (inputData.getBoolean("decline", false)) app.pairing.respondRing(id, false)
-            else app.pairing.refreshIncoming(id, notify = true)
+            else {
+                try {
+                    app.pairing.refreshIncoming(id, notify = true)
+                } catch (error: java.io.IOException) {
+                    // A call lasts 30 seconds. Give the first lookup one quick
+                    // retry before handing it back to WorkManager's backoff.
+                    if (runAttemptCount != 0) throw error
+                    kotlinx.coroutines.delay(500)
+                    app.pairing.refreshIncoming(id, notify = true)
+                }
+            }
             Result.success()
         } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
         catch (http: ChatHttpError) {

@@ -20,16 +20,14 @@ class TogetherSettingsPresentationTest {
             compose.activityRule.scenario.onActivity { activity ->
                 activity.setContent {
                     PairedConversationTheme(ChatThemeOption(mode = mode)) {
-                        PairedDetailsTheme {
-                            var filter by remember { mutableStateOf("All") }
-                            var enabled by remember { mutableStateOf(false) }
-                            Box(Modifier.width(320.dp)) {
-                                Column {
-                                    CallHistoryFilters(filter) { filter = it }
-                                    TogetherSettingRow("Fingerprint lock", R.drawable.ic_together_fingerprint, trailing = {
-                                        TogetherSettingToggle("Fingerprint lock", enabled, { enabled = it })
-                                    })
-                                }
+                        var filter by remember { mutableStateOf("All") }
+                        var enabled by remember { mutableStateOf(false) }
+                        Box(Modifier.width(320.dp)) {
+                            Column {
+                                CallHistoryFilters(filter) { filter = it }
+                                TogetherSettingRow("Fingerprint lock", R.drawable.ic_together_fingerprint, trailing = {
+                                    TogetherSettingToggle("Fingerprint lock", enabled, { enabled = it })
+                                })
                             }
                         }
                     }

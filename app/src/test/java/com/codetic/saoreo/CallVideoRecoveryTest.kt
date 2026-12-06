@@ -26,6 +26,7 @@ class CallVideoRecoveryTest {
         assertTrue(sample(42_000).isEmpty())
         assertEquals(listOf(VideoStall.ENCODER), sample(44_000))
         repeat(5) { assertTrue(sample(46_000 + it * 2000L).isEmpty()) }
+        assertEquals(listOf(VideoStall.ENCODER), sample(56_000, bandwidth = null))
     }
 
     @Test fun distinguishesDecoderFromMissingPacketsAndMissingTrackDelivery() {
@@ -38,7 +39,9 @@ class CallVideoRecoveryTest {
         assertEquals(setOf(VideoStall.DECODER), run(VideoFlowSample(decodedFrames = 0.0, receivedBytes = 5000.0), false))
         assertEquals(setOf(VideoStall.INBOUND_SILENCE), run(VideoFlowSample(decodedFrames = 0.0, receivedBytes = 0.0), false))
         assertEquals(setOf(VideoStall.TRACK_DELIVERY), run(VideoFlowSample(decodedFrames = 20.0, receivedBytes = 5000.0), false))
-        assertTrue(run(VideoFlowSample(), false).isEmpty())
+        assertEquals(setOf(VideoStall.INBOUND_SILENCE), run(VideoFlowSample(), false))
+        assertTrue(run(VideoFlowSample(), true).isEmpty())
+        assertTrue(run(VideoFlowSample(), false, false).isEmpty())
         assertTrue(run(VideoFlowSample(decodedFrames = 0.0, receivedBytes = 0.0), false, false).isEmpty())
     }
 

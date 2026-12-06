@@ -79,9 +79,11 @@ internal fun PairedPageHeader(title: String, back: () -> Unit) {
 
 @Composable
 internal fun PartnerAvatar(partner: String, size: Int, online: Boolean = false, picture: File? = null, revision: Int = 0, themeAccent: Color? = null) {
+    val colors = MaterialTheme.colorScheme
+    val accent = themeAccent ?: colors.primary
     Box(Modifier.size(size.dp), contentAlignment = Alignment.Center) {
-        Surface(Modifier.fillMaxSize(), color = themeAccent?.copy(alpha = .17f)?.compositeOver(MaterialTheme.colorScheme.surface) ?: Color(0xff293522),
-            contentColor = themeAccent ?: Color(0xffc9ee65), shape = CircleShape) {
+        Surface(Modifier.fillMaxSize(), color = accent.copy(alpha = .14f).compositeOver(colors.surface),
+            contentColor = accent, shape = CircleShape) {
             Box(contentAlignment = Alignment.Center) {
                 if (picture?.isFile == true) AsyncImage(model = coil.request.ImageRequest.Builder(LocalContext.current)
                     .data(picture).memoryCacheKey(picture.path + revision).build(), contentDescription = null,
@@ -182,7 +184,7 @@ internal fun PartnerInfoPage(pairing: TogetherPairing, state: PairState, back: (
                 Column {
                     PartnerInfoRow("Notifications", R.drawable.ic_profile_bell) { go(PairedPage.Notifications) }
                     HorizontalDivider(Modifier.padding(start = 55.dp, end = 12.dp), color = line)
-                    PartnerInfoRow("Chat theme", R.drawable.ic_profile_image) { go(PairedPage.Theme) }
+                    PartnerInfoRow("Theme", R.drawable.ic_together_palette) { go(PairedPage.Theme) }
                     HorizontalDivider(Modifier.padding(start = 55.dp, end = 12.dp), color = line)
                     PartnerInfoRow("Chat wallpaper", R.drawable.ic_profile_image) { go(PairedPage.Wallpaper) }
                     HorizontalDivider(Modifier.padding(start = 55.dp, end = 12.dp), color = line)
@@ -279,7 +281,8 @@ internal fun TogetherSettingsPage(pairing: TogetherPairing, state: PairState, ba
             }) })
         Spacer(Modifier.height(3.dp))
         TogetherSettingRow("Notifications", R.drawable.ic_profile_bell, action = { go(PairedPage.Notifications) })
-        TogetherSettingRow("Chat theme", R.drawable.ic_together_palette, action = { go(PairedPage.Theme) })
+        TogetherSettingRow("Theme", R.drawable.ic_together_palette, "Appearance and accent for Together",
+            action = { go(PairedPage.Theme) })
         TogetherSettingRow("Chat wallpaper", R.drawable.ic_profile_image, action = { go(PairedPage.Wallpaper) })
         TogetherSettingRow("Storage and backup", R.drawable.ic_together_storage, action = { go(PairedPage.Storage) })
         Spacer(Modifier.height(3.dp))

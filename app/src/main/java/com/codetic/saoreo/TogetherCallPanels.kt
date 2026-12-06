@@ -234,7 +234,7 @@ private fun AudioRouteGrid(
                         }
                         if (selected) Box(Modifier.align(Alignment.TopEnd).padding(4.dp).size(15.dp)
                             .clip(CircleShape).background(PanelAccent), contentAlignment = Alignment.Center) {
-                            Icon(Icons.Outlined.Check, null, Modifier.size(11.dp), tint = Color(0xFF181818))
+                            Icon(Icons.Outlined.Check, null, Modifier.size(11.dp), tint = MaterialTheme.colorScheme.onPrimary)
                         }
                     }
                 }

@@ -96,4 +96,23 @@ class CallVideoQualityTest {
         assertEquals(CallVideoProfile(1440, 24), original.profile)
         assertEquals(CallVideoProfile(1080, 30), CallVideoQuality(CallQualityMode.MAXIMUM, 1080, original.profile).profile)
     }
+
+    @Test fun staleVideoFeedbackDoesNotPreventProbeAfterAudioRecovers() {
+        val quality = CallVideoQuality(CallQualityMode.SMART, 1080)
+        val weak = sample(100_000.0, loss = .2).copy(rttMs = 600.0)
+        repeat(2) { quality.update(weak) }
+        repeat(20) { quality.update(weak.copy(audioImpaired = true)) }
+        assertEquals(0, quality.profile.height)
+        repeat(9) { quality.update(weak) }
+        assertEquals(0, quality.profile.height)
+        assertEquals(CallVideoProfile(360, 8), quality.update(weak.copy(rttMs = null)))
+    }
+
+    @Test fun pausedVideoCanResumeAtTheLowestTiersBandwidth() {
+        val quality = CallVideoQuality(CallQualityMode.SMART, 1080)
+        repeat(2) { quality.update(sample(100_000.0)) }
+        assertEquals(0, quality.profile.height)
+        repeat(4) { quality.update(sample(180_000.0)) }
+        assertEquals(CallVideoProfile(360, 8), quality.profile)
+    }
 }

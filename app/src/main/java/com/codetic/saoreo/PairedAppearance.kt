@@ -12,20 +12,27 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -45,7 +52,8 @@ private val vibrantBubble = Color(0xff30492f)
 private val vibrantBackground = Color(0xff0c0f14)
 private val vibrantIncoming = Color(0xff272a2f)
 internal val chatCharcoal = Color(0xff111214)
-private val bubbleColors = listOf(Color(0xff94d9eb), Color(0xffd5bbff), Color(0xfff9b88d), Color(0xfff0acc7))
+private val themeAccents = listOf("Lime" to vibrantBubble, "Sky" to Color(0xff94d9eb),
+    "Lavender" to Color(0xffd5bbff), "Peach" to Color(0xfff9b88d), "Rose" to Color(0xfff0acc7))
 private val wallpaperColors = listOf(chatCharcoal, Color(0xff202e22), Color(0xff202f42), Color(0xff36213a), Color(0xff483328))
 
 internal enum class ChatMode { System, Light, Dark }
@@ -192,13 +200,31 @@ internal fun PairedConversationTheme(theme: ChatThemeOption, content: @Composabl
         ChatMode.Dark -> true
         ChatMode.Light -> false
     }
-    val background = if (theme.isVibrant) vibrantBackground else chatCharcoal
-    val scheme = if (dark) darkColorScheme(primary = if (theme.isVibrant) vibrantAccent else legacyLimeBubble,
-        onPrimary = Color(0xff141a0a), background = background, surface = background,
-        surfaceVariant = if (theme.isVibrant) vibrantIncoming else Color(0xff222328),
-        onSurface = Color(0xfff5f5f2), onSurfaceVariant = Color(0xffc2c3cb))
-    else lightColorScheme(primary = Color(0xff3e5a13), background = Color(0xfff8f9f3), surface = Color(0xfff8f9f3),
-        surfaceVariant = Color(0xffe6e9de), onSurface = Color(0xff191d13), onSurfaceVariant = Color(0xff484c42))
+    val background = if (dark) vibrantBackground else Color(0xfff8f9f3)
+    val foreground = if (dark) Color(0xfff5f5f2) else Color(0xff191d13)
+    val muted = if (dark) Color(0xffc2c3cb) else Color(0xff484c42)
+    val surfaceVariant = if (dark) vibrantIncoming else Color(0xffe6e9de)
+    val rawAccent = Color(theme.accent)
+    val luminance = surfaceVariant.luminance()
+    val contrastColor = if (dark) Color.White else Color.Black
+    val accent = (0..10).asSequence().map { lerp(rawAccent, contrastColor, it / 10f) }
+        .firstOrNull { color ->
+            val actual = color.luminance()
+            (maxOf(actual, luminance) + .05f) / (minOf(actual, luminance) + .05f) >= 4.5f
+        } ?: contrastColor
+    val onAccent = if (accent.luminance() > .179f) Color.Black else Color.White
+    val accentContainer = accent.copy(alpha = .15f).compositeOver(background)
+    val scheme = (if (dark) darkColorScheme() else lightColorScheme()).copy(
+        primary = accent, onPrimary = onAccent,
+        primaryContainer = accentContainer, onPrimaryContainer = foreground,
+        secondary = accent, onSecondary = onAccent,
+        secondaryContainer = accentContainer, onSecondaryContainer = foreground,
+        surface = background, background = background, onSurface = foreground, onBackground = foreground,
+        surfaceVariant = surfaceVariant, onSurfaceVariant = muted,
+        surfaceContainer = foreground.copy(alpha = .045f).compositeOver(background),
+        surfaceContainerHigh = foreground.copy(alpha = .075f).compositeOver(background),
+        surfaceContainerHighest = surfaceVariant,
+    )
     CompositionLocalProvider(LocalPairedTheme provides theme, LocalPairedDark provides dark) {
         MaterialTheme(colorScheme = scheme, typography = MaterialTheme.typography, content = content)
     }
@@ -255,37 +281,73 @@ internal fun ChatThemePage(appearance: PairedAppearance, back: () -> Unit) {
     val wallpaper by appearance.wallpaper.collectAsState()
     var custom by remember { mutableStateOf(false) }
     var hex by remember { mutableStateOf("") }
+    var chatOptions by rememberSaveable { mutableStateOf(false) }
     PairedConversationTheme(theme) {
-        PairedDetailsTheme {
         Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).navigationBarsPadding().verticalScroll(rememberScrollState())) {
-            TogetherDetailsHeader("Chat theme", back)
-            Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            ChatStylePreview(wallpaper, appearance.pictureSource, Modifier.fillMaxWidth())
-            TogetherSettingSection("Message color") {
-            FilterChip(selected = theme.isVibrant,
-                onClick = { appearance.applyTheme(theme.copy(mode = ChatMode.Dark, bubble = vibrantBubble.toArgb())) },
-                label = { Text("Vibrant") })
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                for (color in bubbleColors) ColorChoice(color, "Bubble color", theme.bubble == color.toArgb()) {
-                    appearance.applyTheme(theme.copy(bubble = color.toArgb()))
+            TogetherDetailsHeader("Theme", back)
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                ChatStylePreview(wallpaper, appearance.pictureSource, Modifier.fillMaxWidth())
+                Surface(shape = RoundedCornerShape(17.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Call controls", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                        Surface(Modifier.size(36.dp), shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(painterResource(R.drawable.ic_mic_off), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                        Surface(Modifier.size(36.dp), shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(painterResource(R.drawable.ic_camera), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                    }
                 }
-            }
-            TextButton({
-                hex = "%06X".format(theme.bubble and 0xffffff)
-                custom = true
-            }) { Text("Custom color") }
-            }
-            TogetherSettingSection("Bubble style") {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                for (shape in BubbleStyle.entries) FilterChip(theme.shape == shape, { appearance.applyTheme(theme.copy(shape = shape)) }, { Text(shape.name) })
-            }
-            }
-            TogetherSettingSection("Appearance") {
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (mode in ChatMode.entries) FilterChip(theme.mode == mode, { appearance.applyTheme(theme.copy(mode = mode)) }, { Text(mode.name) })
-            }
-            }
-            TextButton({ appearance.applyTheme(ChatThemeOption()) }) { Text("Reset to default") }
+                TogetherSettingSection("Appearance") {
+                    Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (mode in ChatMode.entries) FilterChip(theme.mode == mode, {
+                            appearance.applyTheme(theme.copy(mode = mode))
+                        }, { Text(mode.name) }, modifier = Modifier.weight(1f))
+                    }
+                }
+                TogetherSettingSection("Accent color") {
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for ((label, bubble) in themeAccents) {
+                            val selected = theme.bubble == bubble.toArgb()
+                            val swatch = if (label == "Lime") vibrantAccent else bubble
+                            Column(Modifier.widthIn(min = 46.dp).selectable(selected, role = Role.RadioButton) {
+                                appearance.applyTheme(theme.copy(bubble = bubble.toArgb()))
+                            }.padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Surface(Modifier.size(32.dp), shape = CircleShape, color = swatch,
+                                    border = if (selected) androidx.compose.foundation.BorderStroke(2.dp, MaterialTheme.colorScheme.onSurface) else null) {
+                                    if (selected) Box(contentAlignment = Alignment.Center) {
+                                        Text("✓", color = Color.Black, style = MaterialTheme.typography.labelLarge)
+                                    }
+                                }
+                                Text(label, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+                TogetherSettingRow("Chat details", R.drawable.ic_chat, action = { chatOptions = !chatOptions }, trailing = {
+                    Text(if (chatOptions) "Hide" else "Show", color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.labelMedium)
+                })
+                if (chatOptions) TogetherSettingSection("Bubble style") {
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (shape in BubbleStyle.entries) FilterChip(theme.shape == shape, {
+                            appearance.applyTheme(theme.copy(shape = shape))
+                        }, { Text(shape.name) })
+                    }
+                    TextButton({
+                        hex = "%06X".format(theme.bubble and 0xffffff)
+                        custom = true
+                    }) { Text("Custom color") }
+                }
+                TextButton({ appearance.applyTheme(ChatThemeOption()) }) { Text("Reset to default") }
             }
         }
         if (custom) {
@@ -297,7 +359,6 @@ internal fun ChatThemePage(appearance: PairedAppearance, back: () -> Unit) {
                     custom = false
                 }, enabled = value != null) { Text("Apply") } },
                 dismissButton = { TextButton({ custom = false }) { Text("Cancel") } })
-        }
         }
     }
 }
@@ -360,7 +421,7 @@ internal fun ChatWallpaperPage(appearance: PairedAppearance, back: () -> Unit) {
         TogetherSettingSection("Tint") {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             TextButton({ draft = draft.copy(tint = 0) }) { Text("None") }
-            for (color in bubbleColors.take(4)) ColorChoice(color, "Wallpaper tint", draft.tint == color.toArgb()) {
+            for ((_, color) in themeAccents.drop(1)) ColorChoice(color, "Wallpaper tint", draft.tint == color.toArgb()) {
                 draft = draft.copy(tint = color.toArgb())
             }
         }

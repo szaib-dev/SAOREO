@@ -249,11 +249,7 @@ class TransferWorker(context: Context, params: WorkerParameters) : CoroutineWork
         val requested = Quality.valueOf(item.quality)
         val choice = if (item.choice == null) preferredDownload(preview.choices, requested)
             else preview.choices.firstOrNull { it.id == item.choice }
-                ?: (if (link.source == Source.INSTAGRAM) {
-                    val audioSelected = item.choice.startsWith("mp3:")
-                    val height = Regex("""^(\d+)p""").find(item.detail.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
-                    preview.choices.firstOrNull { it.audioOnly == audioSelected && it.height == height }
-                } else null)
+                ?: equivalentQueuedChoice(preview.choices, item.detail)
                 ?: if (requested == Quality.AUDIO || item.detail.orEmpty().startsWith("Audio ·")) {
                     preview.choices.firstOrNull { it.audioOnly && it.selector == item.choice }
                         ?: selectChoice(preview.choices, Quality.AUDIO, "mp4")

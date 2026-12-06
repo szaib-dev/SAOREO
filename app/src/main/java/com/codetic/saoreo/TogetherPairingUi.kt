@@ -8,6 +8,7 @@ import android.media.RingtoneManager
 import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
@@ -235,9 +236,9 @@ internal fun TogetherIncomingCall(ring: PairRing, partner: String, alertActive: 
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 Spacer(Modifier.weight(1f))
                 PremiumCallAvatar(partner, photo, photoRevision, false)
-                Text(partner, color = Color.White, style = MaterialTheme.typography.headlineMedium)
+                Text(partner, color = MaterialTheme.colorScheme.onBackground, style = MaterialTheme.typography.headlineMedium)
                 Spacer(Modifier.height(8.dp))
-                Text("Audio call · Incoming", color = Color(0xffb9bbc3), style = MaterialTheme.typography.titleMedium)
+                Text("Audio call · Incoming", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.weight(1f))
                 Box(Modifier.fillMaxWidth().height(220.dp)) {
                     PremiumSwipeAnswer(callIcon, Modifier.align(Alignment.Center)) { answer(true) }
@@ -250,7 +251,7 @@ internal fun TogetherIncomingCall(ring: PairRing, partner: String, alertActive: 
         }
         return
     }
-    Surface(Modifier.fillMaxSize(), color = Color(0xff111214), contentColor = Color(0xfff7f7f7)) {
+    Surface(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 24.dp, vertical = 26.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
             Spacer(Modifier.height(42.dp))
@@ -263,7 +264,8 @@ internal fun TogetherIncomingCall(ring: PairRing, partner: String, alertActive: 
             Text(partner, style = MaterialTheme.typography.headlineMedium)
             Spacer(Modifier.weight(2f))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                if (message != null) InvitationAction("Message", R.drawable.ic_chat, Color(0xff252629), Color.White, message)
+                if (message != null) InvitationAction("Message", R.drawable.ic_chat, MaterialTheme.colorScheme.surfaceContainerHighest,
+                    MaterialTheme.colorScheme.onSurface, message)
                 SlideToAnswer(callIcon) { answer(true) }
                 InvitationAction("Decline", R.drawable.ic_call_end, Color(0xffe93641), Color.White) { answer(false) }
             }
@@ -278,7 +280,7 @@ private fun InvitationAction(label: String, icon: Int, background: Color, foregr
             colors = IconButtonDefaults.filledIconButtonColors(containerColor = background, contentColor = foreground)) {
             Icon(painterResource(icon), label, Modifier.size(25.dp))
         }
-        Text(label, style = MaterialTheme.typography.labelMedium, color = Color.White)
+        Text(label, style = MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -304,14 +306,16 @@ internal fun TogetherOutgoingCall(kind: PairKind, partner: String, ringing: Bool
             Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 20.dp, vertical = 22.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 IconButton(minimize, Modifier.align(Alignment.Start)) {
-                    Icon(androidx.compose.material.icons.Icons.AutoMirrored.Outlined.ArrowBack, "Back to chat", tint = Color.White)
+                    Icon(androidx.compose.material.icons.Icons.AutoMirrored.Outlined.ArrowBack, "Back to chat",
+                        tint = MaterialTheme.colorScheme.onBackground)
                 }
                 Spacer(Modifier.weight(1f))
                 PremiumCallAvatar(partner, photo, photoRevision, true)
-                Text(if (ringing) "Ringing…" else "Calling…", color = Color(0xffb9bbc3), style = MaterialTheme.typography.titleMedium)
+                Text(if (ringing) "Ringing…" else "Calling…", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(6.dp))
-                Text(partner, color = Color.White, style = MaterialTheme.typography.headlineMedium)
-                if (silent) Text("Silent call", color = Color(0xffb9bbc3), style = MaterialTheme.typography.labelMedium)
+                Text(partner, color = MaterialTheme.colorScheme.onBackground, style = MaterialTheme.typography.headlineMedium)
+                if (silent) Text("Silent call", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
                 Spacer(Modifier.weight(2f))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly) {
                     PremiumCallButton(if (muted) "Unmute" else "Mute", if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic, toggleMic, selected = muted)
@@ -324,10 +328,17 @@ internal fun TogetherOutgoingCall(kind: PairKind, partner: String, ringing: Bool
         return
     }
     val icon = if (kind == PairKind.VIDEO) R.drawable.ic_camera else R.drawable.ic_call
-    Surface(Modifier.fillMaxSize(), color = chatCharcoal, contentColor = Color.White) {
+    val colors = MaterialTheme.colorScheme
+    val overCamera = cameraAvailable && state.camera && state.localVideo != null
+    val text = if (overCamera) Color.White else colors.onBackground
+    Surface(Modifier.fillMaxSize(), color = colors.background, contentColor = text) {
         Box(Modifier.fillMaxSize()) {
-            if (cameraAvailable && state.camera) CameraTile("Your camera", state.localVideo, true, call,
-                mirror = true, modifier = Modifier.fillMaxSize(), fill = true, overlay = false, rounded = false, showLabel = false)
+            if (overCamera) {
+                CameraTile("Your camera", state.localVideo, true, call,
+                    mirror = true, modifier = Modifier.fillMaxSize(), fill = true, overlay = false, rounded = false, showLabel = false)
+                Box(Modifier.matchParentSize().background(androidx.compose.ui.graphics.Brush.verticalGradient(
+                    0f to Color.Black.copy(alpha = .78f), .48f to Color.Transparent, 1f to Color.Black.copy(alpha = .76f))))
+            }
             Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 18.dp, vertical = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 IconButton(minimize, Modifier.align(Alignment.Start)) {
@@ -336,15 +347,18 @@ internal fun TogetherOutgoingCall(kind: PairKind, partner: String, ringing: Bool
                 Icon(painterResource(icon), null, Modifier.size(27.dp))
                 Spacer(Modifier.height(9.dp))
                 Text(if (ringing) "Ringing $partner…" else "Calling $partner…", style = MaterialTheme.typography.titleLarge)
-                Text(if (silent) "${kind.title} · silent" else kind.title, color = Color(0xffc6c6ca))
+                Text(if (silent) "${kind.title} · silent" else kind.title,
+                    color = if (overCamera) Color(0xffe2e4ea) else colors.onSurfaceVariant)
                 Spacer(Modifier.weight(1f))
-                if (!state.camera) PartnerAvatar(partner, 110, picture = photo, revision = photoRevision)
+                if (!overCamera) PartnerAvatar(partner, 110, picture = photo, revision = photoRevision)
                 Spacer(Modifier.weight(2f))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    if (kind == PairKind.VIDEO) InvitationAction("Switch camera", R.drawable.ic_camera_flip, Color(0xff252629), Color.White, call::flip)
-                    else InvitationAction(if (speaker) "Speaker on" else "Speaker", R.drawable.ic_speaker, Color(0xff252629), Color.White, toggleSpeaker)
-                    InvitationAction(if (muted) "Unmute" else "Mute", if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic, Color(0xff252629), Color.White, toggleMic)
-                    InvitationAction("Cancel", R.drawable.ic_call_end, Color(0xffe93641), Color.White, cancel)
+                    val neutral = colors.surfaceContainerHighest
+                    if (kind == PairKind.VIDEO) InvitationAction("Switch camera", R.drawable.ic_camera_flip, neutral, colors.onSurface, call::flip)
+                    else InvitationAction(if (speaker) "Speaker on" else "Speaker", R.drawable.ic_speaker, neutral, colors.onSurface, toggleSpeaker)
+                    InvitationAction(if (muted) "Unmute" else "Mute", if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic,
+                        if (muted) colors.primaryContainer else neutral, if (muted) colors.primary else colors.onSurface, toggleMic)
+                    InvitationAction("Cancel", R.drawable.ic_call_end, Color(0xffc92f40), Color.White, cancel)
                 }
             }
         }
@@ -364,13 +378,13 @@ private fun SlideToAnswer(icon: Int, answer: () -> Unit) {
                 if (accepted) latestAnswer()
             }) { change, amount -> change.consume(); drag = (drag + amount).coerceIn(-90.dp.toPx(), 0f) }
         }.semantics { onClick(label = "Answer call") { latestAnswer(); true } },
-            color = Color(0xffc9ee65), shape = androidx.compose.foundation.shape.CircleShape) {
+            color = MaterialTheme.colorScheme.primary, shape = androidx.compose.foundation.shape.CircleShape) {
             Box(Modifier.offset { androidx.compose.ui.unit.IntOffset(0, (drag * .25f).toInt()) },
                 contentAlignment = Alignment.Center) {
-                Icon(painterResource(icon), null, tint = Color(0xff131909))
+                Icon(painterResource(icon), null, tint = MaterialTheme.colorScheme.onPrimary)
             }
         }
-        Text("Swipe up to answer", Modifier.padding(top = 6.dp), color = Color.White,
+        Text("Swipe up to answer", Modifier.padding(top = 6.dp), color = MaterialTheme.colorScheme.onBackground,
             style = MaterialTheme.typography.labelSmall)
     }
 }

@@ -52,7 +52,7 @@ internal object TogetherIncomingNotifications {
         displayed = null
     }
 
-    fun show(context: Context, pairing: TogetherPairing, ring: PairRing, partner: String): Boolean {
+    fun show(context: Context, pairing: TogetherPairing, ring: PairRing, partner: String, allowFullscreen: Boolean = true): Boolean {
         if (!ring.incoming || ring.until <= SystemClock.elapsedRealtime() ||
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false
         val notifications = context.getSystemService(NotificationManager::class.java)
@@ -110,7 +110,7 @@ internal object TogetherIncomingNotifications {
             builder.setStyle(Notification.CallStyle.forIncomingCall(PairedChatNotifications.partner(context, partner), decline, answer)
                 .setIsVideo(ring.kind == PairKind.VIDEO).setAnswerButtonColorHint(accent)
                 .setDeclineButtonColorHint(0xffff4f51.toInt()))
-            if (!quiet && !alreadyPosted && togetherCallAlertsAllowed(context) &&
+            if (allowFullscreen && !quiet && !alreadyPosted && togetherCallAlertsAllowed(context) &&
                 notifications.getNotificationChannel(channel).importance >= NotificationManager.IMPORTANCE_HIGH &&
                 (Build.VERSION.SDK_INT < 34 || notifications.canUseFullScreenIntent())) {
                 builder.setFullScreenIntent(openTogether(6, showRing = true), true)

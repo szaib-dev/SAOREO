@@ -339,6 +339,62 @@ class PairingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent['queued'], (await request(a, 'chat-send', 2, id=message, envelope=envelope))['queued'])
         self.assertEqual([], (await request(b, 'chat-sync', 6))['inbox'])
 
+    async def test_fcm_backoff_defers_failed_chat_wake_without_waiting_for_hourly_cleanup(self):
+        await self.pair()
+        token = secrets.token_urlsafe(32)
+        self.assertEqual(200, (await self.post('push', self.b, token=token, chat=True))[0])
+        _, state = await self.post('state', self.a)
+        recipient = hashlib.sha256(self.b.encode()).hexdigest()
+        sender = hashlib.sha256(self.a.encode()).hexdigest()
+        envelope = 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..AAAAAAAAAAAAAAAA.AAAA.AAAAAAAAAAAAAAAAAAAAAA'
+        pairing = self.service.pairing
+        with patch.object(pairing.fcm, 'send', return_value=PushResult(PushStatus.RETRY, 60)) as push:
+            await pairing.store_chat(sender, recipient, state['conversation'], dict(id=secrets.token_hex(16), envelope=envelope))
+            await asyncio.wait_for(pairing.pending_chat_wakes[recipient], 2)
+            push.assert_awaited_once()
+        self.assertIn(recipient, pairing.chat_wakes_retry)
+        pairing.chat_wakes_retry[recipient] = 0
+        retried = asyncio.Event()
+
+        async def send(*args):
+            retried.set()
+            return PushResult(PushStatus.SENT)
+
+        with patch.object(pairing.fcm, 'send', side_effect=send):
+            await asyncio.wait_for(retried.wait(), 6)
+        self.assertNotIn(recipient, pairing.chat_wakes_retry)
+
+    async def test_legacy_chat_push_token_wakes_audio_and_video_but_explicit_opt_out_does_not(self):
+        await self.pair()
+        token = secrets.token_urlsafe(32)
+        self.assertEqual(200, (await self.post('push', self.b, token=token, chat=True))[0])
+        recipient = hashlib.sha256(self.b.encode()).hexdigest()
+        self.assertEqual(0, self.service.pairing.db.execute('SELECT count(*) FROM push_token').fetchone()[0])
+        caller = await self.socket(self.a)
+        try:
+            for kind in ('audio', 'video'):
+                sent = asyncio.Event()
+
+                async def capture(*args):
+                    sent.set()
+                    return PushResult(PushStatus.SENT)
+
+                with patch.object(self.service.pairing.fcm, 'send', side_effect=capture) as push:
+                    await caller.send_json(dict(type='ring', kind=kind))
+                    state = await self.event(caller, 'pairState', lambda event: event.get('ring') is not None)
+                    ring_id = state['ring']['id']
+                    await asyncio.wait_for(sent.wait(), 2)
+                    push.assert_awaited_once()
+                    self.assertEqual((token, ring_id), push.await_args.args[:2])
+                    await caller.send_json(dict(type='cancel', id=ring_id))
+                    await self.event(caller, 'ringResult')
+            self.assertEqual(200, (await self.post('push', self.b, token=token, chat=True, enabled=False))[0])
+            self.assertIsNone(self.service.pairing.call_push_token(recipient))
+            self.assertEqual(200, (await self.post('push', self.b, token=token, chat=True))[0])
+            self.assertIsNone(self.service.pairing.call_push_token(recipient))
+        finally:
+            await caller.close()
+
     async def test_cancelled_ring_wakes_background_recipient_without_marking_it_missed(self):
         await self.pair()
         token = secrets.token_urlsafe(32)

@@ -128,6 +128,7 @@ internal class PairedChat(private val context: Context, private val databaseName
         }
     }
     private val lock = Mutex()
+    private val textOutbox = Mutex()
     private val preparationSlots = Semaphore(2)
     private val downloads = ChatDownloads(kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO))
     val downloadStates get() = downloads.states
@@ -851,6 +852,29 @@ internal class PairedChat(private val context: Context, private val databaseName
             arrayOf(peer.conversation, after.toString(), through.toString())) > 0
     }
 
+    suspend fun flushText(peer: ChatPeer, post: suspend (String, JSONObject) -> JSONObject) = textOutbox.withLock {
+        while (true) {
+            val pending = onDatabase {
+                database.readableDatabase.rawQuery(
+                    """SELECT id,envelope FROM message WHERE conversation=? AND outgoing=1
+                       AND status=0 AND envelope IS NOT NULL AND attachment IS NULL ORDER BY rowid LIMIT 12""",
+                    arrayOf(peer.conversation)
+                ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0) to cursor.getString(1)) } }
+            }
+            for ((id, envelope) in pending) {
+                try {
+                    val ack = post("chat-send", JSONObject().put("conversation", peer.conversation).put("id", id)
+                        .put("envelope", envelope).put("attachment", false))
+                    updateStatus(peer, id, ack)
+                } catch (error: ChatHttpError) {
+                    if (error.code !in setOf(400, 409, 410, 413)) throw error
+                    failPending(peer, id)
+                }
+            }
+            if (pending.size < 12) return@withLock
+        }
+    }
+
     suspend fun sync(peer: ChatPeer, post: suspend (String, JSONObject) -> JSONObject,
         transfer: suspend (AttachmentRequest) -> String, mediaOnly: Boolean? = null, reconcileReceipts: Boolean = true, onInboxPage: suspend () -> Unit = {}): Boolean {
         if (mediaOnly != false) attachments.acknowledgeDownloads(peer, transfer)
@@ -869,7 +893,7 @@ internal class PairedChat(private val context: Context, private val databaseName
                     arrayOf(peer.conversation)
                 ).use { cursor -> buildList { while (cursor.moveToNext()) add(Triple(cursor.getString(0), cursor.getString(1), cursor.getString(2))) } }
             }
-            val pending = loadPending()
+            val pending = if (mediaOnly == false) emptyList() else loadPending()
             suspend fun sendOne(row: Triple<String, String, String?>): ChatHttpError? {
                 val (id, envelope, descriptor) = row
                 val uploadKey = peer.conversation to id

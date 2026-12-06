@@ -25,34 +25,37 @@ internal class CallVideoQuality(private val mode: CallQualityMode, maxCaptureHei
     )
     private val bandwidth = listOf(0, 180_000, 400_000, 850_000, 1_650_000, 2_800_000, 4_000_000, 5_800_000)
     private val ceiling = tiers.indexOfLast { it.height <= minOf(mode.maxHeight, maxCaptureHeight) }.coerceAtLeast(1)
-    private var level = if (mode == CallQualityMode.AUTOMATIC) ceiling else
-        previousProfile?.let { tiers.indexOf(it).takeIf { index -> index >= 0 }?.coerceAtMost(ceiling) } ?: minOf(3, ceiling)
+    private var level = previousProfile?.let { tiers.indexOf(it).takeIf { index -> index >= 0 }?.coerceAtMost(ceiling) }
+        ?: if (mode == CallQualityMode.AUTOMATIC) ceiling else minOf(3, ceiling)
     private var good = 0
     private var bad = 0
-    private var unknown = 0
+    private var pausedSamples = 0
     val profile get() = tiers[level]
 
     fun update(stats: CallNetworkStats): CallVideoProfile {
         val audioStressed = stats.audioImpaired || (stats.audio.loss ?: 0.0) >= .07 ||
-            (stats.audio.jitterMs ?: 0.0) >= 100 ||
-            (stats.rttMs ?: 0.0) >= 450 && (stats.loss ?: 0.0) >= .03
+            (stats.audio.jitterMs ?: 0.0) >= 100
         val estimate = stats.availableVideoBps
-        // Probe with low-rate video if pausing caused the transport estimate to disappear.
-        if (estimate == null && level == 0) {
-            if (++unknown >= 5) { level = 1; unknown = 0 }
+        if (level == 0 && (audioStressed || estimate == null || estimate < bandwidth[1])) {
+            // Video-only loss and RTT can be stale while the encoder is disabled.
+            // Probe at the lowest tier once audio is healthy.
+            if (audioStressed) pausedSamples = 0
+            else if (++pausedSamples >= if (estimate == null) 5 else 10) {
+                level = 1
+                pausedSamples = 0
+                good = 0
+                bad = 0
+            }
             return profile
         }
-        if (level == 0 && estimate != null && estimate < bandwidth[1] && (stats.loss ?: 0.0) < .03 && (stats.rttMs ?: 999.0) < 350) {
-            // A disabled sender cannot probe. Occasionally permit the lowest tier; WebRTC still controls bitrate.
-            if (++unknown >= 10) { level = 1; unknown = 0; bad = 0 }
-            return profile
-        }
-        unknown = 0
+        pausedSamples = 0
         val currentLoss = if (level == 0) 0.0 else stats.loss ?: 0.0
-        val stressed = level > 0 && (stats.encoderLimited || currentLoss >= .08 || audioStressed)
+        val stressed = level > 0 && (stats.encoderLimited || currentLoss >= .08 || audioStressed ||
+            (stats.rttMs ?: 0.0) >= 450 && currentLoss >= .03)
         val floor = if (estimate != null && estimate < bandwidth[1]) 0 else 1
         val target = when {
             estimate == null -> level
+            level == 0 -> 1
             estimate < bandwidth[level] -> bandwidth.indexOfLast { estimate >= it }.coerceAtMost(ceiling)
             else -> bandwidth.indexOfLast { estimate >= it * 1.18 }.coerceIn(level, ceiling)
         }

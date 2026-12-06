@@ -18,8 +18,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -39,23 +37,19 @@ import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
-private val AudioInk = Color(0xff101216)
-private val AudioMuted = Color(0xffb9bbc3)
-private val AudioEnd = Color(0xffe83f39)
-
-@Composable
-private fun audioAccent(): Color = MaterialTheme.colorScheme.primary.let { if (it.luminance() < .32f) lerp(it, Color.White, .45f) else it }
+private val AudioEnd = Color(0xffc92f40)
 
 @Composable
 internal fun PremiumCallBackground(content: @Composable BoxScope.() -> Unit) {
-    val accent = audioAccent()
-    Box(Modifier.fillMaxSize().background(AudioInk).background(Brush.radialGradient(
-        listOf(accent.copy(alpha = .085f), AudioInk, AudioInk), center = Offset(0f, 0f), radius = 1100f)), content = content)
+    val colors = MaterialTheme.colorScheme
+    Box(Modifier.fillMaxSize().background(Brush.radialGradient(
+        listOf(colors.primaryContainer, colors.background), center = Offset(0f, 0f), radius = 1050f)), content = content)
 }
 
 @Composable
 internal fun PremiumCallAvatar(name: String, photo: File?, revision: Int, breathing: Boolean) {
-    val accent = audioAccent()
+    val colors = MaterialTheme.colorScheme
+    val accent = colors.primary
     Box(Modifier.size(158.dp), contentAlignment = Alignment.Center) {
         if (breathing) {
             val transition = rememberInfiniteTransition(label = "avatar pulse")
@@ -63,7 +57,7 @@ internal fun PremiumCallAvatar(name: String, photo: File?, revision: Int, breath
             Box(Modifier.size(154.dp).border(1.dp, accent.copy(alpha = pulse * .16f), CircleShape))
             Box(Modifier.size(134.dp).border(1.dp, accent.copy(alpha = pulse * .30f), CircleShape))
         }
-        Box(Modifier.size(114.dp).clip(CircleShape).background(Brush.radialGradient(listOf(AudioInk, accent.copy(alpha = .15f))))
+        Box(Modifier.size(114.dp).clip(CircleShape).background(Brush.radialGradient(listOf(colors.surfaceContainer, colors.primaryContainer)))
             .border(1.dp, accent.copy(alpha = .85f), CircleShape), contentAlignment = Alignment.Center) {
             if (photo?.isFile == true) coil.compose.AsyncImage(model = coil.request.ImageRequest.Builder(LocalContext.current)
                 .data(photo).memoryCacheKey(photo.path + revision).build(), contentDescription = null,
@@ -77,26 +71,34 @@ internal fun PremiumCallAvatar(name: String, photo: File?, revision: Int, breath
 @Composable
 internal fun PremiumCallButton(label: String, icon: Int, action: () -> Unit, selected: Boolean = false,
     destructive: Boolean = false, enabled: Boolean = true, size: Int = 56) {
-    val accent = audioAccent()
+    val colors = MaterialTheme.colorScheme
+    val accent = colors.primary
     val haptic = LocalHapticFeedback.current
     val prominentEnd = destructive && size >= 70
-    val background by animateColorAsState(if (prominentEnd) AudioEnd else if (selected) accent.copy(alpha = .26f) else Color(0xff23262c), label = "call action state")
+    val background by animateColorAsState(if (prominentEnd) AudioEnd else if (selected) colors.primaryContainer else colors.surfaceContainerHighest, label = "call action state")
     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Surface(onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); action() }, enabled = enabled,
             shape = CircleShape, modifier = Modifier.size(size.dp),
             color = background,
-            contentColor = if (!enabled) AudioMuted.copy(alpha = .45f) else if (destructive && !prominentEnd) AudioEnd else Color.White,
-            border = androidx.compose.foundation.BorderStroke(1.dp, if (selected) accent.copy(alpha = .6f) else Color.White.copy(alpha = .09f))) {
+            contentColor = when {
+                !enabled -> colors.onSurfaceVariant.copy(alpha = .55f)
+                prominentEnd -> Color.White
+                destructive -> colors.error
+                selected -> accent
+                else -> colors.onSurface
+            },
+            border = androidx.compose.foundation.BorderStroke(1.dp, if (selected) accent.copy(alpha = .6f) else colors.onSurface.copy(alpha = .09f))) {
             Box(contentAlignment = Alignment.Center) { Icon(painterResource(icon), label, Modifier.size(if (destructive) 30.dp else 24.dp)) }
         }
-        if (label.isNotEmpty()) Text(label, color = if (enabled) Color.White else AudioMuted.copy(alpha = .5f),
+        if (label.isNotEmpty()) Text(label, color = if (enabled) colors.onBackground else colors.onSurfaceVariant.copy(alpha = .6f),
             style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center)
     }
 }
 
 @Composable
 internal fun PremiumSwipeAnswer(icon: Int, modifier: Modifier = Modifier, answer: () -> Boolean) {
-    val accent = audioAccent()
+    val colors = MaterialTheme.colorScheme
+    val accent = colors.primary
     val haptic = LocalHapticFeedback.current
     val latestAnswer by rememberUpdatedState(answer)
     var drag by remember { mutableFloatStateOf(0f) }
@@ -115,7 +117,7 @@ internal fun PremiumSwipeAnswer(icon: Int, modifier: Modifier = Modifier, answer
     }
     val alpha = .45f + hint.value * .55f
     Box(modifier.testTag("audio-answer-gesture").width(88.dp).height(210.dp).clip(RoundedCornerShape(48.dp))
-        .background(Brush.verticalGradient(listOf(accent.copy(alpha = .12f), Color.White.copy(alpha = .045f))))
+        .background(Brush.verticalGradient(listOf(colors.primaryContainer, colors.surfaceContainer)))
         .border(1.dp, accent.copy(alpha = .20f), RoundedCornerShape(48.dp))
         .pointerInput(Unit) {
             val travel = 132.dp.toPx()
@@ -148,10 +150,10 @@ internal fun PremiumSwipeAnswer(icon: Int, modifier: Modifier = Modifier, answer
                     drawLine(accent.copy(alpha = alpha * (if (i == 0) .95f else .65f)), Offset(size.width * .5f, y), Offset(size.width * .85f, y + 8.dp.toPx()), 3.dp.toPx(), StrokeCap.Round)
                 }
             }
-            Text("Swipe up\nto answer", color = Color.White, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+            Text("Swipe up\nto answer", color = colors.onSurface, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
         }
         Surface(Modifier.padding(bottom = 8.dp).offset { IntOffset(0, offset.roundToInt()) }.size(64.dp),
-            shape = CircleShape, color = accent, contentColor = Color(0xff14200a)) {
+            shape = CircleShape, color = accent, contentColor = colors.onPrimary) {
             Box(contentAlignment = Alignment.Center) { Icon(painterResource(icon), null, Modifier.size(29.dp)) }
         }
     }
@@ -175,9 +177,10 @@ internal fun PremiumConnectedAudio(calling: TogetherCallState, call: TogetherCal
             CallDurationPill(calling, notice)
             Spacer(Modifier.weight(1f))
             PremiumCallAvatar(partner, photo, revision, calling.connection != "Connected")
-            Text(partner, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold, color = Color.White)
+            Text(partner, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onBackground)
             Spacer(Modifier.height(7.dp))
-            Text("Audio call", color = AudioMuted, style = MaterialTheme.typography.titleMedium)
+            Text("Audio call", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.titleMedium)
+            if (calling.partnerMicMuted) PartnerMutedPill(Modifier.padding(top = 8.dp))
             Spacer(Modifier.height(26.dp))
             AudioWaveform(call)
             if (calling.retryAvailable) TextButton(call::retryConnection) { Text("Retry connection") }
@@ -203,7 +206,7 @@ internal fun PremiumConnectedAudio(calling: TogetherCallState, call: TogetherCal
             .padding(top = 66.dp, start = 16.dp, end = 16.dp))
     }
     if (panel != null) ModalBottomSheet(onDismissRequest = { panel = null }, containerColor = MaterialTheme.colorScheme.surfaceContainer, contentColor = MaterialTheme.colorScheme.onSurface) {
-        CompositionLocalProvider(LocalCallPanelAccent provides audioAccent()) {
+        CompositionLocalProvider(LocalCallPanelAccent provides MaterialTheme.colorScheme.primary) {
             when (panel) {
                 "audio" -> TogetherCallAudioPanel(calling, call, { panel = "options" })
                 "video" -> TogetherCallVideoPanel(calling, call, { panel = "options" })
@@ -231,7 +234,7 @@ private fun CallDurationPill(calling: TogetherCallState, notice: String?) {
         val seconds = elapsed / 1000
         "%02d:%02d".format(seconds / 60, seconds % 60)
     } else calling.connection.takeIf { calling.active } ?: "Connecting…"
-    Surface(shape = CircleShape, color = Color.White.copy(alpha = .07f), contentColor = Color.White) {
+    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh, contentColor = MaterialTheme.colorScheme.onSurface) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(9.dp)) {
             Box(Modifier.size(8.dp).background(if (calling.connection == "Connected") Color(0xff7acb56) else Color(0xffe9b66b), CircleShape))
@@ -244,7 +247,7 @@ private fun CallDurationPill(calling: TogetherCallState, notice: String?) {
 private fun AudioWaveform(call: TogetherCall) {
     val level by call.audioActivity.collectAsState()
     val amplitude by animateFloatAsState(level, tween(180), label = "voice activity")
-    val accent = audioAccent()
+    val accent = MaterialTheme.colorScheme.primary
     Canvas(Modifier.width(210.dp).height(58.dp)) {
         val count = 19
         for (i in 0 until count) {

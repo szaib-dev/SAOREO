@@ -16,29 +16,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
-import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-
-@Composable
-internal fun PairedDetailsTheme(content: @Composable () -> Unit) {
-    val current = MaterialTheme.colorScheme
-    val selected = Color(LocalPairedTheme.current.accent)
-    val dark = LocalPairedDark.current
-    val accent = if (dark && selected.luminance() < .28f) lerp(selected, Color.White, .43f)
-        else if (!dark && selected.luminance() > .35f) lerp(selected, Color.Black, .45f) else selected
-    MaterialTheme(colorScheme = current.copy(primary = accent,
-        onPrimary = if (accent.luminance() > .179f) Color.Black else Color.White,
-        primaryContainer = accent.copy(alpha = .16f).compositeOver(current.background),
-        onPrimaryContainer = accent,
-        surfaceContainer = current.onSurface.copy(alpha = .045f).compositeOver(current.background),
-        surfaceContainerHigh = current.onSurface.copy(alpha = .075f).compositeOver(current.background)), content = content)
-}
 
 @Composable
 internal fun TogetherDetailsHeader(title: String, back: () -> Unit) {

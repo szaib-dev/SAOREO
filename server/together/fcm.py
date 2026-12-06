@@ -49,10 +49,16 @@ class FcmSender:
                 path, scopes=['https://www.googleapis.com/auth/firebase.messaging'])
             self.project = self.project or self.credentials.project_id
         self.lock = asyncio.Lock()
+        self.http = None
         if os.environ.get('TOGETHER_PUSH_DIAGNOSTICS') == '1':
             logging.basicConfig(level=logging.WARNING)
             logger.setLevel(logging.INFO)
         logger.info('FCM configured=%s', bool(self.credentials and self.project))
+
+    async def close(self):
+        if self.http is not None:
+            await self.http.close()
+            self.http = None
 
     async def send(self, token, identifier, ttl):
         data = {'type': 'chat_wake'} if identifier is None else {'type': 'call_wake', 'ring': identifier}
@@ -75,25 +81,28 @@ class FcmSender:
                     await asyncio.to_thread(self.credentials.refresh, Request())
                 access = self.credentials.token
             logger.info('FCM wake submission type=%s priority=%s', data['type'], priority)
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as http:
-                async with http.post(f'https://fcm.googleapis.com/v1/projects/{self.project}/messages:send',
+            if self.http is None:
+                self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8))
+            started = time.monotonic()
+            async with self.http.post(f'https://fcm.googleapis.com/v1/projects/{self.project}/messages:send',
                         headers={'Authorization': f'Bearer {access}'}, json={'message': {
                             'token': token, 'data': data,
                             'android': {'priority': priority, 'ttl': f'{ttl}s',
                                         'restricted_package_name': 'com.codetic.saoreo'}}}) as response:
-                    logger.info('FCM wake response HTTP %s', response.status)
-                    if response.status == 200:
-                        return PushResult(PushStatus.SENT)
-                    if response.status in (403, 404):
-                        data = await response.json(content_type=None)
-                        details = data.get('error', {}).get('details', [])
-                        if any(item.get('errorCode') in ('UNREGISTERED', 'SENDER_ID_MISMATCH') for item in details):
-                            return PushResult(PushStatus.INVALID_TOKEN)
-                    if response.status == 429 or 500 <= response.status < 600:
-                        minimum = 60 if response.status == 429 else 0
-                        return PushResult(PushStatus.RETRY, max(minimum, retry_delay(response.headers.get('Retry-After'))))
-                    logger.warning('FCM wake rejected with HTTP %s', response.status)
-                    return PushResult(PushStatus.FAILED)
+                logger.info('FCM wake response type=%s HTTP %s ms=%d',
+                            data['type'], response.status, (time.monotonic() - started) * 1000)
+                if response.status == 200:
+                    return PushResult(PushStatus.SENT)
+                if response.status in (403, 404):
+                    data = await response.json(content_type=None)
+                    details = data.get('error', {}).get('details', [])
+                    if any(item.get('errorCode') in ('UNREGISTERED', 'SENDER_ID_MISMATCH') for item in details):
+                        return PushResult(PushStatus.INVALID_TOKEN)
+                if response.status == 429 or 500 <= response.status < 600:
+                    minimum = 60 if response.status == 429 else 0
+                    return PushResult(PushStatus.RETRY, max(minimum, retry_delay(response.headers.get('Retry-After'))))
+                logger.warning('FCM wake rejected with HTTP %s', response.status)
+                return PushResult(PushStatus.FAILED)
         except Exception as error:
             logger.warning('FCM wake failed: %s', type(error).__name__)
             return PushResult(PushStatus.RETRY)

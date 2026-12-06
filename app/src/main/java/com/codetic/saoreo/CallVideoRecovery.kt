@@ -8,7 +8,7 @@ internal data class VideoFlowSample(
     val route: String = "Unavailable",
 )
 
-/** Counter deltas are unavailable after stream changes; a missing sample is never a stall. */
+/** Use track freshness as a fallback when an expected inbound RTP stream disappears. */
 internal class VideoFlowWatchdog {
     private val consecutive = IntArray(VideoStall.entries.size)
     private val lastRecovery = LongArray(VideoStall.entries.size) { -30_000L }
@@ -16,9 +16,11 @@ internal class VideoFlowWatchdog {
     fun sample(now: Long, healthyTransport: Boolean, sending: Boolean, captureFresh: Boolean,
         incoming: Boolean, trackFresh: Boolean, bandwidth: Double?, flow: VideoFlowSample): List<VideoStall> {
         val observed = booleanArrayOf(
-            healthyTransport && sending && captureFresh && bandwidth != null && bandwidth >= 180_000 && flow.encodedFrames == 0.0,
+            healthyTransport && sending && captureFresh && (bandwidth == null || bandwidth >= 180_000) &&
+                flow.encodedFrames == 0.0,
             healthyTransport && incoming && (flow.receivedBytes ?: 0.0) > 0 && flow.decodedFrames == 0.0,
-            healthyTransport && incoming && flow.receivedBytes == 0.0 && flow.decodedFrames == 0.0,
+            healthyTransport && incoming && !trackFresh &&
+                (flow.receivedBytes ?: 0.0) == 0.0 && (flow.decodedFrames ?: 0.0) == 0.0,
             healthyTransport && incoming && !trackFresh && (flow.decodedFrames ?: 0.0) > 0,
         )
         return buildList {

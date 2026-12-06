@@ -77,7 +77,8 @@ class Pairing:
         self.pending_chat_wakes = {}
         self.chat_wakes_sending = set()
         self.chat_wakes_follow_up = set()
-        self.chat_wakes_retry = set()
+        self.chat_wakes_retry = {}
+        self.stopping = False
         self.missed_call_wakes = set()
         self.chat_pending_limit = min(1024, max(1, int(os.environ.get('TOGETHER_CHAT_PER_DEVICE', '256'))))
         self.chat_attachment_device_bytes = max(100000, int(os.environ.get('TOGETHER_ATTACHMENT_PER_DEVICE_BYTES', '67108864')))
@@ -127,7 +128,7 @@ class Pairing:
                 CREATE INDEX IF NOT EXISTS paired_call_recent ON paired_call(conversation, ended);
                 CREATE INDEX IF NOT EXISTS paired_call_ended ON paired_call(ended);
                 CREATE TABLE IF NOT EXISTS chat_push_token (
-                    device TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL
+                    device TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, call_enabled INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS chat_receipt_wake (
                     device TEXT PRIMARY KEY, generation INTEGER NOT NULL, updated INTEGER NOT NULL
@@ -141,6 +142,8 @@ class Pairing:
             ''')
             # Existing pairs acquire a conversation ID without changing pairing credentials.
             with self.db:
+                if 'call_enabled' not in {row[1] for row in self.db.execute('PRAGMA table_info(chat_push_token)')}:
+                    self.db.execute('ALTER TABLE chat_push_token ADD COLUMN call_enabled INTEGER')
                 self.db.execute('UPDATE invite SET expires=min(expires, ?) WHERE accepted IS NULL', (timestamp() + INVITE_LIFETIME,))
                 if 'rejected' not in {row[1] for row in self.db.execute('PRAGMA table_info(chat_delivery)')}:
                     self.db.execute('ALTER TABLE chat_delivery ADD COLUMN rejected INTEGER')
@@ -170,17 +173,19 @@ class Pairing:
 
     async def clean_chat(self):
         self.recover_chat_wakes()
+        next_cleanup = 0
         while True:
-            with self.db:
-                self.db.execute('DELETE FROM chat_delivery WHERE queued<?', (timestamp() - CHAT_RETENTION,))
-                self.expire_attachments()
-                self.db.execute('DELETE FROM chat_receipt_wake WHERE updated<?', (timestamp() - CHAT_RETENTION,))
-
-            retries = tuple(self.chat_wakes_retry)
-            self.chat_wakes_retry.clear()
-            for device in retries:
-                self.schedule_chat_wake(device)
-            await asyncio.sleep(3600)
+            now = time.monotonic()
+            if now >= next_cleanup:
+                with self.db:
+                    self.db.execute('DELETE FROM chat_delivery WHERE queued<?', (timestamp() - CHAT_RETENTION,))
+                    self.expire_attachments()
+                    self.db.execute('DELETE FROM chat_receipt_wake WHERE updated<?', (timestamp() - CHAT_RETENTION,))
+                next_cleanup = now + 3600
+            for device, deadline in tuple(self.chat_wakes_retry.items()):
+                if deadline <= now and device not in self.pending_chat_wakes:
+                    self.schedule_chat_wake(device)
+            await asyncio.sleep(5)
 
     def create_conversation(self, a, b):
         alias = secrets.token_hex(16)
@@ -331,6 +336,8 @@ class Pairing:
         return dict(queued=now, delivered=None, read=None)
 
     def schedule_chat_wake(self, device, missed_call=False):
+        if self.stopping:
+            return
         if missed_call:
             self.missed_call_wakes.add(device)
         if device in self.pending_chat_wakes:
@@ -339,16 +346,19 @@ class Pairing:
             return
         if not self.db.execute('SELECT 1 FROM chat_push_token WHERE device=?', (device,)).fetchone():
             self.missed_call_wakes.discard(device)
+            self.chat_wakes_retry.pop(device, None)
             return
 
         async def send_later():
             try:
                 now = timestamp()
-                self.chat_wakes = {item: last for item, last in self.chat_wakes.items() if now - last < 1800}
-                wait = 1800 - (now - self.chat_wakes.get(device, 0))
-                wait = max(wait, 450 if self.online(device) else 0)
+                self.chat_wakes = {item: last for item, last in self.chat_wakes.items() if now - last < 400}
+                wait = 400 - (now - self.chat_wakes.get(device, 0))
+                retry_at = self.chat_wakes_retry.get(device, 0)
+                wait = max(wait, 250 if self.online(device) else 0, (retry_at - time.monotonic()) * 1000)
                 if wait > 0:
                     await asyncio.sleep(wait / 1000)
+                self.chat_wakes_retry.pop(device, None)
                 missed_call = device in self.missed_call_wakes
                 self.missed_call_wakes.discard(device)
                 pending = self.db.execute("""SELECT 1 FROM chat_delivery
@@ -366,7 +376,6 @@ class Pairing:
                         result = await (self.fcm.send(token[0], None, 86400) if pending or missed_call
                                         else self.fcm.wake_receipts(token[0]))
                         if result is None or result.status is PushStatus.SENT:
-                            self.chat_wakes_retry.discard(device)
                             if receipt:
                                 with self.db:
                                     self.db.execute('DELETE FROM chat_receipt_wake WHERE device=? AND generation=?',
@@ -378,8 +387,10 @@ class Pairing:
                         if result.status is not PushStatus.RETRY:
                             break
                         delay = max(result.retry_after, 1 + attempt * 2)
-                        if attempt == 2 or delay > 120:
-                            self.chat_wakes_retry.add(device)
+                        if attempt == 2 or delay > 10:
+                            self.chat_wakes_retry[device] = time.monotonic() + max(delay, 15)
+                            if missed_call:
+                                self.missed_call_wakes.add(device)
                             break
                         await asyncio.sleep(delay)
             finally:
@@ -475,11 +486,13 @@ class Pairing:
                 outcome='missed' if o == 'unavailable' and s != device else o) for i,s,k,t,e,o in calls])
 
     async def shutdown(self, app):
+        self.stopping = True
         await self.calls.close()
         tasks = list(self.timers.values()) + list(self.push_tasks)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await self.fcm.close()
         sockets = list(self.sockets.values())
         await asyncio.gather(*(ws.close(code=1001) for ws in sockets), return_exceptions=True)
 
@@ -677,9 +690,16 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
                 return web.json_response({'registered': False, 'invalidToken': True})
             self.db.execute('DELETE FROM push_token WHERE device=? OR token=?', (identifier, token))
             if 'chat' in data:
+                previous = self.db.execute('SELECT call_enabled FROM chat_push_token WHERE device=?',
+                                           (identifier,)).fetchone()
                 self.db.execute('DELETE FROM chat_push_token WHERE device=? OR token=?', (identifier, token))
                 if data.get('chat') is True:
-                    self.db.execute('INSERT INTO chat_push_token VALUES (?, ?)', (identifier, token))
+                    enabled = int(data['enabled'] is True) if 'enabled' in data else previous[0] if previous else None
+                    self.db.execute('INSERT INTO chat_push_token (device, token, call_enabled) VALUES (?, ?, ?)',
+                                    (identifier, token, enabled))
+            elif 'enabled' in data:
+                self.db.execute('UPDATE chat_push_token SET call_enabled=? WHERE device=?',
+                                (int(data['enabled'] is True), identifier))
             if data.get('enabled') is True:
                 self.db.execute('INSERT INTO push_token VALUES (?, ?)', (identifier, token))
         if data.get('chat') is True:
@@ -806,6 +826,13 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
             self.db.execute('DELETE FROM push_token WHERE token=?', (token,))
             self.db.execute('DELETE FROM chat_push_token WHERE token=?', (token,))
 
+    def call_push_token(self, device):
+        # Older chat-only records have no recorded preference. Android still
+        # checks its local background-call setting before displaying the ring.
+        return self.db.execute('''SELECT token FROM push_token WHERE device=?
+            UNION ALL SELECT token FROM chat_push_token WHERE device=? AND call_enabled IS NOT 0
+            LIMIT 1''', (device, device)).fetchone()
+
     async def wake_recipient(self, ring):
         if self.online(ring.recipient):
             await asyncio.sleep(.6)
@@ -813,7 +840,7 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
             remaining = (ring.expires - timestamp()) // 1000
             if remaining <= 1 or self.rings.get(ring.recipient) != ring or ring.id in self.received:
                 return
-            entry = self.db.execute('SELECT token FROM push_token WHERE device=?', (ring.recipient,)).fetchone()
+            entry = self.call_push_token(ring.recipient)
             if not entry:
                 return
             result = await self.fcm.send(entry[0], ring.id, remaining)
@@ -831,7 +858,7 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
 
     async def wake_cancelled_recipient(self, recipient, identifier):
         for attempt in range(2):
-            token = self.db.execute('SELECT token FROM push_token WHERE device=?', (recipient,)).fetchone()
+            token = self.call_push_token(recipient)
             if not token:
                 return
             result = await self.fcm.resolve_ring(token[0], identifier)

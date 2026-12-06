@@ -21,6 +21,7 @@ internal class RoundedCameraView(context: Context, eglContext: EglBase.Context, 
     private var released = false
     @Volatile private var sourceAspect = 0f
     @Volatile private var lastFrame = 0L
+    @Volatile private var continuousFramesSince = 0L
     private var lastSurfaceUpdate = 0L
     var onRendered: (() -> Unit)? = null
 
@@ -45,7 +46,9 @@ internal class RoundedCameraView(context: Context, eglContext: EglBase.Context, 
     }
 
     override fun onFrame(frame: VideoFrame) {
-        lastFrame = android.os.SystemClock.elapsedRealtime()
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (continuousFramesSince == 0L || now - lastFrame >= 2000) continuousFramesSince = now
+        lastFrame = now
         val aspect = frame.rotatedWidth.toFloat() / frame.rotatedHeight.coerceAtLeast(1)
         if (kotlin.math.abs(aspect - sourceAspect) > .015f) {
             sourceAspect = aspect
@@ -69,8 +72,9 @@ internal class RoundedCameraView(context: Context, eglContext: EglBase.Context, 
     }
     fun stalled(): Boolean {
         val now = android.os.SystemClock.elapsedRealtime()
+        val progressSince = maxOf(lastSurfaceUpdate, continuousFramesSince)
         return !released && isAvailable && isShown && lastFrame > 0 &&
-            now - lastFrame < 2000 && lastSurfaceUpdate > 0 && now - lastSurfaceUpdate >= 7000
+            now - lastFrame < 2000 && progressSince > 0 && now - progressSince >= 7000
     }
 
     override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
