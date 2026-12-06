@@ -287,13 +287,13 @@ class TogetherActivity : ComponentActivity() {
     }
 
     private fun readLink(intent: Intent) {
-        val ringing = (intent.getBooleanExtra(EXTRA_SHOW_RING, false) || intent.hasExtra(EXTRA_PAIR_ANSWER)) &&
-            pairing.state.value.ring?.let { ring ->
-                ring.incoming && !ring.silent && ring.until > SystemClock.elapsedRealtime() &&
-                    intent.data?.takeIf { it.scheme == "saoreo-ring" }?.schemeSpecificPart == ring.id
-            } == true && togetherCallAlertsAllowed(this)
+        val noticeId = intent.data?.takeIf { it.scheme == "saoreo-ring" }?.schemeSpecificPart
+        val ringing = noticeId != null &&
+            (intent.getBooleanExtra(EXTRA_SHOW_RING, false) || intent.getStringExtra(EXTRA_PAIR_ANSWER) == noticeId) &&
+            TogetherIncomingNotifications.permitsLockScreen(this, noticeId) && togetherCallAlertsAllowed(this)
         setShowWhenLocked(ringing)
         setTurnScreenOn(ringing)
+        if (ringing) android.util.Log.i("TogetherDelivery", "event=lock_screen_activity call_id=$noticeId")
         val uri = intent.data?.let { data ->
             val secret = intent.getStringExtra("callSecret")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{43}")) }
             if (data.fragment == null && secret != null) data.buildUpon().fragment(secret).build() else data
@@ -740,7 +740,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         if (videoStage == IncomingVideoStage.Finished && acceptingVideoId == videoId) acceptingVideoId = null
     }
     if (videoStage == IncomingVideoStage.Ringing && videoRing != null) {
-        IncomingCallAlert(videoRing) { if (paired.visible) pairing.acknowledgeIncomingAlert(videoRing.id) }
+        IncomingCallAlert(videoRing) { pairing.presentIncomingAlert(videoRing.id) }
     }
     var revealCall by rememberSaveable(videoId) { mutableStateOf(false) }
     val connectingInCallView = videoStage == IncomingVideoStage.Connecting && room.pairedCallId == videoId &&
@@ -837,7 +837,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     }
     if (incoming != null && !expiredIncoming && activePairLink == null && !incomingChat) {
         TogetherIncomingCall(incoming, paired.partner ?: "Your partner",
-            alertActive = { if (paired.visible) pairing.acknowledgeIncomingAlert(incoming.id) },
+            alertActive = { pairing.presentIncomingAlert(incoming.id) },
             message = { incomingChat = true; openConversation() }, photo = partnerPhoto, photoRevision = partnerPhotoRevision) { accepted ->
             pairing.answer(incoming.id, accepted).also { sent -> if (sent && accepted) {
                 call.markLocalAcceptance(incoming.id)

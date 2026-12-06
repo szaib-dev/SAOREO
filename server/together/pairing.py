@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import logging
 import os
 import hashlib
 import hmac
@@ -16,13 +17,14 @@ from urllib.parse import quote
 
 from aiohttp import WSMsgType, web
 from call_sessions import CallSessions
-from fcm import FcmSender, PushStatus
+from fcm import FcmSender, PushResult, PushStatus
 from socket_output import SocketOutput
 from vanish import VanishSessions
 
 
 CHAT_RETENTION = 14 * 24 * 60 * 60 * 1000
 INVITE_LIFETIME = 10 * 60 * 1000
+delivery_log = logging.getLogger('fcm.delivery')
 
 
 def timestamp():
@@ -73,6 +75,8 @@ class Pairing:
         self.fcm = FcmSender()
         self.received = set()
         self.push_tasks = set()
+        self.ring_pushes = {}
+        self.ring_push_attempted = set()
         self.chat_wakes = {}
         self.pending_chat_wakes = {}
         self.chat_wakes_sending = set()
@@ -684,8 +688,9 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         if not isinstance(token, str) or not 20 <= len(token) <= 4096 or not re.fullmatch(r'[A-Za-z0-9_:.-]+', token):
             raise web.HTTPBadRequest(text='Invalid push token')
         fingerprint = hashlib.sha256(token.encode()).hexdigest()
+        previous_call_token = self.call_push_token(identifier)
         with self.db:
-            self.db.execute('DELETE FROM invalid_push_token WHERE invalidated<?', (timestamp() - 86400000,))
+            self.db.execute('DELETE FROM invalid_push_token WHERE invalidated<?', (timestamp() - 30 * 86400000,))
             if self.db.execute('SELECT 1 FROM invalid_push_token WHERE hash=?', (fingerprint,)).fetchone():
                 return web.json_response({'registered': False, 'invalidToken': True})
             self.db.execute('DELETE FROM push_token WHERE device=? OR token=?', (identifier, token))
@@ -706,21 +711,34 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
             if identifier in self.chat_wakes_sending:
                 self.chat_wakes_follow_up.add(identifier)
             self.schedule_chat_wake(identifier)
+        if data.get('enabled') is True and previous_call_token != (token,):
+            ring = self.rings.get(identifier)
+            if ring and ring.recipient == identifier:
+                self.schedule_call_wake(ring)
         return web.json_response({'registered': data.get('enabled') is True, 'chatRegistered': data.get('chat') is True})
 
     async def current_state(self, request):
-        return web.json_response(self.status(self.device_id(request)))
+        state = self.status(self.device_id(request))
+        call_id = request.query.get('ringId', '')
+        if re.fullmatch(r'[a-f0-9]{16}', call_id):
+            ring = state['ring']
+            delivery_log.info('event=ring_state call_id=%s active=%s', call_id,
+                              bool(ring and ring['incoming'] and ring['id'] == call_id))
+        return web.json_response(state)
 
     async def received_call(self, request):
         identifier = self.device_id(request)
         self.status(identifier)
         data = await request.json()
         ring = self.rings.get(identifier)
-        if ring and ring.recipient == identifier and ring.id == data.get('id') and ring.expires > timestamp():
+        acknowledged = bool(ring and ring.recipient == identifier and ring.id == data.get('id') and ring.expires > timestamp())
+        if acknowledged:
             if ring.id not in self.received:
                 self.received.add(ring.id)
+                delivery_log.info('event=alert_acknowledged call_id=%s age_ms=%s',
+                                  ring.id, timestamp() - (ring.expires - 30_000))
                 await self.send_status(ring.sender)
-        return web.json_response({'ok': True})
+        return web.json_response({'ok': True, 'acknowledged': acknowledged})
 
     async def answer_call(self, request):
         identifier = self.device_id(request)
@@ -833,19 +851,45 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
             UNION ALL SELECT token FROM chat_push_token WHERE device=? AND call_enabled IS NOT 0
             LIMIT 1''', (device, device)).fetchone()
 
+    def schedule_call_wake(self, ring):
+        pending = self.ring_pushes.get(ring.id)
+        if ((pending and not pending.done()) or ring.id in self.received or ring.expires <= timestamp()):
+            return
+        task = asyncio.create_task(self.wake_recipient(ring))
+        self.ring_pushes[ring.id] = task
+        self.push_tasks.add(task)
+
+        def finished(done):
+            self.push_tasks.discard(done)
+            if self.ring_pushes.get(ring.id) is done:
+                self.ring_pushes.pop(ring.id)
+
+        task.add_done_callback(finished)
+
     async def wake_recipient(self, ring):
         if self.online(ring.recipient):
-            await asyncio.sleep(.6)
+            await asyncio.sleep(.35)
         for attempt in range(3):
             remaining = (ring.expires - timestamp()) // 1000
             if remaining <= 1 or self.rings.get(ring.recipient) != ring or ring.id in self.received:
                 return
             entry = self.call_push_token(ring.recipient)
+            delivery_log.info('event=call_token_lookup call_id=%s available=%s attempt=%s',
+                              ring.id, entry is not None, attempt + 1)
             if not entry:
+                delivery_log.warning('event=call_push_skipped call_id=%s reason=no_eligible_token', ring.id)
                 return
-            result = await self.fcm.send(entry[0], ring.id, remaining)
+            self.ring_push_attempted.add(ring.id)
+            try:
+                async with asyncio.timeout(min(4, remaining)):
+                    result = await self.fcm.send(entry[0], ring.id, remaining)
+            except TimeoutError:
+                delivery_log.warning('event=call_push_timeout call_id=%s attempt=%s', ring.id, attempt + 1)
+                result = PushResult(PushStatus.RETRY)
             if result is None:
                 return
+            delivery_log.info('event=call_push_result call_id=%s outcome=%s attempt=%s',
+                              ring.id, result.status.value, attempt + 1)
             if result.status is PushStatus.INVALID_TOKEN:
                 self.invalidate_push_token(entry[0])
                 continue
@@ -861,7 +905,13 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
             token = self.call_push_token(recipient)
             if not token:
                 return
-            result = await self.fcm.resolve_ring(token[0], identifier)
+            try:
+                async with asyncio.timeout(4):
+                    result = await self.fcm.resolve_ring(token[0], identifier)
+            except TimeoutError:
+                result = PushResult(PushStatus.RETRY)
+            delivery_log.info('event=resolution_push_result call_id=%s outcome=%s attempt=%s',
+                              identifier, result.status.value, attempt + 1)
             if result.status is PushStatus.INVALID_TOKEN:
                 self.invalidate_push_token(token[0])
                 return
@@ -874,10 +924,15 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         return max(timestamp(), (latest or 0) + 1)
 
     async def resolve(self, ring, outcome, tickets=None, durable=False):
-        alerted = ring.id in self.received
-        self.received.discard(ring.id)
         if self.rings.get(ring.sender) != ring:
             return
+        alerted = ring.id in self.received
+        self.received.discard(ring.id)
+        push_attempted = ring.id in self.ring_push_attempted
+        self.ring_push_attempted.discard(ring.id)
+        push = self.ring_pushes.pop(ring.id, None)
+        if push:
+            push.cancel()
         participants = (ring.sender, ring.recipient)
         for member in participants:
             self.rings.pop(member, None)
@@ -890,11 +945,13 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
                 self.launches[member] = (timestamp() + 45_000, dict(
                     type='pairLaunch', id=ring.id, kind=ring.kind.removesuffix('_silent'), ticket=ticket,
                     incoming=member == ring.recipient, started=ring.expires - 30_000))
-        if outcome == 'cancelled' and not self.online(ring.recipient):
+        if ((push_attempted and outcome != 'missed') or
+                (outcome == 'cancelled' and not self.online(ring.recipient))):
             wake = asyncio.create_task(self.wake_cancelled_recipient(ring.recipient, ring.id))
             self.push_tasks.add(wake)
             wake.add_done_callback(self.push_tasks.discard)
         sender_outcome = 'unavailable' if outcome == 'missed' and not alerted else outcome
+        delivery_log.info('event=call_resolved call_id=%s outcome=%s alerted=%s', ring.id, outcome, alerted)
         if not durable:
             with self.db:
                 self.db.execute("UPDATE paired_call SET ended=?,outcome=? WHERE id=?", (self.next_call_end(), sender_outcome, ring.id))
@@ -986,9 +1043,8 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
                         (ring.id, conversation, identifier, kind, started))
             self.rings[identifier] = self.rings[partner] = ring
             self.timers[ring.id] = asyncio.create_task(self.expire(ring))
-            task = asyncio.create_task(self.wake_recipient(ring))
-            self.push_tasks.add(task)
-            task.add_done_callback(self.push_tasks.discard)
+            delivery_log.info('event=call_created call_id=%s kind=%s', ring.id, kind)
+            self.schedule_call_wake(ring)
             await asyncio.gather(self.send_status(identifier), self.send_status(partner))
             return
         ring = self.rings.get(identifier)

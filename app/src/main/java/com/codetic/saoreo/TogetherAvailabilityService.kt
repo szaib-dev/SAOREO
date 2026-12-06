@@ -15,6 +15,11 @@ import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
+import java.io.IOException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 internal const val EXTRA_PAIR_ANSWER = "com.codetic.saoreo.PAIR_ANSWER"
 internal const val EXTRA_SHOW_RING = "com.codetic.saoreo.SHOW_RING"
@@ -35,8 +40,19 @@ class TogetherRingActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != "com.codetic.saoreo.DECLINE_RING") return
         val id = intent.getStringExtra("id")?.takeIf { it.matches(Regex("[a-f0-9]{16}")) } ?: return
-        TogetherIncomingNotifications.clear(context, id)
-        TogetherMessagingService.scheduleWake(context, id, decline = true)
+        val app = context.applicationContext as SaoreoApp
+        app.pairing.declineIncomingNotification(id)
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.Main.immediate).launch {
+            try {
+                app.pairing.respondRing(id, false)
+            } catch (failure: IOException) {
+                if (failure !is PairDeliveryHttpError || failure.retryable)
+                    TogetherMessagingService.scheduleWake(app, id, decline = true)
+            } finally {
+                pending.finish()
+            }
+        }
     }
 }
 
@@ -47,16 +63,26 @@ internal object TogetherIncomingNotifications {
 
     fun clear(context: Context, expectedId: String? = null) {
         val manager = context.getSystemService(NotificationManager::class.java)
-        if (expectedId != null && !isPosted(manager, expectedId)) return
+        if (expectedId != null) {
+            val submittedId = displayed?.id
+            if (submittedId != null && submittedId != expectedId) return
+            if (submittedId == null && !isPosted(manager, expectedId)) return
+        }
         manager.cancel(RING_ID)
         displayed = null
     }
 
     fun show(context: Context, pairing: TogetherPairing, ring: PairRing, partner: String, allowFullscreen: Boolean = true): Boolean {
         if (!ring.incoming || ring.until <= SystemClock.elapsedRealtime() ||
-            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            Log.i("TogetherDelivery", "event=notification_skipped call_id=${ring.id} reason=expired_or_permission")
+            return false
+        }
         val notifications = context.getSystemService(NotificationManager::class.java)
-        if (!notifications.areNotificationsEnabled()) return false
+        if (!notifications.areNotificationsEnabled()) {
+            Log.i("TogetherDelivery", "event=notification_skipped call_id=${ring.id} reason=app_blocked")
+            return false
+        }
         notifications.createNotificationChannel(NotificationChannel(SILENT_RING, "Silent Together calls", NotificationManager.IMPORTANCE_DEFAULT).apply {
             setSound(null, null)
             enableVibration(false)
@@ -70,11 +96,16 @@ internal object TogetherIncomingNotifications {
         val quiet = ring.silent || pairing.state.value.visible ||
             context.getSystemService(AudioManager::class.java).ringerMode == AudioManager.RINGER_MODE_SILENT
         val channel = if (quiet) SILENT_RING else RING
-        if (notifications.getNotificationChannel(channel).importance == NotificationManager.IMPORTANCE_NONE) return false
+        if (notifications.getNotificationChannel(channel).importance == NotificationManager.IMPORTANCE_NONE) {
+            Log.i("TogetherDelivery", "event=notification_skipped call_id=${ring.id} reason=channel_blocked")
+            return false
+        }
         val accent = pairing.appearance.theme.value.accent
         val presentation = Presentation(ring.id, ring.kind, partner, quiet, accent)
         val alreadyPosted = isPosted(notifications, ring.id)
         if (displayed == presentation && alreadyPosted) return true
+        // A process restart can leave the existing notification and its answer grant intact.
+        if (displayed == null && alreadyPosted) return true
         val decline = PendingIntent.getBroadcast(context, 3, Intent(context, TogetherRingActionReceiver::class.java)
             .setAction("com.codetic.saoreo.DECLINE_RING").setData(Uri.fromParts("saoreo-ring", ring.id, null))
             .putExtra("id", ring.id), pendingFlags)
@@ -87,7 +118,10 @@ internal object TogetherIncomingNotifications {
                 .putExtra(EXTRA_SHOW_RING, showRing), pendingFlags)
         val answer = openTogether(4, ring.id)
         val builder = Notification.Builder(context, channel)
-            .addExtras(android.os.Bundle().apply { putString(RING_KEY, ring.id) })
+            .addExtras(android.os.Bundle().apply {
+                putString(RING_KEY, ring.id)
+                putBoolean(RING_QUIET_KEY, quiet)
+            })
             .setSmallIcon(incomingCallIcon(ring.kind))
             .setPublicVersion(Notification.Builder(context, channel)
                 .setSmallIcon(incomingCallIcon(ring.kind)).setContentTitle("SAOREO")
@@ -99,6 +133,7 @@ internal object TogetherIncomingNotifications {
             .setContentText(if (ring.kind == PairKind.WATCH) partner else "Incoming ${ring.kind.title.lowercase()}")
             .setCategory(if (ring.kind == PairKind.WATCH) Notification.CATEGORY_EVENT else Notification.CATEGORY_CALL)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setOngoing(ring.kind != PairKind.WATCH)
             .setContentIntent(openTogether(5, showRing = ring.kind != PairKind.WATCH))
             .setTimeoutAfter((ring.until - SystemClock.elapsedRealtime()).coerceAtLeast(1))
         if (quiet) builder.setGroup(SILENT_RING).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
@@ -117,18 +152,36 @@ internal object TogetherIncomingNotifications {
             }
         }
         return try {
-            notifications.notify(RING_ID, builder.build())
-            val posted = isPosted(notifications, ring.id)
-            if (posted) displayed = presentation
-            posted
-        } catch (_: SecurityException) { false }
+            val notification = builder.build()
+            if (!quiet && ring.kind != PairKind.WATCH)
+                notification.flags = notification.flags or Notification.FLAG_INSISTENT
+            notifications.notify(RING_ID, notification)
+            displayed = presentation
+            Log.i("TogetherDelivery", "event=notification_submitted call_id=${ring.id} full_screen_requested=${notification.fullScreenIntent != null}")
+            true
+        } catch (_: SecurityException) {
+            Log.w("TogetherDelivery", "event=notification_failed call_id=${ring.id} reason=security")
+            false
+        }
     }
+
+    fun permitsLockScreen(context: Context, id: String): Boolean {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        return manager.activeNotifications.any {
+            it.id == RING_ID && it.notification.extras.getString(RING_KEY) == id &&
+                !it.notification.extras.getBoolean(RING_QUIET_KEY, true)
+        }
+    }
+
+    fun isPosted(context: Context, id: String) =
+        isPosted(context.getSystemService(NotificationManager::class.java), id)
 
     private fun isPosted(manager: NotificationManager, id: String) = manager.activeNotifications.any {
         it.id == RING_ID && it.notification.extras.getString(RING_KEY) == id
     }
 
     private const val RING_KEY = "saoreo.ring-id"
+    private const val RING_QUIET_KEY = "saoreo.ring-quiet"
     private const val RING = "together-incoming"
     private const val SILENT_RING = "together-incoming-silent-v2"
     private const val RING_ID = 83

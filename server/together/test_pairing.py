@@ -417,6 +417,66 @@ class PairingTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await caller.close()
 
+    async def test_fcm_acceptance_does_not_ring_caller_until_receiver_acknowledges(self):
+        await self.pair()
+        token = secrets.token_urlsafe(32)
+        await self.post('push', self.b, token=token, enabled=True)
+        sender = await self.socket(self.a)
+        self.addAsyncCleanup(sender.close)
+        pairing = self.service.pairing
+        submitted = asyncio.Event()
+
+        async def send(*_):
+            submitted.set()
+            return PushResult(PushStatus.SENT)
+
+        with patch.object(pairing.fcm, 'send', side_effect=send):
+            await sender.send_json(dict(type='ring', kind='audio'))
+            state = await self.event(sender, 'pairState', lambda item: item['ring'] is not None)
+            call_id = state['ring']['id']
+            await asyncio.wait_for(submitted.wait(), 2)
+            _, pending = await self.post('state', self.a)
+            self.assertFalse(pending['ring']['delivered'])
+            self.assertFalse((await self.post('received', self.a, id=call_id))[1]['acknowledged'])
+            self.assertTrue((await self.post('received', self.b, id=call_id))[1]['acknowledged'])
+            ringing = await self.event(sender, 'pairState', lambda item: item['ring']['delivered'])
+            self.assertEqual(call_id, ringing['ring']['id'])
+            with patch.object(pairing, 'send_status', wraps=pairing.send_status) as publish:
+                self.assertTrue((await self.post('received', self.b, id=call_id))[1]['acknowledged'])
+                publish.assert_not_awaited()
+
+    async def test_invalid_token_replaced_during_call_restarts_delivery_for_same_id(self):
+        await self.pair()
+        old_token, new_token = (secrets.token_urlsafe(32) for _ in range(2))
+        await self.post('push', self.b, token=old_token, enabled=True)
+        sender = await self.socket(self.a)
+        self.addAsyncCleanup(sender.close)
+        pairing = self.service.pairing
+        sent_again = asyncio.Event()
+
+        async def send(token, *_):
+            if token == old_token:
+                return PushResult(PushStatus.INVALID_TOKEN)
+            sent_again.set()
+            return PushResult(PushStatus.SENT)
+
+        with patch.object(pairing.fcm, 'send', side_effect=send) as push:
+            await sender.send_json(dict(type='ring', kind='video'))
+            state = await self.event(sender, 'pairState', lambda item: item['ring'] is not None)
+            call_id = state['ring']['id']
+            delivery = pairing.ring_pushes.get(call_id)
+            if delivery:
+                await asyncio.wait_for(delivery, 2)
+            self.assertTrue((await self.post('push', self.b, token=old_token, enabled=True))[1]['invalidToken'])
+            self.assertTrue((await self.post('push', self.b, token=new_token, enabled=True))[1]['registered'])
+            await asyncio.wait_for(sent_again.wait(), 2)
+            self.assertEqual([(old_token, call_id), (new_token, call_id)],
+                             [item.args[:2] for item in push.await_args_list])
+            _, incoming = await self.post(f'state?ringId={call_id}', self.b)
+            self.assertEqual(call_id, incoming['ring']['id'])
+            self.assertTrue(incoming['ring']['incoming'])
+            self.assertFalse(incoming['ring']['delivered'])
+
     async def test_two_offline_calls_keep_times_and_never_replay_ringing(self):
         await self.pair()
         sender = hashlib.sha256(self.a.encode()).hexdigest()

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.SystemClock
+import android.util.Log
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
@@ -51,6 +52,9 @@ internal enum class PairKind(val wire: String, val title: String) {
 }
 
 internal data class PairRing(val id: String, val kind: PairKind, val incoming: Boolean, val until: Long, val silent: Boolean, val delivered: Boolean = false, val started: Long = 0L)
+internal class PairDeliveryHttpError(val code: Int) : IOException("Call delivery HTTP $code") {
+    val retryable get() = code == 408 || code == 429 || code >= 500
+}
 internal data class PairLaunch(
     val id: String, val server: String, val kind: PairKind, val ticket: JSONObject,
     val recoverable: Boolean = false, val estimatedAcceptanceAt: Long? = null,
@@ -88,6 +92,8 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     private val pendingEnds = app.getSharedPreferences("together-call-ends", Context.MODE_PRIVATE)
     private var outgoingCallId: String? = null
     private val notificationGrant = app.getSharedPreferences("together-ring-grant", Context.MODE_PRIVATE)
+    private val incomingDelivery = IncomingRingDelivery()
+    private val alertAck = Mutex()
 
     private fun consentPeer(): String? = chatPeer?.let { "${server}:${it.conversation}:${it.partner}" }
 
@@ -105,7 +111,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         if (id == null || nonce == null || notificationGrant.getString("id", null) != id ||
             notificationGrant.getString("nonce", null) != nonce) return null
         val remaining = notificationGrant.getLong("deadline", 0) - System.currentTimeMillis()
-        notificationGrant.edit().clear().apply()
+        notificationGrant.edit().remove("id").remove("nonce").remove("deadline").apply()
         if (remaining !in 1L..30_000L) return null
         val snapshot = state.value
         if (snapshot.connected && snapshot.ring?.let {
@@ -174,7 +180,8 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     private val http = OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS)
         .followRedirects(false).followSslRedirects(false)
         .pingInterval(20, TimeUnit.SECONDS).build()
-    private val ringHttp = http.newBuilder().callTimeout(4, TimeUnit.SECONDS).build()
+    private val ringHttp = http.newBuilder().callTimeout(2500, TimeUnit.MILLISECONDS).build()
+    private val alertAckHttp = http.newBuilder().callTimeout(1500, TimeUnit.MILLISECONDS).build()
     private val mutable = MutableStateFlow(PairState(partner = preferences.getString("partner", null),
         availableInBackground = preferences.getBoolean("backgroundCalls", false)))
     val state = mutable.asStateFlow()
@@ -619,9 +626,49 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     }
 
     fun acknowledgeIncomingAlert(id: String) {
-        val endpoint = server ?: return
-        if (state.value.ring?.let { it.incoming && it.id == id && it.until > SystemClock.elapsedRealtime() } != true) return
-        scope.launch { runCatching { post(endpoint, "received", JSONObject().put("id", id)) } }
+        scope.launch {
+            repeat(3) { attempt ->
+                try {
+                    sendAlertAcknowledgement(id)
+                    return@launch
+                } catch (failure: IOException) {
+                    if (failure is PairDeliveryHttpError && !failure.retryable) return@launch
+                    if (attempt < 2) delay(400L shl attempt)
+                }
+            }
+        }
+    }
+
+    fun presentIncomingAlert(id: String) {
+        if (!state.value.visible || suppressIncoming(id)) return
+        TogetherIncomingNotifications.clear(application, id)
+        Log.i("TogetherDelivery", "event=in_app_alert call_id=$id")
+        acknowledgeIncomingAlert(id)
+    }
+
+    private suspend fun sendAlertAcknowledgement(id: String) = withContext(Dispatchers.Main.immediate) {
+        alertAck.withLock {
+            val endpoint = server ?: return@withLock
+            val activeState = state.value.ring?.let { it.incoming && it.id == id && it.until > SystemClock.elapsedRealtime() } == true
+            if (incomingDelivery.isAcknowledged(id) || suppressIncoming(id) ||
+                (!activeState && !TogetherIncomingNotifications.isPosted(application, id)))
+                return@withLock
+            val response = post(endpoint, "received", JSONObject().put("id", id), alertAckHttp)
+            // Older servers respond with just "ok".
+            if (response.optBoolean("acknowledged", response.optBoolean("ok"))) {
+                incomingDelivery.acknowledge(id)
+                Log.i("TogetherDelivery", "event=alert_ack call_id=$id")
+            } else {
+                resolveIncomingAlert(id)
+            }
+        }
+    }
+
+    private suspend fun confirmIncomingNotification(id: String): Boolean {
+        if (!TogetherIncomingNotifications.isPosted(application, id)) delay(150)
+        val posted = TogetherIncomingNotifications.isPosted(application, id)
+        Log.i("TogetherDelivery", "event=notification_post call_id=$id posted=$posted")
+        return posted
     }
 
     suspend fun markMessagesRead(ids: List<String>) {
@@ -711,12 +758,12 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
 
     suspend fun registerPush(token: String): PushRegistration {
         val endpoint = server ?: return PushRegistration.NOT_PAIRED
-        if (readChatPeer(endpoint, post(endpoint, "state", JSONObject())) == null || server != endpoint)
-            return PushRegistration.NOT_PAIRED
         val callsEnabled = resumeAvailabilityAtBoot
         val result = post(endpoint, "push", JSONObject().put("token", token)
             .put("enabled", callsEnabled).put("chat", true))
         if (result.optBoolean("invalidToken")) return PushRegistration.INVALID_TOKEN
+        if (result.has("chatRegistered") && !result.optBoolean("chatRegistered") &&
+            !result.optBoolean("registered")) return PushRegistration.NOT_PAIRED
         // Together 1.3 responds with the call registration flag; newer servers
         // also confirm chat registration explicitly.
         if (!result.has("registered") || result.optBoolean("registered") != callsEnabled ||
@@ -725,32 +772,64 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         return PushRegistration.REGISTERED
     }
 
-    suspend fun refreshIncoming(id: String, notify: Boolean = false) {
-        val endpoint = server ?: return
+    suspend fun refreshIncoming(id: String) = withContext(Dispatchers.Main.immediate) {
+        val endpoint = server ?: return@withContext
+        if (!resumeAvailabilityAtBoot || suppressIncoming(id)) return@withContext
         val requestedAt = SystemClock.elapsedRealtime()
-        val result = post(endpoint, "state", JSONObject(), ringHttp)
-        val ring = result.optJSONObject("ring")
-        if (ring == null || ring.optString("id") != id || !ring.optBoolean("incoming") ||
-            ring.optLong("remaining") <= 0) {
-            withContext(Dispatchers.Main.immediate) {
-                if (server == endpoint) {
-                    TogetherIncomingNotifications.clear(application, id)
-                    if (mutable.value.ring?.id == id) mutable.value = mutable.value.copy(ring = null)
-                }
+        val revision = incomingDelivery.socketRevision
+        val current = state.value.ring
+        // Socket state and previously posted alerts already came from the authenticated server.
+        val incoming = if (current?.id == id && current.incoming && current.until > requestedAt) current else {
+            val result = try {
+                post(endpoint, "state?ringId=$id", JSONObject(), ringHttp)
+            } catch (failure: IOException) {
+                Log.w("TogetherDelivery", "event=state_lookup_failed call_id=$id ms=${SystemClock.elapsedRealtime() - requestedAt}")
+                throw failure
             }
-            if (notify) TogetherMessagingService.scheduleInbox(application)
-            return
-        }
-        withContext(Dispatchers.Main.immediate) {
-            if (endpoint != server) return@withContext
-            receive(endpoint, result, fromSocket = false, ringClockBase = requestedAt)
-            val incoming = state.value.ring?.takeIf { it.incoming && it.id == id }
-            if (notify && resumeAvailabilityAtBoot && !state.value.visible && incoming != null &&
-                TogetherIncomingNotifications.show(application, this@TogetherPairing, incoming,
-                    state.value.partner.orEmpty().ifBlank { "Your partner" })) {
-                post(endpoint, "received", JSONObject().put("id", id), ringHttp)
+            if (endpoint != server || !resumeAvailabilityAtBoot || suppressIncoming(id)) return@withContext
+            val latest = state.value.ring
+            val ring = result.optJSONObject("ring")?.let { parseRing(it, requestedAt) }
+                ?.takeIf { it.id == id && it.incoming }
+            Log.i("TogetherDelivery", "event=state_lookup call_id=$id active=${ring != null} ms=${SystemClock.elapsedRealtime() - requestedAt}")
+            if (!incomingDelivery.canApplyLookup(id, revision, latest?.id)) return@withContext
+            if (ring == null) {
+                resolveIncomingAlert(id)
+                TogetherMessagingService.scheduleInbox(application)
+                return@withContext
             }
+            ring
         }
+        if (TogetherActiveCallService.inCall.value && incoming.kind != PairKind.WATCH) {
+            post(endpoint, "answer", JSONObject().put("id", id).put("busy", true), ringHttp)
+            resolveIncomingAlert(id)
+            return@withContext
+        }
+        mutable.value = mutable.value.copy(ring = incoming)
+        if (!state.value.visible && TogetherIncomingNotifications.show(application, this@TogetherPairing,
+                incoming, state.value.partner.orEmpty().ifBlank { "Your partner" }) && confirmIncomingNotification(id)) {
+            sendAlertAcknowledgement(id)
+        }
+    }
+
+    private fun suppressIncoming(id: String): Boolean = incomingDelivery.isResolved(id) || lifecycle.isFinished(id) ||
+        joinedCallId == id || state.value.launch?.id == id ||
+        id == notificationGrant.getString("declined", null)
+
+    private fun rememberRingResolution(id: String) {
+        incomingDelivery.resolve(id)
+        TogetherIncomingNotifications.clear(application, id)
+    }
+
+    suspend fun resolveIncomingAlert(id: String) = withContext(Dispatchers.Main.immediate) {
+        rememberRingResolution(id)
+        if (state.value.ring?.let { it.id == id && it.incoming } == true)
+            mutable.value = mutable.value.copy(ring = null)
+    }
+
+    fun declineIncomingNotification(id: String) {
+        notificationGrant.edit().putString("declined", id).apply()
+        scope.launch { resolveIncomingAlert(id) }
+        Log.i("TogetherDelivery", "event=decline_requested call_id=$id")
     }
 
     suspend fun vanish(operation: String, session: String? = null, id: String? = null,
@@ -825,7 +904,8 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     suspend fun respondRing(id: String, accepted: Boolean) {
         if (accepted) return // Acceptance must be a local UI action.
         val endpoint = server ?: return
-        post(endpoint, "answer", JSONObject().put("id", id).put("accepted", accepted))
+        post(endpoint, "answer", JSONObject().put("id", id).put("accepted", accepted), ringHttp)
+        Log.i("TogetherDelivery", "event=decline_confirmed call_id=$id")
     }
     private var socket: WebSocket? = null
     private var retry: Job? = null
@@ -843,6 +923,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             client.newCall(request).execute().use { response ->
                 val reply = runCatching { JSONObject(response.body?.readTogetherText().orEmpty()) }.getOrNull()
                 if (!response.isSuccessful) {
+                    if (client === ringHttp || client === alertAckHttp) throw PairDeliveryHttpError(response.code)
                     if (route.startsWith("chat-")) throw ChatHttpError(response.code)
                     val error = reply?.optString("error").orEmpty()
                     throw IOException(error.takeUnless { it.isBlank() || it == "404: Not Found" }
@@ -891,6 +972,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         if (server != endpoint) {
             stop()
             setChatPeer(null)
+            TogetherIncomingNotifications.clear(application)
         }
         preferences.edit().putString("server", endpoint).apply()
         savePartner(partner)
@@ -911,7 +993,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             if (ring != null && resumeAvailabilityAtBoot &&
                 TogetherIncomingNotifications.show(application, this, ring, state.value.partner.orEmpty().ifBlank { "Your partner" },
                     allowFullscreen = false)) {
-                acknowledgeIncomingAlert(ring.id)
+                scope.launch { if (confirmIncomingNotification(ring.id)) acknowledgeIncomingAlert(ring.id) }
             }
             scope.launch { updateChatNotification() }
         }
@@ -979,10 +1061,25 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     private var lastResolvedRing: PairRing? = null
     private var cancelPending = false
 
+    private fun parseRing(item: JSONObject, clockBase: Long): PairRing? {
+        val wire = item.optString("kind")
+        val kind = PairKind.fromWire(wire.removeSuffix("_silent")) ?: return null
+        val remaining = item.optLong("remaining").coerceIn(0L, 30_000L)
+        val until = clockBase + remaining
+        val id = item.optString("id")
+        val incoming = item.optBoolean("incoming")
+        if (!id.matches(Regex("[a-f0-9]{16}")) || until <= SystemClock.elapsedRealtime() ||
+            incomingDelivery.isResolved(id) || lifecycle.isFinished(id) || joinedCallId == id ||
+            mutable.value.launch?.id == id || (incoming && suppressIncoming(id))) return null
+        return PairRing(id, kind, incoming, until, wire.endsWith("_silent"), item.optBoolean("delivered"),
+            item.optLong("started", System.currentTimeMillis()))
+    }
+
     private fun receive(endpoint: String, message: JSONObject, fromSocket: Boolean = true,
         ringClockBase: Long = SystemClock.elapsedRealtime()) {
         when (message.getString("type")) {
             "pairState" -> {
+                if (fromSocket) incomingDelivery.socketState()
                 reconnectDelay = 1_000
                 val verifiedChat = readChatPeer(endpoint, message)
                 val reconnecting = fromSocket && !mutable.value.connected
@@ -995,15 +1092,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 val partner = message.optString("partner").takeUnless { it.isBlank() || it == "null" }
                 val previousPartner = preferences.getString("partner", null)
                 if (partner != previousPartner) savePartner(partner)
-                val ring = message.optJSONObject("ring")?.let { item ->
-                    val wire = item.getString("kind")
-                    val silent = wire.endsWith("_silent")
-                    val kind = PairKind.fromWire(wire.removeSuffix("_silent")) ?: return@let null
-                    val remaining = item.getLong("remaining").coerceIn(0L, 30_000L)
-                    val id = item.getString("id")
-                    if (lifecycle.isFinished(id) || joinedCallId == id || mutable.value.launch?.id == id) return@let null
-                    PairRing(id, kind, item.getBoolean("incoming"), ringClockBase + remaining, silent, item.optBoolean("delivered"), item.optLong("started", System.currentTimeMillis()))
-                }
+                val ring = message.optJSONObject("ring")?.let { parseRing(it, ringClockBase) }
                 val pendingOutgoing = outgoingCallId
                 if (ring?.incoming == false && pendingOutgoing != null && ring.kind == mutable.value.requesting) {
                     if (ring.id != pendingOutgoing) {
@@ -1074,9 +1163,11 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             "ringResult" -> {
                 requestChatSync()
                 val ring = mutable.value.ring
-                if (ring?.id == message.getString("id")) {
+                val id = message.getString("id")
+                rememberRingResolution(id)
+                Log.i("TogetherDelivery", "event=ring_resolved call_id=$id outcome=${message.optString("outcome")}")
+                if (ring?.id == id) {
                     lastResolvedRing = ring
-                    if (ring.incoming) TogetherIncomingNotifications.clear(application, ring.id)
                     val accepted = message.optString("outcome") == "accepted"
                     if (!accepted) callConsent.clear()
                     mutable.value = mutable.value.copy(ring = null,
@@ -1127,6 +1218,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         }
         val estimatedAcceptanceAt = message.optLong("acceptedAgo", -1).takeIf { it in 0..60_000L }
             ?.let { (SystemClock.elapsedRealtime() - it).coerceAtLeast(1L) }
+        rememberRingResolution(id)
         mutable.value = mutable.value.copy(requesting = null,
             ring = mutable.value.ring?.takeUnless { it.id == id },
             launch = PairLaunch(id, endpoint, kind, ticket, recoverable, estimatedAcceptanceAt))
@@ -1326,6 +1418,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             callConsent.allow(peer, id, kind, ring.until + 45_000L)
         } else callConsent.clear()
         val payload = JSONObject().put("id", id).put("accepted", accepted && !busy).put("busy", busy)
+        Log.i("TogetherDelivery", "event=answer_requested call_id=$id accept=${accepted && !busy} busy=$busy")
         val endpoint = server
         if (kind != PairKind.WATCH && recoverableCalls && endpoint != null) {
             if (accepted && !busy) {
