@@ -117,7 +117,12 @@ internal object TogetherIncomingNotifications {
                 .putExtra("pairAnswerNonce", answer?.let(pairing::notificationAnswerToken))
                 .putExtra(EXTRA_SHOW_RING, showRing), pendingFlags)
         val answer = openTogether(4, ring.id)
-        val builder = Notification.Builder(context, channel)
+        val watch = ring.kind == PairKind.WATCH
+        val fullScreen = !watch && allowFullscreen && !quiet && !alreadyPosted && togetherCallAlertsAllowed(context) &&
+            notifications.getNotificationChannel(channel).importance >= NotificationManager.IMPORTANCE_HIGH &&
+            (Build.VERSION.SDK_INT < 34 || notifications.canUseFullScreenIntent())
+        fun buildNotification(useFullScreen: Boolean): Notification {
+            val builder = Notification.Builder(context, channel)
             .addExtras(android.os.Bundle().apply {
                 putString(RING_KEY, ring.id)
                 putBoolean(RING_QUIET_KEY, quiet)
@@ -125,42 +130,54 @@ internal object TogetherIncomingNotifications {
             .setSmallIcon(incomingCallIcon(ring.kind))
             .setPublicVersion(Notification.Builder(context, channel)
                 .setSmallIcon(incomingCallIcon(ring.kind)).setContentTitle("SAOREO")
-                .setContentText(if (ring.kind == PairKind.WATCH) "Together invitation" else "Incoming ${ring.kind.title.lowercase()}")
+                .setContentText(if (watch) "Together invitation" else "Incoming ${ring.kind.title.lowercase()}")
                 .build())
             .setColor(accent)
             .setOnlyAlertOnce(alreadyPosted || displayed?.id == ring.id)
-            .setContentTitle(if (ring.kind == PairKind.WATCH) ring.kind.title else partner)
-            .setContentText(if (ring.kind == PairKind.WATCH) partner else "Incoming ${ring.kind.title.lowercase()}")
-            .setCategory(if (ring.kind == PairKind.WATCH) Notification.CATEGORY_EVENT else Notification.CATEGORY_CALL)
+            .setContentTitle(if (watch) ring.kind.title else partner)
+            .setContentText(if (watch) partner else "Incoming ${ring.kind.title.lowercase()}")
+            .setCategory(if (watch) Notification.CATEGORY_EVENT else Notification.CATEGORY_CALL)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setOngoing(ring.kind != PairKind.WATCH)
-            .setContentIntent(openTogether(5, showRing = ring.kind != PairKind.WATCH))
+            .setOngoing(!watch)
+            .setContentIntent(openTogether(5, showRing = !watch))
             .setTimeoutAfter((ring.until - SystemClock.elapsedRealtime()).coerceAtLeast(1))
-        if (quiet) builder.setGroup(SILENT_RING).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
-            .setSound(null).setVibrate(null)
-        if (ring.kind == PairKind.WATCH) {
-            builder.addAction(Notification.Action.Builder(null, "Decline", decline).build())
-                .addAction(Notification.Action.Builder(null, "Accept", answer).build())
-        } else {
-            builder.setStyle(Notification.CallStyle.forIncomingCall(PairedChatNotifications.partner(context, partner), decline, answer)
-                .setIsVideo(ring.kind == PairKind.VIDEO).setAnswerButtonColorHint(accent)
-                .setDeclineButtonColorHint(0xffff4f51.toInt()))
-            if (allowFullscreen && !quiet && !alreadyPosted && togetherCallAlertsAllowed(context) &&
-                notifications.getNotificationChannel(channel).importance >= NotificationManager.IMPORTANCE_HIGH &&
-                (Build.VERSION.SDK_INT < 34 || notifications.canUseFullScreenIntent())) {
-                builder.setFullScreenIntent(openTogether(6, showRing = true), true)
+            if (quiet) builder.setGroup(SILENT_RING).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
+                .setSound(null).setVibrate(null)
+            if (useFullScreen) {
+                builder.setStyle(Notification.CallStyle.forIncomingCall(PairedChatNotifications.partner(context, partner), decline, answer)
+                    .setIsVideo(ring.kind == PairKind.VIDEO).setAnswerButtonColorHint(accent)
+                    .setDeclineButtonColorHint(0xffff4f51.toInt()))
+                    .setFullScreenIntent(openTogether(6, showRing = true), true)
+            } else {
+                // Android rejects CallStyle without a full-screen intent, a foreground
+                // service, or a user-initiated job. Keep both actions on the call channel.
+                builder.addAction(Notification.Action.Builder(null, "Decline", decline).build())
+                    .addAction(Notification.Action.Builder(null, if (watch) "Accept" else "Answer", answer).build())
+            }
+            return builder.build().also { notification ->
+                if (!quiet && !watch)
+                    notification.flags = notification.flags or Notification.FLAG_INSISTENT
             }
         }
-        return try {
-            val notification = builder.build()
-            if (!quiet && ring.kind != PairKind.WATCH)
-                notification.flags = notification.flags or Notification.FLAG_INSISTENT
+        fun submit(useFullScreen: Boolean) {
+            val notification = buildNotification(useFullScreen)
             notifications.notify(RING_ID, notification)
+        }
+        return try {
+            val usedFullScreen = try {
+                submit(fullScreen)
+                fullScreen
+            } catch (failure: IllegalArgumentException) {
+                if (!fullScreen) throw failure
+                // Android may change full-screen access between the check and notify.
+                submit(false)
+                false
+            }
             displayed = presentation
-            Log.i("TogetherDelivery", "event=notification_submitted call_id=${ring.id} full_screen_requested=${notification.fullScreenIntent != null}")
+            Log.i("TogetherDelivery", "event=notification_submitted call_id=${ring.id} full_screen_requested=$usedFullScreen")
             true
-        } catch (_: SecurityException) {
-            Log.w("TogetherDelivery", "event=notification_failed call_id=${ring.id} reason=security")
+        } catch (failure: RuntimeException) {
+            Log.w("TogetherDelivery", "event=notification_failed call_id=${ring.id} reason=${failure.javaClass.simpleName}")
             false
         }
     }
