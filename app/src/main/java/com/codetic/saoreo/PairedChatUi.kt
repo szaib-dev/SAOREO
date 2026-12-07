@@ -653,7 +653,15 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                 val visual = item.attachment?.isVisualMedia == true
                 val voice = item.attachment?.voice == true
                 val colors = MaterialTheme.colorScheme
-                val bubbleColor = if (item.outgoing) Color(theme.bubble) else colors.surfaceVariant
+                val tones = premiumChatColors(item.outgoing)
+                val caption = visual && item.hasMediaCaption
+                var voicePlaying by remember(itemKey) { mutableStateOf(false) }
+                val bubbleColor = when {
+                    voice -> tones.voiceSurface
+                    caption -> tones.captionSurface
+                    item.outgoing -> Color(theme.bubble)
+                    else -> colors.surfaceVariant
+                }
                 val lightBubble = bubbleColor.luminance() > .43f
                 var drag by remember { mutableFloatStateOf(0f) }
                 val swipe = if (item.deleted || selection.isNotEmpty()) Modifier else Modifier.pointerInput(item) {
@@ -677,21 +685,30 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                             if (selection.isEmpty() && !item.deleted)
                                 action(item, ChatAction.REACT, if (item.ownReaction == "👍") "" else "👍")
                         }, onLongClick = { toggleSelection(item) }),
-                        border = if (voice) null else BorderStroke(1.dp, if (item.outgoing && lightBubble) Color.White.copy(alpha = .27f)
-                            else colors.onSurface.copy(alpha = .07f)),
+                        border = BorderStroke(1.dp, when {
+                            voicePlaying -> tones.waveformActive.copy(alpha = .65f)
+                            voice || caption -> tones.outline
+                            item.outgoing && lightBubble -> Color.White.copy(alpha = .27f)
+                            else -> colors.onSurface.copy(alpha = .07f)
+                        }),
                         shape = RoundedCornerShape(
                             topStart = bubbleRadius, topEnd = bubbleRadius,
                             bottomStart = bubbleRadius,
                             bottomEnd = bubbleRadius,
                         ),
                         color = bubbleColor,
-                        contentColor = if (!item.outgoing) MaterialTheme.colorScheme.onSurface
+                        contentColor = if (voice || caption) tones.text
+                            else if (!item.outgoing) colors.onSurface
                             else if (Color(theme.bubble).luminance() > 0.43f) Color(0xff141a0a) else Color.White) {
                         val highlight = if (item.outgoing && !lightBubble) .04f else .11f
-                        val gradient = if (voice) Modifier else Modifier.background(Brush.verticalGradient(listOf(
+                        val gradient = if (voice || caption) Modifier else Modifier.background(Brush.verticalGradient(listOf(
                             Color.White.copy(alpha = highlight), Color.Transparent, Color.Black.copy(alpha = .08f),
                         )))
-                        Column(gradient.then(if (visual) Modifier else Modifier.padding(horizontal = 10.dp, vertical = 5.dp))) {
+                        Column(gradient.then(when {
+                            visual -> Modifier
+                            voice -> Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            else -> Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        })) {
                             item.reply?.let { reference ->
                                 ChatReplyPreview(pairing, reference, originals["${reference.outgoing}:${reference.id}"],
                                     pairState.partner, Modifier
@@ -713,11 +730,18 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                                 ChatMessageMetadata(item, bubbleColor, LocalContentColor.current)
                             }
                             else ChatAttachmentBubble(pairing, item, compact = true, interactive = selection.isEmpty(),
-                                gallery = shown.filter { it.attachment?.isVisualMedia == true }, onSelect = { toggleSelection(item) }, mediaFooter = if (visual) {
-                                { ChatMessageMetadata(item, Color(0xff17171a), Color.White) }
-                            } else null)
-                            if (item.attachment != null && !item.attachment.voice &&
-                                item.body.isNotBlank() && item.body != item.attachment.name) {
+                                gallery = shown.filter { it.attachment?.isVisualMedia == true }, onSelect = { toggleSelection(item) },
+                                onVoicePlayingChanged = { voicePlaying = it },
+                                visualCaption = if (caption) {
+                                    {
+                                        ChatMediaCaption(item, Modifier.fillMaxWidth(), interactive = selection.isEmpty(),
+                                            collapse = !search, onSelect = { toggleSelection(item) }, onExpansion = { anchored = false })
+                                    }
+                                } else null,
+                                mediaFooter = if (visual && !caption) {
+                                    { ChatMessageMetadata(item, Color(0xff17171a), Color.White) }
+                                } else null)
+                            if (!caption && item.hasMediaCaption) {
                                 ChatLongMessage(item.body, MaterialTheme.typography.bodyMedium, colors.primary, bubbleColor,
                                     Modifier.padding(horizontal = if (visual) 9.dp else 0.dp, vertical = 4.dp),
                                     interactive = selection.isEmpty(), collapse = !search, onSelect = { toggleSelection(item) },
@@ -764,13 +788,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp),
             verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             if (voiceStage == VoiceStage.Idle || voiceStage == VoiceStage.Held) {
-                val colors = MaterialTheme.colorScheme
-                IconButton(::openAttachments,
-                    Modifier.size(44.dp).background(colors.surfaceVariant, CircleShape)
-                        .border(1.dp, colors.onSurface.copy(alpha = .17f), CircleShape),
-                    enabled = voiceStage == VoiceStage.Idle && !sending && editing == null) {
-                    Icon(Icons.Outlined.Add, "Attach files", Modifier.size(20.dp))
-                }
+                ChatComposerAttach(::openAttachments, enabled = voiceStage == VoiceStage.Idle && !sending && editing == null)
             }
             Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                 // Keep the focused field composed so recording gestures do not move the keyboard.
@@ -804,7 +822,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                     catch (_: Exception) { error = "Couldn’t save the message. Try again." }
                     finally { sending = false }
                 }
-            }, Modifier.size(44.dp), enabled = !sending) {
+            }, Modifier.size(44.dp), enabled = !sending, colors = chatComposerActionColors()) {
                 Icon(Icons.AutoMirrored.Outlined.Send, "Send message", Modifier.size(17.dp))
             } else ChatVoiceControls(voiceStage, allowRecording && !sending && editing == null,
                 press = { beginVoice(VoiceStage.Held) },
@@ -1005,11 +1023,11 @@ private fun ChatReplyPreview(
 @Composable
 internal fun ChatMessageField(value: String, change: (String) -> Unit, openCamera: () -> Unit, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
+    val tones = premiumChatColors()
     val fieldStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, letterSpacing = 0.sp)
-    Surface(modifier, shape = RoundedCornerShape(22.dp), color = colors.surfaceVariant,
-        border = BorderStroke(1.dp, colors.onSurface.copy(alpha = .17f))) {
-        Row(Modifier.heightIn(min = 44.dp).background(Brush.verticalGradient(
-            listOf(Color.White.copy(alpha = .075f), Color.Transparent))).padding(start = 11.dp),
+    Surface(modifier, shape = RoundedCornerShape(22.dp), color = tones.composerSurface,
+        border = BorderStroke(1.dp, tones.outline)) {
+        Row(Modifier.heightIn(min = 44.dp).padding(start = 13.dp),
             verticalAlignment = Alignment.CenterVertically) {
             BasicTextField(value, change, Modifier.weight(1f).padding(vertical = 6.dp)
                 .semantics { contentDescription = "Message" },
@@ -1018,20 +1036,57 @@ internal fun ChatMessageField(value: String, change: (String) -> Unit, openCamer
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                 decorationBox = { input ->
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-                        if (value.isEmpty()) Text("Message", color = colors.onSurfaceVariant,
+                        if (value.isEmpty()) Text("Message", color = tones.metadata,
                             style = fieldStyle)
                         input()
                     }
                 })
             IconButton(openCamera, Modifier.size(44.dp)) {
-                Icon(painterResource(R.drawable.ic_chat_photo), "Camera", Modifier.size(21.dp))
+                Icon(painterResource(R.drawable.ic_chat_photo), "Camera", Modifier.size(20.dp), tones.controlTint)
             }
         }
     }
 }
 
 @Composable
-private fun ChatMessageMetadata(item: PairedMessage, background: Color, foreground: Color) {
+internal fun chatComposerActionColors(): IconButtonColors {
+    val tones = premiumChatColors()
+    return IconButtonDefaults.filledIconButtonColors(containerColor = tones.composerAction, contentColor = tones.composerActionTint)
+}
+
+@Composable
+internal fun ChatComposerAttach(open: () -> Unit, enabled: Boolean) {
+    val tones = premiumChatColors()
+    IconButton(open, Modifier.size(44.dp).clip(CircleShape).background(tones.composerSurface)
+        .border(1.dp, tones.outline, CircleShape), enabled = enabled,
+        colors = IconButtonDefaults.iconButtonColors(contentColor = tones.controlTint)) {
+        Icon(Icons.Outlined.Add, "Attach files", Modifier.size(20.dp))
+    }
+}
+
+private val PairedMessage.hasMediaCaption: Boolean
+    get() = attachment?.let { !it.voice && body.isNotBlank() && body != it.name } == true
+
+@Composable
+internal fun ChatMediaCaption(item: PairedMessage, modifier: Modifier = Modifier, interactive: Boolean = true,
+    collapse: Boolean = true, onSelect: () -> Unit = {}, onExpansion: () -> Unit = {}, metadata: PairedMessage = item) {
+    val tones = premiumChatColors(item.outgoing)
+    Column(modifier.background(tones.captionSurface)) {
+        HorizontalDivider(color = tones.outline)
+        Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            CompositionLocalProvider(LocalContentColor provides tones.text) {
+                ChatLongMessage(item.body, MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 19.sp),
+                    tones.receipt, tones.captionSurface, Modifier.weight(1f),
+                    interactive = interactive, collapse = collapse, onSelect = onSelect, onExpansion = onExpansion)
+            }
+            ChatMessageMetadata(metadata, tones.captionSurface, tones.metadata, tones.receipt)
+        }
+    }
+}
+
+@Composable
+private fun ChatMessageMetadata(item: PairedMessage, background: Color, foreground: Color, readTint: Color = chatReadColor(background)) {
     Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
         val style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp, lineHeight = 12.sp, letterSpacing = 0.sp)
         val color = foreground.copy(alpha = .84f)
@@ -1040,28 +1095,27 @@ private fun ChatMessageMetadata(item: PairedMessage, background: Color, foregrou
         if (item.outgoing) {
             if (item.played && item.attachment?.voice == true) {
                 Text("Played", style = style, color = chatReadColor(background))
-            } else ChatReceipt(item.status, background, foreground)
+            } else ChatReceipt(item.status, background, foreground, readTint)
         }
     }
 }
 
 @Composable
 internal fun VoiceNoteMetadata(message: PairedMessage, interactive: Boolean, retry: () -> Unit) {
-    val foreground = LocalContentColor.current
-    val background = if (message.outgoing) Color(LocalPairedTheme.current.bubble) else MaterialTheme.colorScheme.surfaceVariant
-    Row(Modifier.fillMaxWidth().height(20.dp), horizontalArrangement = Arrangement.End,
+    val tones = premiumChatColors(message.outgoing)
+    Row(Modifier.fillMaxWidth().heightIn(min = 17.dp).padding(end = 3.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
         verticalAlignment = Alignment.CenterVertically) {
-        Text(pairedChatTime(message.time), Modifier.padding(end = 4.dp),
-            color = foreground.copy(alpha = .66f), style = MaterialTheme.typography.labelSmall)
+        Text(pairedChatTime(message.time), color = tones.metadata, style = MaterialTheme.typography.labelSmall)
         if (message.outgoing) {
             val failed = message.status in setOf(-1, -3)
             val action = if (failed) Modifier.clickable(enabled = interactive, onClickLabel = "Retry voice note", onClick = retry)
                 else Modifier
-            Box(Modifier.width(22.dp).fillMaxHeight().then(action),
+            Box(Modifier.then(if (failed) Modifier.sizeIn(minWidth = 44.dp, minHeight = 44.dp) else Modifier).then(action),
                 contentAlignment = Alignment.Center) {
-                if (message.played && message.status > 0) Icon(painterResource(R.drawable.ic_mic),
-                    "Played", Modifier.size(12.dp), chatReadColor(background))
-                else ChatReceipt(message.status, background, foreground)
+                if (message.played && message.status > 0) {
+                    Icon(painterResource(R.drawable.ic_chat_ticks), "Played", Modifier.size(16.dp), tones.receipt)
+                } else ChatReceipt(message.status, tones.voiceSurface, tones.metadata, tones.receipt)
             }
         }
     }
@@ -1071,7 +1125,7 @@ private fun chatReadColor(background: Color): Color =
     if (background.luminance() > .43f) Color(0xff004b9b) else Color(0xff67bcff)
 
 @Composable
-private fun ChatReceipt(status: Int, background: Color, foreground: Color) {
+private fun ChatReceipt(status: Int, background: Color, foreground: Color, readTint: Color = chatReadColor(background)) {
     val (icon, label) = when (status) {
         -3 -> R.drawable.ic_chat_retry to "Cancelled, tap to retry"
         -2 -> R.drawable.ic_chat_clock to "Preparing"
@@ -1082,7 +1136,7 @@ private fun ChatReceipt(status: Int, background: Color, foreground: Color) {
         3 -> R.drawable.ic_chat_ticks to "Read"
         else -> R.drawable.ic_chat_saved to "Restored from backup"
     }
-    val tint = if (status == 3) chatReadColor(background) else foreground.copy(alpha = .78f)
+    val tint = if (status == 3) readTint else foreground
     Icon(painterResource(icon), label, Modifier.size(if (status in 2..3) 16.dp else 12.dp), tint)
 }
 
@@ -1152,7 +1206,9 @@ private fun ChatAlbum(pairing: TogetherPairing, items: List<PairedMessage>, outg
     var current by remember { mutableIntStateOf(-1) }
     val expectedCount = maxOf(items.size, items.maxOfOrNull { it.attachment?.albumCount ?: 0 } ?: 0)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start) {
-        Column(Modifier.width(220.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceVariant)
+        val tones = premiumChatColors(outgoing)
+        val shape = RoundedCornerShape(14.dp)
+        Column(Modifier.width(220.dp).clip(shape).background(tones.captionSurface).border(1.dp, tones.outline, shape)
             .combinedClickable(onClick = {
                 if (selection.isEmpty()) current = 0 else select(items.first())
             }, onLongClick = { select(items.first()) })) {
@@ -1190,10 +1246,11 @@ private fun ChatAlbum(pairing: TogetherPairing, items: List<PairedMessage>, outg
             }
             ChatThumbnailTransferFooter(pairing, items, selection.isEmpty(),
                 Modifier.fillMaxWidth().padding(5.dp)) {
-                ChatMessageMetadata(items.last(), Color(0xff17171a), Color.White)
+                if (!items.first().hasMediaCaption) ChatMessageMetadata(items.last(), tones.captionSurface, tones.metadata, tones.receipt)
             }
             val first = items.first()
-            if (first.body != first.attachment?.name) Text(first.body, Modifier.padding(8.dp))
+            if (first.hasMediaCaption) ChatMediaCaption(first, Modifier.fillMaxWidth(),
+                interactive = selection.isEmpty(), onSelect = { select(first) }, metadata = items.last())
         }
     }
     if (current >= 0) {

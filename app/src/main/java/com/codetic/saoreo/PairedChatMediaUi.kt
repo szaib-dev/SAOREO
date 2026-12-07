@@ -13,7 +13,6 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -235,20 +234,29 @@ internal fun chatMediaDuration(milliseconds: Long): String =
 
 @Composable
 internal fun ChatWaveform(levels: List<Int>, color: Color, modifier: Modifier = Modifier,
-    fraction: Float = 1f, compact: Boolean = true, playedColor: Color = color, unplayedAlpha: Float = .38f) {
+    fraction: Float = 1f, compact: Boolean = true, playedColor: Color = color, unplayedAlpha: Float = .38f,
+    playbackMarker: Color? = null, maxBars: Int = Int.MAX_VALUE) {
     Canvas(modifier.height(if (compact) 17.dp else 24.dp)) {
         if (levels.isEmpty()) {
             drawLine(color.copy(alpha = color.alpha * unplayedAlpha), Offset(0f, center.y), Offset(size.width, center.y), 1.dp.toPx())
             drawLine(playedColor, Offset(0f, center.y), Offset(size.width * fraction, center.y), 1.dp.toPx())
         } else {
-            val interval = size.width / levels.size
-            levels.forEachIndexed { index, value ->
+            val count = levels.size.coerceAtMost(maxBars)
+            val interval = size.width / count
+            repeat(count) { index ->
+                val start = index * levels.size / count
+                val end = (index + 1) * levels.size / count
+                val value = levels.subList(start, end).max()
                 val x = interval * (index + .5f)
                 val amplitude = size.height * (.045f + value * .004f)
                 val tint = if (x <= size.width * fraction) playedColor else color.copy(alpha = color.alpha * unplayedAlpha)
                 drawLine(tint, Offset(x, center.y - amplitude), Offset(x, center.y + amplitude),
                     strokeWidth = (if (compact) 1.25.dp else 2.dp).toPx(), cap = StrokeCap.Round)
             }
+        }
+        if (playbackMarker != null && fraction > 0f) {
+            val radius = 2.75.dp.toPx()
+            drawCircle(playbackMarker, radius, Offset((size.width * fraction).coerceIn(radius, size.width.coerceAtLeast(radius * 2) - radius), center.y))
         }
     }
 }
@@ -257,6 +265,8 @@ internal fun ChatWaveform(levels: List<Int>, color: Color, modifier: Modifier = 
 @Composable
 internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessage, compact: Boolean = false,
     interactive: Boolean = true, gallery: List<PairedMessage> = emptyList(), onSelect: () -> Unit = {},
+    onVoicePlayingChanged: (Boolean) -> Unit = {},
+    visualCaption: (@Composable () -> Unit)? = null,
     mediaFooter: (@Composable () -> Unit)? = null) {
     val item = message.attachment ?: return
     val context = LocalContext.current
@@ -375,30 +385,32 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
             .coerceIn(.58f, 1.85f)
         val height = (218f / ratio).coerceIn(112f, 248f)
         val width = (height * ratio).coerceIn(if (message.outgoing) 200f else 112f, 218f)
-        Box(Modifier.width(width.dp).height(height.dp).background(Color(0xff191b1e))
-            .combinedClickable(enabled = interactive, role = Role.Button, onClickLabel = if (video) "Open video" else "Open image",
-                onClick = ::openMedia, onLongClick = onSelect), contentAlignment = Alignment.Center) {
-            ChatTilePreview(pairing, message, Modifier.fillMaxSize(), local)
-            if (video || localImage == null && preview == null) {
-                Box(Modifier.size(40.dp).background(Color.Black.copy(alpha = .62f), CircleShape),
-                    contentAlignment = Alignment.Center) {
-                    Icon(painterResource(if (video) R.drawable.ic_media_play else R.drawable.ic_profile_image),
-                        if (video) "Play video" else "Open image", Modifier.size(19.dp), Color.White)
+        Column(Modifier.width(width.dp)) {
+            Box(Modifier.fillMaxWidth().height(height.dp).background(Color(0xff191b1e))
+                .combinedClickable(enabled = interactive, role = Role.Button, onClickLabel = if (video) "Open video" else "Open image",
+                    onClick = ::openMedia, onLongClick = onSelect), contentAlignment = Alignment.Center) {
+                ChatTilePreview(pairing, message, Modifier.fillMaxSize(), local)
+                if (video || localImage == null && preview == null) {
+                    Box(Modifier.size(40.dp).background(Color.Black.copy(alpha = .62f), CircleShape),
+                        contentAlignment = Alignment.Center) {
+                        Icon(painterResource(if (video) R.drawable.ic_media_play else R.drawable.ic_profile_image),
+                            if (video) "Play video" else "Open image", Modifier.size(19.dp), Color.White)
+                    }
                 }
+                if (video && item.duration > 0) VideoDurationChip(item.duration, Modifier.align(Alignment.TopEnd).padding(6.dp))
+                ChatThumbnailTransferFooter(pairing, listOf(message), interactive,
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(5.dp), metadata = mediaFooter)
             }
-            if (video && item.duration > 0) VideoDurationChip(item.duration, Modifier.align(Alignment.TopEnd).padding(6.dp))
-            ChatThumbnailTransferFooter(pairing, listOf(message), interactive,
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(5.dp), metadata = mediaFooter)
+            visualCaption?.invoke()
         }
         if (viewing) ChatMediaViewer(pairing, message, onLoaded = { local = pairing.cachedAttachment(message) },
             album = gallery, initialIndex = gallery.indexOfFirst { it.id == message.id && it.outgoing == message.outgoing }.coerceAtLeast(0)) { viewing = false }
         return
     }
     if (item.voice) {
-        val foreground = LocalContentColor.current
-        val selectedAccent = Color(LocalPairedTheme.current.accent)
-        val playedAccent = if (foreground.luminance() > .43f && selectedAccent.luminance() > .3f)
-            selectedAccent else foreground
+        val reportPlaying by rememberUpdatedState(onVoicePlayingChanged)
+        LaunchedEffect(playing) { reportPlaying(playing) }
+        DisposableEffect(item.id) { onDispose { reportPlaying(false) } }
         val displayedPosition = scrubPosition ?: position
         val fraction = (displayedPosition / item.duration.coerceAtLeast(1)).coerceIn(0f, 1f)
         LaunchedEffect(error) {
@@ -427,61 +439,44 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
         val ready = prepared && !failed
         val actual = voiceDownloadFraction(progress[item.id]?.bytes, item.size)
         val displayedProgress by androidx.compose.animation.core.animateFloatAsState(actual ?: 0f, label = "Voice transfer")
-        Column(Modifier.width(if (compact) 214.dp else 228.dp)) {
-            Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = {
-                    if (failed) {
-                        when {
-                            invalidAudio -> { invalidAudio = false; prepareAttempt++ }
-                            message.outgoing -> pairing.retryMessage(message.id)
-                            else -> pairing.downloadAttachment(message, retry = true)
-                        }
-                    } else if (ready) {
-                        runCatching {
-                            val activePlayer = checkNotNull(player)
-                            if (playing) { activePlayer.pause(); playing = false }
-                            else {
-                                if (position >= item.duration) {
-                                    seeking = true
-                                    activePlayer.seekTo(0)
-                                }
-                                activePlayer.start()
-                                playing = true
-                            }
-                        }.onFailure { invalidAudio = true; playing = false }
-                    }
-                }, modifier = Modifier.size(40.dp),
-                    enabled = interactive && (ready || failed && message.remoteTransferState !in setOf("cancelled", "failed"))) {
+        VoiceNoteControls(
+            message, playing, fraction, ready, failed, displayedProgress.takeIf { actual != null },
+            interactive, compact, seekEnabled = prepared && !opening,
+            onToggle = {
+                if (failed) {
                     when {
-                        failed -> Icon(painterResource(R.drawable.ic_chat_retry), "Retry voice note", Modifier.size(20.dp), tint = foreground)
-                        ready -> Icon(painterResource(if (playing) R.drawable.ic_media_pause else R.drawable.ic_media_play),
-                            if (playing) "Pause voice note" else "Play voice note", Modifier.size(21.dp), tint = foreground)
-                        actual != null -> CircularProgressIndicator(progress = { displayedProgress }, modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.dp, color = playedAccent)
-                        else -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = playedAccent)
+                        invalidAudio -> { invalidAudio = false; prepareAttempt++ }
+                        message.outgoing -> pairing.retryMessage(message.id)
+                        else -> pairing.downloadAttachment(message, retry = true)
                     }
-                }
-                Slider(fraction, { scrubPosition = it * item.duration },
-                    Modifier.weight(1f).height(32.dp).semantics { contentDescription = "Voice note playback position" },
-                    enabled = interactive && prepared && !opening && item.duration > 0,
-                    onValueChangeFinished = {
-                        val target = scrubPosition
-                        scrubPosition = null
-                        if (target != null) {
-                            position = target
-                            seeking = true
-                            runCatching { player?.seekTo(target.toLong(), MediaPlayer.SEEK_CLOSEST) }
-                                .onFailure { seeking = false }
+                } else if (ready) {
+                    runCatching {
+                        val activePlayer = checkNotNull(player)
+                        if (playing) { activePlayer.pause(); playing = false }
+                        else {
+                            if (position >= item.duration) {
+                                seeking = true
+                                activePlayer.seekTo(0)
+                            }
+                            activePlayer.start()
+                            playing = true
                         }
-                    }, thumb = { Box(Modifier.size(0.dp)) }, track = {
-                        ChatWaveform(item.waveform, foreground, Modifier.fillMaxWidth(), fraction,
-                            playedColor = playedAccent, unplayedAlpha = if (ready) .67f else .43f)
-                    })
-                Text(chatMediaDuration(item.duration), Modifier.padding(start = 8.dp, end = 4.dp),
-                    style = MaterialTheme.typography.bodyMedium)
-            }
-            VoiceNoteMetadata(message, interactive) { pairing.retryMessage(message.id) }
-        }
+                    }.onFailure { invalidAudio = true; playing = false }
+                }
+            },
+            onScrub = { scrubPosition = it * item.duration },
+            onSeekFinished = {
+                val target = scrubPosition
+                scrubPosition = null
+                if (target != null) {
+                    position = target
+                    seeking = true
+                    runCatching { player?.seekTo(target.toLong(), MediaPlayer.SEEK_CLOSEST) }
+                        .onFailure { seeking = false }
+                }
+            },
+            retryMessage = { pairing.retryMessage(message.id) },
+        )
         return
     }
     Column {
@@ -493,6 +488,74 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
     }
     ChatThumbnailTransferFooter(pairing, listOf(message), interactive, Modifier.widthIn(max = 180.dp))
     error?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun VoiceNoteControls(
+    message: PairedMessage,
+    playing: Boolean,
+    fraction: Float,
+    ready: Boolean,
+    failed: Boolean,
+    transfer: Float?,
+    interactive: Boolean,
+    compact: Boolean,
+    seekEnabled: Boolean,
+    onToggle: () -> Unit,
+    onScrub: (Float) -> Unit,
+    onSeekFinished: () -> Unit,
+    retryMessage: () -> Unit,
+) {
+    val item = message.attachment ?: return
+    val tones = premiumChatColors(message.outgoing)
+    val emphasized = playing || ready && fraction > 0f
+    Column(Modifier.width(if (compact) 214.dp else 228.dp).padding(bottom = 2.dp)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            IconButton(onToggle, modifier = Modifier.size(44.dp), enabled = interactive &&
+                (ready || failed && message.remoteTransferState !in setOf("cancelled", "failed"))) {
+                Surface(Modifier.size(34.dp), shape = CircleShape, contentColor = tones.controlTint,
+                    color = if (emphasized) tones.controlActive else tones.control,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, tones.outline)) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (emphasized && fraction > 0f) Canvas(Modifier.matchParentSize()) {
+                            val stroke = 1.5.dp.toPx()
+                            drawArc(tones.waveformActive, -90f, 360f * fraction, false,
+                                topLeft = Offset(stroke / 2, stroke / 2),
+                                size = androidx.compose.ui.geometry.Size(size.width - stroke, size.height - stroke),
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(stroke, cap = StrokeCap.Round))
+                        }
+                        when {
+                            failed -> Icon(painterResource(R.drawable.ic_chat_retry), "Retry voice note", Modifier.size(16.dp))
+                            ready -> Icon(painterResource(if (playing) R.drawable.ic_media_pause else R.drawable.ic_media_play),
+                                if (playing) "Pause voice note" else "Play voice note", Modifier.size(17.dp))
+                            transfer != null -> CircularProgressIndicator(progress = { transfer }, modifier = Modifier.size(17.dp),
+                                strokeWidth = 1.5.dp, color = tones.waveformActive)
+                            else -> CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 1.5.dp, color = tones.waveformActive)
+                        }
+                    }
+                }
+            }
+            Slider(fraction, onScrub, Modifier.weight(1f).height(36.dp)
+                .semantics { contentDescription = "Voice note playback position" },
+                enabled = interactive && seekEnabled && item.duration > 0,
+                onValueChangeFinished = onSeekFinished,
+                thumb = { Box(Modifier.size(0.dp)) },
+                track = {
+                    ChatWaveform(item.waveform, tones.waveform, Modifier.fillMaxWidth(), fraction,
+                        playedColor = tones.waveformActive, unplayedAlpha = 1f,
+                        playbackMarker = tones.text.takeIf { emphasized }, maxBars = 34)
+                })
+            Surface(shape = RoundedCornerShape(8.dp), color = tones.chip, contentColor = tones.metadata,
+                border = androidx.compose.foundation.BorderStroke(1.dp, tones.outline)) {
+                Text(chatMediaDuration(item.duration), Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace, maxLines = 1)
+            }
+        }
+        VoiceNoteMetadata(message, interactive, retryMessage)
+    }
 }
 
 @Composable
