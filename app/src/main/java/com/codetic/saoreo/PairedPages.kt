@@ -77,8 +77,10 @@ internal fun PairedPageHeader(title: String, back: () -> Unit) {
     }
 }
 
+internal val TogetherMissedRed = Color(0xffec737b)
+
 @Composable
-internal fun PartnerAvatar(partner: String, size: Int, online: Boolean = false, picture: File? = null, revision: Int = 0, themeAccent: Color? = null) {
+internal fun PartnerAvatar(partner: String, size: Int, picture: File? = null, revision: Int = 0, themeAccent: Color? = null) {
     val colors = MaterialTheme.colorScheme
     val accent = themeAccent ?: colors.primary
     Box(Modifier.size(size.dp), contentAlignment = Alignment.Center) {
@@ -92,8 +94,6 @@ internal fun PartnerAvatar(partner: String, size: Int, online: Boolean = false, 
                     else MaterialTheme.typography.titleMedium)
             }
         }
-        if (online) Surface(Modifier.align(Alignment.BottomEnd).size(if (size > 60) 17.dp else 11.dp),
-            shape = CircleShape, color = Color(0xffb4e653)) {}
     }
 }
 
@@ -149,7 +149,7 @@ internal fun PartnerInfoPage(pairing: TogetherPairing, state: PairState, back: (
         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
             .padding(bottom = 14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Spacer(Modifier.height(6.dp))
-            PartnerAvatar(partner, 88, online, photo, revision)
+            PartnerAvatar(partner, 88, photo, revision)
             Spacer(Modifier.height(7.dp))
             Text(partner, style = MaterialTheme.typography.titleLarge.copy(letterSpacing = 0.sp),
                 maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
@@ -374,8 +374,8 @@ internal fun historyCallStatus(call: PairedCallEntry): String {
 private fun CallHistoryRow(name: String, call: PairedCallEntry, photo: File?, revision: Int, canCall: Boolean, callback: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val successful = successfulHistoryCall(call.outcome)
-    val indicator = if (successful) colors.onSurfaceVariant else colors.error
-    val directionTint = if (!successful) colors.error else if (LocalPairedDark.current) Color(0xff91d3a6) else Color(0xff286e43)
+    val indicator = if (successful) colors.onSurfaceVariant else if (call.outcome == "missed") TogetherMissedRed else colors.error
+    val directionTint = if (call.outcome == "missed") TogetherMissedRed else if (!successful) colors.error else if (LocalPairedDark.current) Color(0xff91d3a6) else Color(0xff286e43)
     val time = remember(call.time) { pairedChatTime(call.time) }
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(17.dp),
         color = colors.onSurface.copy(alpha = .035f).compositeOver(colors.background), contentColor = colors.onSurface,

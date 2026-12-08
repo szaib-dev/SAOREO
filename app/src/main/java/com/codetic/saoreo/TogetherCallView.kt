@@ -191,15 +191,16 @@ internal fun TogetherCallView(
                 Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().zIndex(3f)
                     .background(Brush.verticalGradient(listOf(Color.Transparent, chrome.copy(alpha = .90f))))
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(safeSides))
-                    .padding(top = 12.dp, bottom = if (chatOpen) 8.dp else 16.dp),
+                    .padding(top = 12.dp, bottom = if (chatOpen) 8.dp else 30.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     PartnerActivityPill(calling)
                     Row(Modifier.widthIn(max = 440.dp).fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                        CallAction(if (calling.mic) R.drawable.ic_mic else R.drawable.ic_mic_off,
-                            if (calling.mic) "Mute microphone" else "Unmute microphone",
-                            { call.microphone(!calling.mic) }, enabled = calling.active, selected = calling.active && !calling.mic, overVideo = cameraVisible)
+                        CallAction(if (calling.remoteMuted) R.drawable.ic_call_partner_voice_off else R.drawable.ic_call_partner_voice,
+                            if (calling.remoteMuted) "Unmute partner" else "Mute partner",
+                            { call.muteRemote(!calling.remoteMuted) }, enabled = calling.active,
+                            selected = calling.active && calling.remoteMuted, overVideo = cameraVisible)
                         if (standaloneKind != PairKind.AUDIO) CallAction(
                             if (calling.camera) R.drawable.ic_camera else R.drawable.ic_camera_off,
                             if (calling.camera) "Turn camera off" else "Turn camera on", toggleCamera, enabled = calling.active, overVideo = cameraVisible)
@@ -251,7 +252,7 @@ internal fun TogetherCallView(
                     openStream = { panel = null; openStream() },
                     shareScreen = { panel = null; toggleScreenShare() },
                     toggleTorch = { call.torch(!calling.torch) },
-                    toggleRemote = { call.muteRemote(!calling.remoteMuted) },
+                    toggleMicrophone = { call.microphone(!calling.mic) },
                     modifier = panelModifier,
                     audioOnly = standaloneKind == PairKind.AUDIO && !calling.videoUpgraded && !calling.sharing && !calling.remoteSharing,
                 )
@@ -276,7 +277,7 @@ private fun CallHeader(kind: PairKind?, calling: TogetherCallState, connectionNo
     }
     val connected = calling.connection == "Connected"
     val status = connectionNotice ?: when {
-        kind != null && !calling.active -> "Connecting…"
+        kind != null && !calling.active -> CALL_ESTABLISHING
         connected && connectedAt > 0 -> "Connected · " + String.format(Locale.getDefault(), "%02d:%02d", seconds / 60, seconds % 60)
         else -> calling.connection
     }

@@ -37,6 +37,7 @@ internal class TogetherPlayback(
     var duration by mutableLongStateOf(0)
     var ready by mutableStateOf(false)
     var buffering by mutableStateOf(false)
+    var startedPlayback by mutableStateOf(false)
     var ended by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var live by mutableStateOf(false)
@@ -50,6 +51,10 @@ internal class TogetherPlayback(
     var lastApplied: Boolean? = null
     var lastStatus: Pair<Boolean, Boolean>? = null
     private var lastCorrection = 0L
+    private var previousTimeline: SharedTimeline? = null
+    private var seekRevision: Long? = null
+    private var seekPending = false
+    private var reportedTransport = -1
 
     fun remote(block: () -> Unit) = block()
 
@@ -61,11 +66,22 @@ internal class TogetherPlayback(
         val changed = lastApplied != room.timeline.playing
         val serverNow = serverClock()
         val target = room.timeline.target(serverNow)
+        val prior = previousTimeline
+        if (room.seekRevision != null) {
+            if (seekRevision != null && seekRevision != room.seekRevision) seekPending = true
+        } else if (prior != null && prior != room.timeline &&
+            room.timeline.needsSeek(prior.target(room.timeline.serverTime), room.timeline.serverTime, 80)) {
+            // Protocol 3 relays publish only the clock anchor. A position jump is a seek.
+            seekPending = true
+        }
+        seekRevision = room.seekRevision
+        previousTimeline = room.timeline
         val restart = ended && room.timeline.position == 0L && target < duration
         val drift = (force || now - lastCorrection >= 3500) &&
             room.timeline.needsSeek(position, serverNow, if (room.timeline.playing) 2200 else 650)
-        if (!live && !buffering && (restart || drift)) {
+        if (!live && (seekPending || !buffering && (restart || drift)) && seek != null) {
             seek?.invoke(if (duration > 0) target.coerceAtMost(duration) else target)
+            seekPending = false
             lastCorrection = now
         }
         if (changed || force || retryTogetherPlay(room.timeline.playing, actualPlaying, buffering, now - lastPlayCommand)) {
@@ -75,13 +91,19 @@ internal class TogetherPlayback(
         lastApplied = room.timeline.playing
     }
     fun report() {
-        val status = togetherPlayerStatus(ready, buffering, youtube, roomState().wanted)
-        if (!roomState().connected) lastStatus = null
-        else if (status != lastStatus && sendStatus(status.first, status.second)) lastStatus = status
+        val room = roomState()
+        val status = togetherPlayerStatus(ready, buffering, youtube, room.wanted)
+        if (!room.connected) lastStatus = null
+        else if ((status != lastStatus || reportedTransport != room.transportEpoch) && sendStatus(status.first, status.second)) {
+            lastStatus = status
+            reportedTransport = room.transportEpoch
+        }
     }
     fun reset() {
         actualPlaying = false; live = false; lastPlayCommand = 0; lastCorrection = 0
         ready = false; buffering = false; ended = false; error = null
+        startedPlayback = false
+        seekPending = false; seekRevision = null; previousTimeline = null
         position = 0; duration = 0; lastApplied = null; lastStatus = null
     }
 }
@@ -116,9 +138,12 @@ internal fun TogetherVideo(context: Context, room: TogetherState, session: Toget
                         if (!active) { return }
                         var started = false
                         playback.seek = {
-                            if (started) {
-                                if (it < playback.duration - 150) playback.ended = false
-                                player.seekTo(it / 1000f)
+                            if (it < playback.duration - 150) playback.ended = false
+                            if (started) player.seekTo(it / 1000f)
+                            else if (kotlin.math.abs(it - cuePosition) > 75) {
+                                cuePosition = it
+                                cued = false
+                                player.cueVideo(media.source, it / 1000f)
                             }
                         }
                         playback.play = { shouldPlay ->
@@ -155,6 +180,7 @@ internal fun TogetherVideo(context: Context, room: TogetherState, session: Toget
                             PlayerConstants.PlayerState.BUFFERING -> playback.buffering = true
                             PlayerConstants.PlayerState.PLAYING -> {
                                 playback.actualPlaying = true
+                                playback.startedPlayback = true
                                 playback.ended = false
                                 playback.ready = true
                                 playback.buffering = false
@@ -183,7 +209,7 @@ internal fun TogetherVideo(context: Context, room: TogetherState, session: Toget
                         if (!active) { return }
                         playback.ready = false; playback.error = "YouTube could not play this video ($error). It may restrict embedding or require access in YouTube."; playback.report()
                     }
-                }, IFramePlayerOptions.Builder(context).controls(0).fullscreen(0).build())
+                }, IFramePlayerOptions.Builder(context).controls(0).fullscreen(0).ccLoadPolicy(0).build())
                 onDispose { active = false; lifecycle.lifecycle.removeObserver(view); view.release() }
             }
             AndroidView(factory = { view.apply {
@@ -232,12 +258,13 @@ internal fun TogetherVideo(context: Context, room: TogetherState, session: Toget
                             playback.actualPlaying = isPlaying
                             if (isPlaying) playback.ended = false
                         }
+                        override fun onRenderedFirstFrame() { playback.startedPlayback = true }
                         override fun onPlaybackStateChanged(state: Int) {
                             val ended = state == Player.STATE_ENDED
                             if (ended) playback.ended = true
                             playback.ready = state == Player.STATE_READY || ended || state == Player.STATE_BUFFERING && playback.ready
                             playback.buffering = state == Player.STATE_BUFFERING
-                            playback.live = player.isCurrentMediaItemLive
+                            playback.live = media.live || player.isCurrentMediaItemLive
                             if (!playback.buffering) playback.report()
                             if (ended) session.mediaFinished(media.id)
                         }
@@ -270,7 +297,7 @@ internal fun TogetherVideo(context: Context, room: TogetherState, session: Toget
             } else Surface(modifier) { Text("Ask the source phone to select and share this video again.", Modifier.padding(24.dp)) }
         }
     }
-    LaunchedEffect(room.connected, playback.ready, media.id, playback.reload) {
+    LaunchedEffect(room.connected, room.transportEpoch, playback.ready, media.id, playback.reload) {
         playback.report()
     }
     LaunchedEffect(room.revision, room.connected, playback.ready, playback.reload) {

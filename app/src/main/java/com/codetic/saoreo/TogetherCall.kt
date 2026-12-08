@@ -22,6 +22,9 @@ import org.webrtc.audio.JavaAudioDeviceModule
 internal data class VideoUpgrade(val id: String, val incoming: Boolean, val until: Long,
     val acceptedLocally: Boolean = false, val acknowledge: Boolean = false)
 
+internal const val CALL_ESTABLISHING = "Establishing call…"
+internal const val CALL_RECONNECTING = "Reconnecting…"
+
 internal data class TogetherCallState(val active: Boolean = false, val mic: Boolean = false, val camera: Boolean = false,
     val connection: String = "Call is off", val localVideo: VideoTrack? = null, val remoteVideo: VideoTrack? = null,
     val output: String = "Phone audio", val input: String = "System default", val sharing: Boolean = false,
@@ -130,6 +133,7 @@ internal class TogetherCall(private val context: Context, private val session: T
     private val audioWatchdog = CallAudioWatchdog()
     private var outgoingAudioObserved = false
     private var selectedOutput: Int? = null
+    private var prefersVideoSpeaker = false
     private var selectedInput: Int? = null
     private var peer: PeerConnection? = null
     private var remoteId: String? = null
@@ -536,7 +540,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         continuedIncomingPreview = camera && incomingPreview.takeForCall(session.state.value.pairedCallId)
         if (!continuedIncomingPreview) updateIncomingPreview(null)
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-        mutable.value = mutable.value.copy(active = true, mic = microphoneEnabled, connection = "Connecting…", error = null)
+        mutable.value = mutable.value.copy(active = true, mic = microphoneEnabled, connection = CALL_ESTABLISHING, error = null)
         diagnosticStart = SystemClock.elapsedRealtime()
         journal.clear()
         lastQualityEvent = ""
@@ -552,7 +556,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         remoteFirstFrame = false
         main.post(cameraWatch)
         audioTrack.setEnabled(microphoneEnabled)
-        if (speaker) selectedOutput = devices().firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }?.id
+        prefersVideoSpeaker = speaker || camera || session.state.value.pairKind == PairKind.VIDEO
         if (!monitoringNetwork) {
             checkedNetwork = connectivity.activeNetwork
             monitoringNetwork = runCatching { connectivity.registerDefaultNetworkCallback(networkCallback) }.isSuccess
@@ -850,9 +854,12 @@ internal class TogetherCall(private val context: Context, private val session: T
         val devices = devices()
         val requested = devices.firstOrNull { it.id == selectedOutput }
         if (requested == null) selectedOutput = null
-        val target = requested ?: devices.firstOrNull {
-            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-        }
+        val accessories = setOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_HEARING_AID, AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE)
+        val builtIn = if (prefersVideoSpeaker || mutable.value.videoUpgraded) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        val target = requested ?: devices.firstOrNull { it.type in accessories } ?: devices.firstOrNull { it.type == builtIn }
         if (target == null) audioManager.clearCommunicationDevice()
         else if (!audioManager.setCommunicationDevice(target) && requested != null) reportError("Audio output is unavailable")
         applyInput()
@@ -948,7 +955,7 @@ internal class TogetherCall(private val context: Context, private val session: T
                 if (authentication != null || peer != null) resetAuthentication()
                 if (mutable.value.connection != "Partner ended the call") {
                     mutable.value = mutable.value.copy(connection =
-                        if (room.pairedCallId != null) "Connecting…" else "Waiting for your partner")
+                        if (room.pairedCallId != null) CALL_ESTABLISHING else "Waiting for your partner")
                 }
             }
             return
@@ -1090,7 +1097,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         audioSender = peer?.addTrack(audioTrack, listOf("saoreo-call"))
         videoSender = peer?.addTrack(screenTrack ?: videoTrack, listOf("saoreo-call"))
         configureVideoSender()
-        mutable.value = mutable.value.copy(connection = "Connecting call", error = null, retryAvailable = false)
+        mutable.value = mutable.value.copy(connection = CALL_ESTABLISHING, error = null, retryAvailable = false)
         main.post(sampleStats)
         if (activityVisible) showAudioActivity(true)
         // Also cover initial setup where signaling or ICE stalls without emitting FAILED.
@@ -1180,7 +1187,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         val starting = !recovering
         if (starting && wasConnected && !mediaConnected()) session.reportCallProgress("reconnecting")
         recovering = true
-        mutable.value = mutable.value.copy(connection = "Reconnecting…", retryAvailable = false, mediaWarning = null)
+        mutable.value = mutable.value.copy(connection = CALL_RECONNECTING, retryAvailable = false, mediaWarning = null)
         if (!main.hasCallbacks(recover) || starting || delayMs == 0L) {
             main.removeCallbacks(recover)
             main.postDelayed(recover, delayMs)
@@ -1202,7 +1209,7 @@ internal class TogetherCall(private val context: Context, private val session: T
             CallRecoveryAction.RESTART -> Unit
         }
         recovering = true
-        mutable.value = mutable.value.copy(connection = "Reconnecting…", mediaWarning = null,
+        mutable.value = mutable.value.copy(connection = CALL_RECONNECTING, mediaWarning = null,
             retryAvailable = recoveryAttempts >= CallRecoveryPolicy.lastBackoffIndex)
         val delayMs = CallRecoveryPolicy.delay(recoveryAttempts++)
         peerRestartRequested = false
@@ -1479,6 +1486,7 @@ internal class TogetherCall(private val context: Context, private val session: T
     private fun completeVideoUpgrade() {
         // The authenticated session stays open. Each device must still explicitly enable its camera.
         mutable.value = mutable.value.copy(videoUpgraded = true)
+        routeAudio()
         updateProximity()
     }
 
@@ -1550,6 +1558,7 @@ internal class TogetherCall(private val context: Context, private val session: T
     }
     private fun partnerEnded() {
         stopCall(notifyPartner = false)
+        if (session.state.value.pairedCallId != null) session.leave(notify = false)
         mutable.value = mutable.value.copy(connection = "Partner ended the call")
     }
 
@@ -1569,6 +1578,8 @@ internal class TogetherCall(private val context: Context, private val session: T
     }
 
     private fun stopCall(notifyPartner: Boolean) {
+        val wasActive = mutable.value.active
+        if (mutable.value.active) TogetherVibration.callEnded(context)
         if (mutable.value.active) record(if (notifyPartner) "LOCAL_CALL_END" else "REMOTE_OR_REVOKED_CALL_END")
         main.removeCallbacks(cameraWatch)
         main.removeCallbacks(restartCamera)
@@ -1605,6 +1616,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         mutable.value = mutable.value.copy(active = false, mic = false, camera = false, partnerMicMuted = false,
             connection = "Call is off", error = null)
         announce()
+        if (wasActive) session.endCallStream()
         TogetherActiveCallService.end(context, this)
         selectedOutput = null
         selectedInput = null
@@ -1615,7 +1627,7 @@ internal class TogetherCall(private val context: Context, private val session: T
 
     fun hangUp() {
         stop()
-        if (session.state.value.pairKind in setOf(PairKind.AUDIO, PairKind.VIDEO) && session.state.value.media == null) session.leave()
+        if (session.state.value.pairedCallId != null) session.leave()
     }
     fun reportError(error: String) { mutable.value = mutable.value.copy(error = error) }
 

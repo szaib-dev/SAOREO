@@ -176,7 +176,7 @@ internal fun IncomingCallAlert(ring: PairRing, alertActive: () -> Unit) {
     val activity = androidx.activity.compose.LocalActivity.current
     DisposableEffect(ring.id) {
         alertActive()
-        val alert = !ring.silent && togetherCallAlertsAllowed(context)
+        val alert = !ring.silent && togetherCallPopupAllowed(context)
         activity?.setShowWhenLocked(alert)
         activity?.setTurnScreenOn(alert)
         val stop = startForegroundRing(context, ring) {
@@ -192,22 +192,30 @@ internal fun IncomingCallAlert(ring: PairRing, alertActive: () -> Unit) {
 }
 
 private fun startForegroundRing(context: android.content.Context, ring: PairRing, onMuted: () -> Unit = {}): () -> Unit {
-    if (ring.silent || ring.until <= SystemClock.elapsedRealtime() || !togetherCallAlertsAllowed(context)) return {}
-    val ringtone = runCatching {
-        RingtoneManager.getRingtone(context, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
+    if (ring.silent || ring.until <= SystemClock.elapsedRealtime()) return {}
+    val vibrating = ring.kind != PairKind.WATCH && TogetherVibration.inVibrateMode(context)
+    val stopAlert: () -> Unit = if (vibrating) {
+        if (TogetherIncomingNotifications.vibratingNotificationPosted(context, ring.id)) return {}
+        TogetherVibration.incoming(context) ?: return {}
+    } else {
+        if (!togetherCallAlertsAllowed(context)) return {}
+        val ringtone = runCatching {
+            RingtoneManager.getRingtone(context, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
             ?.apply {
                 audioAttributes = android.media.AudioAttributes.Builder()
                     .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build()
                 isLooping = true
                 play()
             }
-    }.getOrNull() ?: return {}
+        }.getOrNull() ?: return {}
+        ringtone::stop
+    }
     val receiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(receiverContext: android.content.Context, intent: android.content.Intent) {
-            if (!togetherCallAlertsAllowed(receiverContext)) {
-                ringtone.stop()
-                onMuted()
-            }
+            val mayAlert = if (vibrating) TogetherVibration.allowed(receiverContext)
+                else togetherCallAlertsAllowed(receiverContext)
+            if (!mayAlert) stopAlert()
+            if (!togetherCallPopupAllowed(receiverContext)) onMuted()
         }
     }
     val changes = android.content.IntentFilter().apply {
@@ -216,12 +224,12 @@ private fun startForegroundRing(context: android.content.Context, ring: PairRing
     }
     context.registerReceiver(receiver, changes, android.content.Context.RECEIVER_NOT_EXPORTED)
     val handler = android.os.Handler(android.os.Looper.getMainLooper())
-    val timeout = Runnable { ringtone.stop(); onMuted() }
+    val timeout = Runnable { stopAlert(); onMuted() }
     handler.postDelayed(timeout, (ring.until - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
     return {
         handler.removeCallbacks(timeout)
         context.unregisterReceiver(receiver)
-        ringtone.stop()
+        stopAlert()
     }
 }
 

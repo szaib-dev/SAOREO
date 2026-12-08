@@ -88,6 +88,8 @@ class Room:
     playing: bool = False
     wait: bool = True
     call_fullscreen: bool = False
+    call_view_selected: bool = False
+    seek_revision: int = 0
     revision: int = 0
     updated: int = field(default_factory=now)
     paired_devices: tuple = ()
@@ -110,11 +112,21 @@ class Room:
         self.revision += 1
         self.updated = stamp
 
+    def end_call_stream(self):
+        self.call_fullscreen = self.call_view_selected = False
+        self.wanted = self.playing = False
+        self.media = None
+        self.queue.clear()
+        self.position = 0
+        for member in self.members.values():
+            member.ready = member.buffering = False
+
     def snapshot(self):
         stamp = now()
         return dict(type='state', room=self.id, revision=self.revision, serverTime=stamp,
                     position=self.position_at(stamp), playing=self.playing, wanted=self.wanted,
-                    wait=self.wait, callFullscreen=self.call_fullscreen, media=self.media, queue=self.queue, request=self.request,
+                    wait=self.wait, callFullscreen=self.call_fullscreen, callViewSelected=self.call_view_selected,
+                    seekRevision=self.seek_revision, media=self.media, queue=self.queue, request=self.request,
                     autoAdvanceQueue=True,
                     members=[dict(id=m.id, name=m.name, ordinal=m.ordinal, online=m.ws is not None,
                                   ready=m.ready, buffering=m.buffering, call=m.call, mic=m.mic,
@@ -423,7 +435,9 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
                 room.wanted = False
                 for participant in room.members.values():
                     participant.buffering = False
-            else: room.position = number(data.get('position'))
+            else:
+                room.position = number(data.get('position'))
+                room.seek_revision += 1
         elif op in ('media', 'queueAdd'):
             item = media_item(data.get('media', {}))
             if item['kind'] == 'relay' and (not self.relay.valid(room, item['source']) or any(p.ws is not None and p.protocol < 3 for p in room.members.values())):
@@ -436,6 +450,8 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
                 raise ValueError('Update SAOREO and select Local video to share one copy with your partner')
             if op == 'media':
                 room.media = item
+                room.call_fullscreen = False
+                room.call_view_selected = True
                 room.position = 0
                 room.wanted = False
                 for member in room.members.values(): member.ready = False; member.buffering = False
@@ -466,14 +482,18 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
             m.buffering = room.wanted and data.get('buffering') is True
         elif op == 'callView':
             enabled = data.get('enabled') is True
+            if room.call_view_selected and room.call_fullscreen == enabled:
+                return
             if enabled and not (len(room.members) == 2 and all(p.ws is not None and p.call and p.protocol >= 3 for p in room.members.values())):
                 raise ValueError('Both participants must join the call and update SAOREO before opening full call')
             room.call_fullscreen = enabled
+            room.call_view_selected = True
         elif op == 'call':
+            was_active = m.call
             m.call = data.get('active') is True
             m.mic = m.call and data.get('mic') is True
             m.camera = m.call and data.get('camera') is True
-            if not m.call: room.call_fullscreen = False
+            if was_active and not m.call: room.end_call_stream()
         elif op == 'wait':
             room.wait = data.get('enabled') is True
         elif op == 'resetPartner':
@@ -495,7 +515,8 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
                 return
             socket = m.ws
             self.relay.disconnected(m)
-            room.call_fullscreen = False
+            if m.call or any(peer.call for peer in room.members.values()):
+                room.end_call_stream()
             room.members.pop(m.id, None)
             m.ws = None
             room.wanted = False
@@ -554,7 +575,7 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
             pending = False
             if hello.get('callActive') is False and member.call:
                 member.call = member.mic = member.camera = False
-                room.call_fullscreen = False
+                room.end_call_stream()
             member.game_client = hello.get('games') == 1
             member.slow_connection = None
             room.settle()

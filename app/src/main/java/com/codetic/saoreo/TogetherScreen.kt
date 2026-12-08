@@ -24,6 +24,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -313,7 +314,7 @@ class TogetherActivity : ComponentActivity() {
         val noticeId = intent.data?.takeIf { it.scheme == "saoreo-ring" }?.schemeSpecificPart
         val ringing = noticeId != null &&
             (intent.getBooleanExtra(EXTRA_SHOW_RING, false) || intent.getStringExtra(EXTRA_PAIR_ANSWER) == noticeId) &&
-            TogetherIncomingNotifications.permitsLockScreen(this, noticeId) && togetherCallAlertsAllowed(this)
+            TogetherIncomingNotifications.permitsLockScreen(this, noticeId) && togetherCallPopupAllowed(this)
         setShowWhenLocked(ringing)
         setTurnScreenOn(ringing)
         if (ringing) android.util.Log.i("TogetherDelivery", "event=lock_screen_activity call_id=$noticeId")
@@ -382,7 +383,6 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     val calling by call.state.collectAsStateWithLifecycle()
     val gameState by session.games.state.collectAsStateWithLifecycle()
     var partnerSettings by rememberSaveable { mutableStateOf(false) }
-    var vanishExitRequest by remember { mutableIntStateOf(0) }
     var pairedPage by rememberSaveable { mutableStateOf<PairedPage?>(null) }
     var returnPage by rememberSaveable { mutableStateOf<PairedPage?>(null) }
     val chatTheme by pairing.appearance.theme.collectAsStateWithLifecycle()
@@ -447,35 +447,37 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     var showLeave by remember { mutableStateOf(false) }
     var fullMovie by rememberSaveable { mutableStateOf(false) }
     val standalone = room.pairKind == PairKind.AUDIO || room.pairKind == PairKind.VIDEO
-    var callViewOverride by rememberSaveable(room.room) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(conversationPage, activity?.floatingCall, pairedPage) {
         if (lifecycle.lifecycle.currentState == Lifecycle.State.RESUMED) {
             call.activity(if (conversationPage || activity?.floatingCall == true || pairedPage != null) "in_app" else "foreground")
         }
     }
-    val callView = if (conversationPage || activity?.floatingCall == true) false else if (standalone) callViewOverride ?: true
-        else calling.active && (callViewOverride ?: room.callFullscreen)
+    val callView = !conversationPage && activity?.floatingCall != true &&
+        (standalone || calling.active) && room.showFullCall(standalone)
     fun showStream() {
+        if (!room.connected) {
+            session.error("Reconnect to Together to switch views.")
+            return
+        }
         conversationDuringCall = false
-        // Keep local navigation authoritative even if the earlier fullscreen request is still in flight.
-        callViewOverride = false
-        if (!standalone && room.connected) session.fullCall(false)
+        session.fullCall(false)
     }
     LaunchedEffect(activity?.expandCallRequest) {
         if ((activity?.expandCallRequest ?: 0) > 0 && calling.active) {
             conversationDuringCall = false
             pairedPage = null
             showGames = false
-            callViewOverride = true
+            if (room.media != null || room.callViewSelected) session.fullCall(true)
         }
     }
     val fullscreen = fullMovie && !callView && room.media != null
     var expandedCamera by remember(fullscreen, callView) { mutableStateOf<String?>(null) }
-    var movieControls by remember(fullscreen, room.media?.id) { mutableStateOf(false) }
+    var movieControls by remember(fullscreen, room.media?.id) { mutableStateOf(true) }
     var movieControlsTouched by remember { mutableLongStateOf(0) }
-    LaunchedEffect(fullscreen, movieControls, movieControlsTouched) {
-        if (fullscreen && movieControls) {
-            delay(3500)
+    LaunchedEffect(movieControls, movieControlsTouched, room.timeline.playing, playback.buffering) {
+        if (!room.timeline.playing || playback.buffering) movieControls = true
+        else if (movieControls) {
+            delay(7000)
             movieControls = false
         }
     }
@@ -484,6 +486,12 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     var partnerLeft by rememberSaveable(room.room) { mutableStateOf(false) }
     var partnerSeen by rememberSaveable(room.room) { mutableStateOf(false) }
     val peer = room.members.firstOrNull { it.id != room.member }
+    val initializeLegacyCallView = standalone && room.connected && calling.active && peer?.call == true &&
+        room.seekRevision == null && room.media == null && !room.callViewSelected &&
+        room.members.any { it.id == room.member && it.call && it.ordinal == 0 }
+    LaunchedEffect(room.room, initializeLegacyCallView) {
+        if (initializeLegacyCallView) session.fullCall(true)
+    }
     val connectionNotice = when {
         calling.active && calling.connection != "Connected" -> null
         room.room.isEmpty() -> null
@@ -494,8 +502,8 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     }
     fun openFullCall() {
         if (calling.active) {
-            callViewOverride = true
-            if (!standalone && peer?.online == true && peer.call) session.fullCall(true)
+            if (room.connected && peer?.online == true && peer.call) session.fullCall(true)
+            else session.error("Wait for your partner to reconnect before switching views.")
         } else if (paired.partner != null && room.room.isEmpty()) pairing.ring(PairKind.VIDEO)
         else session.error("Have your partner join the Watch call before opening it fullscreen.")
     }
@@ -567,7 +575,45 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     var showPrivateSource by remember { mutableStateOf(false) }
     var queueNew by remember { mutableStateOf(false) }
     var tab by rememberSaveable { mutableStateOf("Chat") }
+    var streamChatStart by rememberSaveable(room.room) { mutableStateOf<Long?>(null) }
+    var roomStreamChatStart by rememberSaveable(room.room) { mutableStateOf<Long?>(null) }
+    var pickingStreamFile by remember { mutableStateOf(false) }
+    val choosingStream = calling.active && !queueNew && (showMedia || browseYouTube || pickingStreamFile)
+    LaunchedEffect(room.room, room.connected, choosingStream) {
+        if (room.connected && calling.active) {
+            session.streamPicker(choosingStream)
+            while (choosingStream) {
+                delay(5_000)
+                session.streamPicker(true)
+            }
+        }
+    }
+    LaunchedEffect(room.room, room.media?.id, room.callFullscreen, room.callViewSelected) {
+        if (room.media == null) fullMovie = false
+        if (calling.active && (room.media != null || room.callViewSelected)) {
+            conversationDuringCall = false
+            activity?.floatingCall = false
+            showGames = false
+            pairedPage = null
+            callChat = false
+            if (!room.callFullscreen) showMedia = false
+        }
+        if (room.media != null && !room.callFullscreen) {
+            if (streamChatStart == null) {
+                streamChatStart = System.currentTimeMillis()
+                roomStreamChatStart = session.serverNow()
+            }
+            tab = "Queue"
+        }
+    }
+    val streamMessages = room.chat.filter { it.time >= (roomStreamChatStart ?: Long.MIN_VALUE) }
     var message by rememberSaveable { mutableStateOf("") }
+    CallFeedbackTone(
+        outgoing = paired.requesting != null || paired.ring?.incoming == false,
+        ringing = paired.ring?.delivered == true,
+        silent = paired.ring?.silent == true || paired.requestingSilent,
+        reconnecting = calling.active && calling.connectedAtMs > 0 && calling.connection == CALL_RECONNECTING,
+    )
     var showReactions by remember { mutableStateOf(false) }
     fun sendMessage() {
         if (message.isNotBlank() && session.send("chat", JSONObject().put("text", message.trim()))) message = ""
@@ -671,6 +717,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         activity?.showingExternalPicker = false
+        pickingStreamFile = false
         if (uri != null) scope.launch {
             loadingFile = true
             try {
@@ -732,9 +779,11 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         when {
             showGames -> showGames = false
             callView && callChat -> callChat = false
+            callView && room.media != null -> showStream()
             callView && calling.active -> {
                 activity?.floatingCall = true
-                if (pairedRoom && paired.partner != null) conversationDuringCall = true else showStream()
+                if (pairedRoom && paired.partner != null) conversationDuringCall = true
+                if (room.connected) session.fullCall(false)
             }
             callView -> showStream()
             conversationDuringCall -> conversationDuringCall = false
@@ -853,7 +902,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                 PremiumCallAvatar(paired.partner ?: "Partner", partnerPhoto, partnerPhotoRevision, true)
                 Text(paired.partner ?: "Partner", color = MaterialTheme.colorScheme.onBackground, style = MaterialTheme.typography.headlineMedium)
                 Spacer(Modifier.height(8.dp))
-                Text("Connecting…", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.titleMedium)
+                Text(CALL_ESTABLISHING, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.titleMedium)
             }
         }
         return
@@ -976,7 +1025,6 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                             restoreCall = {
                                 activity?.expandFloatingCall()
                                 conversationDuringCall = false
-                                callViewOverride = true
                             })
                     }
                 }
@@ -1046,7 +1094,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                     }
                 }
                 PairedChatThread(pairing, Modifier.weight(1f), search = conversationSearch, allowRecording = !calling.active,
-                    showCallHistory = { navigatePaired(PairedPage.Calls) }, headerSelection = conversationSelection, vanishExitRequest = vanishExitRequest)
+                    showCallHistory = { navigatePaired(PairedPage.Calls) }, headerSelection = conversationSelection)
             }
             else if (room.room.isEmpty()) TogetherLobby(session, initialInvite, pairing, paired, manualRoom) { pastedPairLink = it }
             else Column(Modifier.fillMaxSize()) {
@@ -1063,47 +1111,21 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                     }.then(if (fullscreen || callView) Modifier else Modifier.padding(horizontal = 16.dp).clip(RoundedCornerShape(12.dp)))
                     val showMovieCameras = fullscreen && calling.active &&
                         (peer?.camera == true || calling.camera || calling.sharing)
-                    Row(stage.background(Color.Black).then(if (showMovieCameras) Modifier
-                        .windowInsetsPadding(WindowInsets.safeDrawing)
-                        .padding(horizontal = 10.dp, vertical = 8.dp) else Modifier),
-                        horizontalArrangement = Arrangement.spacedBy(if (showMovieCameras) 10.dp else 0.dp)) {
-                        if (showMovieCameras) {
-                            val panelWidth = (configuration.screenWidthDp.dp * .22f).coerceIn(112.dp, 182.dp)
-                            val railShape = RoundedCornerShape(18.dp)
-                            val colors = MaterialTheme.colorScheme
-                            Column(Modifier.width(panelWidth).fillMaxHeight()
-                                .background(colors.surfaceContainer, railShape).border(1.dp, colors.outlineVariant, railShape)
-                                .padding(7.dp),
-                                verticalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterVertically)) {
-                                fun preview(id: String): Modifier = Modifier.fillMaxWidth()
-                                    .weight(if (expandedCamera == id) 1.45f else 1f)
-                                    .border(1.dp, if (expandedCamera == id) colors.primary else colors.outlineVariant, RoundedCornerShape(20.dp))
-                                    .pointerInput(id) {
-                                        detectTapGestures(onDoubleTap = { expandedCamera = if (expandedCamera == id) null else id })
-                                    }
-                                CameraTile(peer?.name ?: "Partner", calling.remoteVideo, peer?.camera == true || calling.remoteSharing,
-                                    call, false, preview(peer?.id ?: "partner"), fill = !calling.remoteSharing, clipVideo = true)
-                                CameraTile(if (calling.sharing) "Your screen" else "You", calling.localVideo,
-                                    calling.camera || calling.sharing, call, !calling.sharing, preview("self"),
-                                    fill = !calling.sharing, clipVideo = true)
+                    Box(stage.background(Color.Black).clipToBounds()) {
+                            TogetherVideo(context, room, session, playback, localSource, Modifier.matchParentSize())
+                            if (!callView && media.kind == "youtube" && !playback.startedPlayback && !room.wanted) {
+                                coil.compose.AsyncImage(
+                                    model = "https://i.ytimg.com/vi/${media.source}/hqdefault.jpg",
+                                    contentDescription = "YouTube preview",
+                                    modifier = Modifier.matchParentSize().background(Color.Black),
+                                    contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                                )
                             }
-                        }
-                        val movieShape = RoundedCornerShape(16.dp)
-                        Box(Modifier.weight(1f).fillMaxHeight()
-                            .then(if (showMovieCameras) Modifier.clip(movieShape).border(1.dp, MaterialTheme.colorScheme.outlineVariant, movieShape) else Modifier)
-                            .background(Color.Black).clipToBounds()) {
-                            TogetherVideo(context, room, session, playback, localSource, Modifier.fillMaxSize())
-                            if (!callView && media.kind == "youtube") {
-                                if (!room.wanted && playback.position < 1_500) {
-                                    coil.compose.AsyncImage(
-                                        model = "https://i.ytimg.com/vi/${media.source}/hqdefault.jpg",
-                                        contentDescription = "YouTube preview",
-                                        modifier = Modifier.matchParentSize().background(Color.Black),
-                                        contentScale = androidx.compose.ui.layout.ContentScale.Fit,
-                                    )
-                                    Text("YouTube", Modifier.align(Alignment.BottomStart).padding(10.dp)
-                                        .background(Color.Black.copy(alpha = .75f), RoundedCornerShape(6.dp)).padding(6.dp),
-                                        color = Color.White, style = MaterialTheme.typography.labelSmall)
+                            if (!callView && playback.error == null && (!playback.ready || playback.buffering ||
+                                    room.wanted && (!room.timeline.playing || !playback.startedPlayback))) {
+                                Box(Modifier.align(Alignment.Center).size(42.dp)
+                                    .background(Color.Black.copy(alpha = .65f), CircleShape), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(Modifier.size(24.dp), color = Color.White, strokeWidth = 2.dp)
                                 }
                             }
                             if (!callView) {
@@ -1111,14 +1133,35 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                                     canControl && !playback.live && (fullscreen || media.kind != "youtube"),
                                     Modifier.matchParentSize(), onTap = {
                                         expandedCamera = null
-                                        if (fullscreen) movieControls = !movieControls
+                                        movieControls = !movieControls
+                                        movieControlsTouched = SystemClock.elapsedRealtime()
                                     })
+                            }
+                            if (showMovieCameras) {
+                                val panelWidth = (configuration.screenWidthDp.dp * .17f).coerceIn(72.dp, 122.dp)
+                                val colors = MaterialTheme.colorScheme
+                                Column(Modifier.align(Alignment.CenterStart)
+                                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Start))
+                                    .padding(start = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    fun preview(id: String): Modifier = Modifier
+                                        .width(if (expandedCamera == id) panelWidth * 1.25f else panelWidth)
+                                        .aspectRatio(4f / 3f)
+                                        .border(1.dp, if (expandedCamera == id) colors.primary else colors.outlineVariant, RoundedCornerShape(20.dp))
+                                        .pointerInput(id) {
+                                            detectTapGestures(onDoubleTap = { expandedCamera = if (expandedCamera == id) null else id })
+                                        }
+                                    CameraTile(peer?.name ?: "Partner", calling.remoteVideo, peer?.camera == true || calling.remoteSharing,
+                                        call, false, preview(peer?.id ?: "partner"), fill = false, clipVideo = true, showLabel = false)
+                                    CameraTile(if (calling.sharing) "Your screen" else "You", calling.localVideo,
+                                        calling.camera || calling.sharing, call, !calling.sharing, preview("self"),
+                                        fill = false, clipVideo = true, showLabel = false)
+                                }
                             }
                             if (!callView) TogetherChatPreviewStack(chatPreviews,
                                 Modifier.align(Alignment.TopCenter)
                                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                                     .padding(horizontal = 12.dp, vertical = 8.dp))
-                            if (fullscreen) {
+                            if (!callView) {
                                 connectionNotice?.let { notice ->
                                     Surface(Modifier.align(Alignment.TopStart)
                                         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Start))
@@ -1132,8 +1175,9 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                                 Column(
                                     Modifier.fillMaxWidth()
                                         .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .88f))))
-                                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
-                                        .padding(start = 16.dp, end = 12.dp, top = 18.dp),
+                                        .then(if (fullscreen) Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(
+                                            WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)) else Modifier)
+                                        .padding(start = 12.dp, end = 8.dp, top = 12.dp),
                                 ) {
                                     CompositionLocalProvider(LocalContentColor provides Color.White) {
                                         TogetherPlayerStatus(room, playback, session, canControl)
@@ -1141,8 +1185,8 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                                         TogetherPlayButton(room, session, canControl, atEnd) {
                                             movieControlsTouched = SystemClock.elapsedRealtime()
                                         }
-                                            if (playback.duration > 0 && !playback.live) {
-                                            MediaTimeline(playback.position, playback.duration, canControl, Modifier.weight(1f),
+                                            if (!playback.live && !media.live) {
+                                            MediaTimeline(playback.position, playback.duration.takeIf { it > 0 } ?: media.duration, canControl, Modifier.weight(1f),
                                                 onInteract = { movieControlsTouched = SystemClock.elapsedRealtime() }) {
                                                     session.playback("seek", it)
                                                 }
@@ -1151,38 +1195,26 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                                             if (calling.active || paired.partner != null) IconButton(::openFullCall) {
                                                 Icon(painterResource(R.drawable.ic_camera), "Switch both to video call", Modifier.size(21.dp))
                                             }
-                                            IconButton({ fullMovie = false }) {
-                                                Icon(painterResource(R.drawable.ic_room_exit_fullscreen), "Exit fullscreen", Modifier.size(22.dp))
+                                            IconButton({ fullMovie = !fullscreen }) {
+                                                Icon(painterResource(if (fullscreen) R.drawable.ic_room_exit_fullscreen else R.drawable.ic_room_fullscreen),
+                                                    if (fullscreen) "Exit fullscreen" else "Fullscreen", Modifier.size(22.dp))
                                             }
                                         }
                                     }
                                 }
                                 }
                             }
-                        }
                     }
                     if (!callView && !fullscreen && !keyboard) {
                         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Text(media.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                                if (media.kind == "stream") TogetherQuality(playback)
                                 IconButton({ queueNew = false; showMedia = true }) {
                                     Icon(Icons.Outlined.Add, "Change video", Modifier.size(20.dp))
                                 }
                             }
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                TogetherPlayButton(room, session, canControl, atEnd)
-                                if (playback.duration > 0 && !playback.live) {
-                                    MediaTimeline(playback.position, playback.duration, canControl, Modifier.weight(1f)) {
-                                        session.playback("seek", it)
-                                    }
-                                } else Spacer(Modifier.weight(1f))
-                                IconButton({ fullMovie = true }) {
-                                    Icon(painterResource(R.drawable.ic_room_fullscreen), "Fullscreen", Modifier.size(22.dp))
-                                }
-                            }
-                            TogetherPlayerStatus(room, playback, session, canControl)
+
                         }
                     }
                 } else if (!callView) {
@@ -1221,7 +1253,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                             IconButton(::openFullCall) {
                                 Icon(painterResource(R.drawable.ic_room_fullscreen), "Open full call", Modifier.size(20.dp))
                             }
-                            IconButton({ if (standalone && room.media == null) endRoom() else call.stop() }) {
+                            IconButton(call::hangUp) {
                                 Icon(painterResource(R.drawable.ic_call_end), "End call", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.error)
                             }
                         }
@@ -1240,13 +1272,14 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                     }
                 }
                 if (!fullscreen && !callView && tab == "Chat" && pairedRoom) {
-                    PairedChatThread(pairing, Modifier.weight(1f).navigationBarsPadding(), allowRecording = !calling.active)
+                    PairedChatThread(pairing, Modifier.weight(1f).navigationBarsPadding(),
+                        allowRecording = !calling.active, since = streamChatStart)
                 }
                 if (!fullscreen && !callView && !(tab == "Chat" && pairedRoom)) LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState,
                     contentPadding = PaddingValues(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (tab == "Chat") {
-                        if (room.chat.isEmpty()) item { Text("No messages yet.", Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        items(room.chat.takeLast(30), key = { it.id }) { item ->
+                        if (streamMessages.isEmpty()) item { Text("No messages yet.", Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                        items(streamMessages.takeLast(30), key = { it.id }) { item ->
                             val mine = item.sender == room.member
                             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start) {
                                 Surface(shape = RoundedCornerShape(18.dp), color = if (mine) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -1324,13 +1357,21 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                 ::sendMessage,
                 callChat, { callChat = !callChat }, ::showStream,
                 {
-                    if (standalone && room.media == null) endRoom()
-                    else { call.stop(); showStream() }
+                    call.hangUp()
                     callChat = false
                 },
                 ::toggleCallCamera, Modifier.fillMaxSize(), standaloneKind = if (calling.videoUpgraded && standalone) PairKind.VIDEO else room.pairKind.takeIf { standalone },
                 toggleScreenShare = ::toggleScreenShare,
-                connectionNotice = connectionNotice, chatPreviews = chatPreviews, openStream = ::showStream,
+                connectionNotice = if (room.partnerChoosingStream) "${paired.partner ?: peer?.name ?: "Partner"} is choosing a stream…" else connectionNotice,
+                chatPreviews = chatPreviews, openStream = {
+                    if (room.media != null) {
+                        tab = "Queue"
+                        showStream()
+                    } else {
+                        queueNew = false
+                        showMedia = true
+                    }
+                },
                 pairedChat = if (pairedRoom) ({
                     val chatId = calling.chatSessionId
                     if (chatId != null) PairedChatThread(pairing, Modifier.fillMaxSize(), allowRecording = false, callSession = chatId)
@@ -1385,10 +1426,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     }
     if (partnerSettings && paired.partner != null) ModalBottomSheet({ partnerSettings = false }) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp)) {
-            if (paired.vanishAvailable) TextButton({ vanishExitRequest++; partnerSettings = false }) {
-                Text("Exit Vanish Mode")
-            }
-            if (paired.vanishSession == null) TextButton({ conversationSearch = !conversationSearch; partnerSettings = false }) { Text("Search conversation") }
+            TextButton({ conversationSearch = !conversationSearch; partnerSettings = false }) { Text("Search conversation") }
             if (!calling.active && paired.connected) {
                 TextButton({ pairing.ring(PairKind.AUDIO, silent = true); partnerSettings = false }) { Text("Silent audio call") }
                 TextButton({ pairing.ring(PairKind.VIDEO, silent = true); partnerSettings = false }) { Text("Silent video call") }
@@ -1409,6 +1447,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         onPickFile = {
             showMedia = false
             activity?.showingExternalPicker = true
+            pickingStreamFile = true
             picker.launch(arrayOf("video/mp4", "video/webm", "video/x-matroska"))
         },
         onChoose = { item -> session.setMedia(item, queueNew); showMedia = false },

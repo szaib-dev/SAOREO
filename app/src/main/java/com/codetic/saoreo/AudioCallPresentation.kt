@@ -191,8 +191,9 @@ internal fun PremiumConnectedAudio(calling: TogetherCallState, call: TogetherCal
                     val type = if (speaker) android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE else android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
                     call.output(call.devices().firstOrNull { it.type == type })
                 }, selected = speaker, enabled = calling.active)
-                PremiumCallButton(if (calling.mic) "Mute" else "Unmute", if (calling.mic) R.drawable.ic_mic else R.drawable.ic_mic_off,
-                    { call.microphone(!calling.mic) }, selected = !calling.mic, enabled = calling.active)
+                PremiumCallButton(if (calling.remoteMuted) "Unmute partner" else "Mute partner",
+                    if (calling.remoteMuted) R.drawable.ic_call_partner_voice_off else R.drawable.ic_call_partner_voice,
+                    { call.muteRemote(!calling.remoteMuted) }, selected = calling.remoteMuted, enabled = calling.active)
                 PremiumCallButton("Video", R.drawable.ic_camera, call::requestVideoUpgrade,
                     selected = calling.videoUpgrade != null, enabled = calling.active && calling.connection == "Connected" && calling.videoUpgrade == null)
                 PremiumCallButton("Chat", R.drawable.ic_chat, toggleChat)
@@ -200,7 +201,7 @@ internal fun PremiumConnectedAudio(calling: TogetherCallState, call: TogetherCal
             }
             Spacer(Modifier.height(28.dp))
             PremiumCallButton("End call", R.drawable.ic_call_end, endCall, destructive = true, size = 76)
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(32.dp))
         }
         TogetherChatPreviewStack(chatPreviews, Modifier.align(Alignment.TopCenter).safeDrawingPadding()
             .padding(top = 66.dp, start = 16.dp, end = 16.dp))
@@ -214,7 +215,7 @@ internal fun PremiumConnectedAudio(calling: TogetherCallState, call: TogetherCal
                     TogetherCallOptionsPanel(calling, false, calling.camera || calling.sharing, {},
                         showAudio = { panel = "audio" }, showVideo = { panel = "video" }, openStream = { panel = null; openStream() },
                         shareScreen = { panel = null; shareScreen() }, toggleTorch = { call.torch(!calling.torch) },
-                        toggleRemote = { call.muteRemote(!calling.remoteMuted) }, audioOnly = true)
+                        toggleMicrophone = { call.microphone(!calling.mic) }, audioOnly = true)
                 }
             }
         }
@@ -233,7 +234,7 @@ private fun CallDurationPill(calling: TogetherCallState, notice: String?) {
     val text = notice ?: if (calling.connection == "Connected" && calling.connectedAtMs > 0) {
         val seconds = elapsed / 1000
         "%02d:%02d".format(seconds / 60, seconds % 60)
-    } else calling.connection.takeIf { calling.active } ?: "Connecting…"
+    } else calling.connection.takeIf { calling.active } ?: CALL_ESTABLISHING
     Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh, contentColor = MaterialTheme.colorScheme.onSurface) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(9.dp)) {

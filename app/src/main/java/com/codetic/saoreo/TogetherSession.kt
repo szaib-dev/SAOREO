@@ -38,11 +38,16 @@ internal data class TogetherState(val connected: Boolean = false, val connecting
     val incomingChat: TogetherChat? = null,
     val request: RoomRequest? = null, val answer: RoomAnswer? = null, val callFullscreen: Boolean = false,
     val pairKind: PairKind? = null, val pairedCallId: String? = null, val connectionSlow: Boolean? = null,
-    val memberConnections: Map<String, Boolean> = emptyMap(), val autoAdvanceQueue: Boolean = false)
+    val memberConnections: Map<String, Boolean> = emptyMap(), val autoAdvanceQueue: Boolean = false,
+    val partnerChoosingStream: Boolean = false, val callViewSelected: Boolean = false,
+    val seekRevision: Long? = null, val transportEpoch: Int = 0)
 
 internal val TogetherState.canStartPlayback: Boolean
     get() = connected && media != null && members.size == 2 &&
         members.all { it.online && it.ready }
+
+internal fun TogetherState.showFullCall(standalone: Boolean): Boolean =
+    if (media != null || callViewSelected || !standalone) callFullscreen else true
 
 internal class TogetherSession(application: Application) : AndroidViewModel(application) {
     private val ownedCall = lazy { TogetherCall(application, this) }
@@ -82,6 +87,8 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
     private var bestRtt = Long.MAX_VALUE
     private var latencyAverage: Double? = null
     var iceServers: JSONArray = JSONArray(); private set
+    private var streamPickerTimeout: kotlinx.coroutines.Job? = null
+    private var endedMediaId: String? = null
     var onSignal: ((JSONObject) -> Unit)? = null
     var onConnectionLost: (() -> Unit)? = null
     var onSignalingDiagnostic: ((String, String) -> Unit)? = null
@@ -107,6 +114,16 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
     fun sharedFileUrl(id: String): String = "$endpoint/together/share/${state.value.room}/${requireMediaId(id)}"
     private fun requireMediaId(id: String): String = id.also { require(it.matches(Regex("[a-f0-9]{32}"))) }
     fun fullCall(enabled: Boolean) = send("callView", JSONObject().put("enabled", enabled))
+
+    fun endCallStream() {
+        val room = mutable.value
+        endedMediaId = room.media?.id ?: endedMediaId
+        if (room.media != null || room.queue.isNotEmpty()) sharedFiles.clear()
+        mutable.value = room.copy(media = null, queue = emptyList(), wanted = false,
+            timeline = SharedTimeline(0, serverNow(), false), callFullscreen = false, callViewSelected = false,
+            partnerChoosingStream = false)
+        updateWatchBudget(false)
+    }
 
     suspend fun shareLocalVideo(resolver: ContentResolver, uri: Uri): TogetherMedia {
         val room = state.value.room
@@ -213,6 +230,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
         ?.let { JSONObject().put("room", it.room).put("roomToken", token) }
 
     private fun attach(base: String, ticket: JSONObject, kind: PairKind?, callId: String? = null) {
+        endedMediaId = null
         startupRequested = false
         attachTime = SystemClock.elapsedRealtime()
         socketOpenTime = 0L
@@ -233,7 +251,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
     private fun connect() {
         val run = ++generation
         reconnect?.cancel()
-        mutable.value = mutable.value.copy(connecting = true, connected = false, revision = 0)
+        mutable.value = mutable.value.copy(connecting = true, connected = false, revision = 0, transportEpoch = run)
         val req = Request.Builder().url(endpoint.replaceFirst("https://", "wss://") + "/together/ws").build()
         socket = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -384,12 +402,23 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                         joiningCall = null
                     }
                     reconnectAttempts = 0
+                    val incomingMedia = json.optJSONObject("media")?.let(::media)
+                    val peerEnded = old.members.any { it.id != old.member && it.call } &&
+                        members.none { it.id != old.member && it.call }
+                    if (peerEnded && old.media != null) {
+                        endedMediaId = old.media.id
+                        sharedFiles.clear()
+                    }
+                    if (incomingMedia != null && incomingMedia.id != endedMediaId) endedMediaId = null
+                    val ended = incomingMedia != null && incomingMedia.id == endedMediaId
                     mutable.value = old.copy(connected = true, connecting = false, revision = rev, members = members,
                         request = json.optJSONObject("request")?.roomRequest(),
-                        media = json.optJSONObject("media")?.let(::media), queue = json.getJSONArray("queue").objects().map(::media),
-                        timeline = SharedTimeline(json.getDouble("position").toLong(), json.getLong("serverTime"), json.getBoolean("playing")),
-                        wanted = json.getBoolean("wanted"), wait = json.getBoolean("wait"),
+                        media = incomingMedia.takeUnless { ended }, queue = if (ended) emptyList() else json.getJSONArray("queue").objects().map(::media),
+                        timeline = SharedTimeline(if (ended) 0 else json.getDouble("position").toLong(), json.getLong("serverTime"), !ended && json.getBoolean("playing")),
+                        wanted = !ended && json.getBoolean("wanted"), wait = json.getBoolean("wait"),
                         callFullscreen = json.optBoolean("callFullscreen"), autoAdvanceQueue = json.optBoolean("autoAdvanceQueue"),
+                        callViewSelected = json.optBoolean("callViewSelected", old.callViewSelected || json.optBoolean("callFullscreen")),
+                        seekRevision = json.optLong("seekRevision", -1).takeIf { it >= 0 },
                         memberConnections = memberJson.mapNotNull { entry ->
                             (entry.opt("slowConnection") as? Boolean)?.let { entry.getString("id") to it }
                         }.toMap())
@@ -409,7 +438,18 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
                 }
                 "reaction" -> mutable.value = mutable.value.copy(reaction = TogetherReaction(json.getString("emoji"), SystemClock.elapsedRealtime()))
                 "requestResult" -> mutable.value = mutable.value.copy(answer = RoomAnswer(json.roomRequest(), json.optBoolean("accepted")))
-                "signal" -> onSignal?.invoke(json.getJSONObject("payload"))
+                "signal" -> {
+                    val payload = json.getJSONObject("payload")
+                    if (payload.optString("type") == "streamPicker") {
+                        streamPickerTimeout?.cancel()
+                        val choosing = payload.optBoolean("choosing")
+                        mutable.value = mutable.value.copy(partnerChoosingStream = choosing)
+                        if (choosing) streamPickerTimeout = viewModelScope.launch {
+                            kotlinx.coroutines.delay(15_000)
+                            mutable.value = mutable.value.copy(partnerChoosingStream = false)
+                        }
+                    } else onSignal?.invoke(payload)
+                }
                 "error" -> error(json.optString("message", "Room action failed"))
                 "invite" -> mutable.value = mutable.value.copy(invite = json.getString("invite"))
             }
@@ -440,8 +480,18 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
             send(if (room.autoAdvanceQueue) "finished" else "pause")
         }
     }
-    fun setMedia(item: TogetherMedia, queue: Boolean = false) = send(if (queue) "queueAdd" else "media", JSONObject().put("media", item.json()))
+    fun streamPicker(choosing: Boolean) = send("signal",
+        JSONObject().put("payload", JSONObject().put("type", "streamPicker").put("choosing", choosing)))
+
+    fun setMedia(item: TogetherMedia, queue: Boolean = false): Boolean {
+        val room = mutable.value
+        val sent = send(if (queue) "queueAdd" else "media", JSONObject().put("media", item.json()))
+        // Older relays do not switch the view when installing a new video.
+        if (sent && !queue && room.callFullscreen && room.seekRevision == null) fullCall(false)
+        return sent
+    }
     fun leave(notify: Boolean = true) {
+        endedMediaId = null
         updateWatchBudget(false)
         enterRequest?.cancel()
         setupDeadline?.cancel()

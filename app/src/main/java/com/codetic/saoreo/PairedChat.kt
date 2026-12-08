@@ -67,7 +67,7 @@ internal class PairedChat(private val context: Context, private val databaseName
     private val attachments = PairedAttachments(context)
     private val activeUploads = java.util.concurrent.ConcurrentHashMap<Pair<String, String>, java.util.concurrent.atomic.AtomicBoolean>()
     val transferProgress get() = attachments.progress
-    private val database = object : SQLiteOpenHelper(context, databaseName, null, 8) {
+    private val database = object : SQLiteOpenHelper(context, databaseName, null, 9) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("""CREATE TABLE message (
                 conversation TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
@@ -81,6 +81,7 @@ internal class PairedChat(private val context: Context, private val databaseName
             addSyncState(db)
             addCallSession(db)
             addPreparationSource(db)
+            addMediaQuality(db)
         }
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
             if (oldVersion < 2) db.execSQL("ALTER TABLE message ADD COLUMN attachment TEXT")
@@ -93,6 +94,10 @@ internal class PairedChat(private val context: Context, private val databaseName
             if (oldVersion < 6) addSyncState(db)
             if (oldVersion < 7) addCallSession(db)
             if (oldVersion < 8) addPreparationSource(db)
+            if (oldVersion < 9) addMediaQuality(db)
+        }
+        private fun addMediaQuality(db: SQLiteDatabase) {
+            db.execSQL("ALTER TABLE message ADD COLUMN compress_media INTEGER NOT NULL DEFAULT 0")
         }
         private fun addPreparationSource(db: SQLiteDatabase) {
             db.execSQL("ALTER TABLE message ADD COLUMN source_uri TEXT")
@@ -323,10 +328,16 @@ internal class PairedChat(private val context: Context, private val databaseName
         }
 
     /** Reserve the full group in one transaction before doing any expensive encryption. */
-    suspend fun reserveAlbum(peer: ChatPeer, uris: List<Uri>, album: String, reply: ChatReference?, caption: String, session: String?): List<String> {
+    suspend fun reserveAlbum(peer: ChatPeer, uris: List<Uri>, album: String?, reply: ChatReference?, caption: String, session: String?,
+        normalQuality: Boolean = false): List<String> {
         if (uris.isEmpty() || uris.size > 20) return emptyList()
         val drafts = withContext(Dispatchers.IO) {
-            uris.mapIndexed { index, uri -> uri to attachments.placeholder(newId(), uri, album, index, uris.size) }
+            uris.mapIndexed { index, uri ->
+                if (uri.scheme == "content") runCatching {
+                    context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                uri to attachments.placeholder(newId(), uri, album, index, uris.size)
+            }
         }
         return onDatabase {
             if (peer != active) return@onDatabase emptyList()
@@ -340,6 +351,7 @@ internal class PairedChat(private val context: Context, private val databaseName
                         put("conversation", peer.conversation); put("id", item.id); put("body", text)
                         put("outgoing", 1); put("time", now + index); put("status", -2)
                         put("attachment", item.json().toString()); put("source_uri", uri.toString())
+                        put("compress_media", if (normalQuality) 1 else 0)
                         put("call_session", session?.takeIf(::validCallChatSession))
                         if (index == 0) reply?.let { put("reply", JSONObject().put("id", it.id)
                             .put("own", it.outgoing).put("preview", it.preview.take(120)).toString()) }
@@ -362,9 +374,9 @@ internal class PairedChat(private val context: Context, private val databaseName
         try {
             val row = onDatabase {
                 if (peer != active) null else database.readableDatabase.rawQuery(
-                    "SELECT source_uri,attachment,body,reply,call_session FROM message WHERE conversation=? AND id=? AND outgoing=1 AND status=-2",
+                    "SELECT source_uri,attachment,body,reply,call_session,compress_media FROM message WHERE conversation=? AND id=? AND outgoing=1 AND status=-2",
                     arrayOf(peer.conversation, id)).use { cursor ->
-                    if (cursor.moveToFirst()) List(5) { cursor.getString(it) } else null
+                    if (cursor.moveToFirst()) List(6) { cursor.getString(it) } else null
                 }
             } ?: return@withPermit false
             val draft = ChatAttachment.parse(JSONObject(row[1])) ?: return@withPermit false
@@ -377,7 +389,7 @@ internal class PairedChat(private val context: Context, private val databaseName
             started = true
             attachments.discardOutgoing(peer, id)
             val item = attachments.stage(peer, withContext(Dispatchers.IO) { key(peer, peer.self, "attachment") },
-                id, source, draft.voice, draft.duration, draft.waveform) { !cancelled.get() }
+                id, source, draft.voice, draft.duration, draft.waveform, normalQuality = row[5] == "1") { !cancelled.get() }
                 .copy(album = draft.album, albumIndex = draft.albumIndex, albumCount = draft.albumCount)
             val descriptor = if (row[2].encodeToByteArray().size > 2700) item.copy(thumbnail = null) else item
             onDatabase {
@@ -481,10 +493,10 @@ internal class PairedChat(private val context: Context, private val databaseName
 
     suspend fun clearMediaCache() { ChatThumbnailCache.clear(); attachments.clearCache() }
 
-    suspend fun autoDownload(peer: ChatPeer, voiceOnly: Boolean = false, transfer: suspend (AttachmentRequest) -> String) {
+    suspend fun autoDownload(peer: ChatPeer, voiceOnly: Boolean = false,
+        onDownloaded: suspend (PairedMessage, File) -> Unit = { _, _ -> }, transfer: suspend (AttachmentRequest) -> String) {
         val recent = onDatabase {
-            if (active != peer) emptyList() else readMessages(peer, if (voiceOnly) 150 else 32)
-                .takeLast(if (voiceOnly) 150 else 24).asReversed()
+            if (active != peer) emptyList() else readMessages(peer, 150).asReversed()
         }
         val candidates = recent.filter { message ->
             val item = message.attachment
@@ -494,12 +506,12 @@ internal class PairedChat(private val context: Context, private val databaseName
                 downloadKey !in pausedDownloads.value &&
                 (!voiceOnly || downloadStates.value[downloadKey] != ChatDownloads.State.Failed) &&
                 !attachments.contains(peer, peer.partner, item)
-        }.sortedBy { it.attachment?.size }.let { if (voiceOnly) it else it.take(20) }
+        }.sortedBy { it.attachment?.size }
         val slots = Semaphore(if (voiceOnly) 4 else if (BulkTransferBudget.realtime()) 1 else 2)
         val results = coroutineScope {
             candidates.map { message -> async {
                 slots.withPermit {
-                    try { openAttachment(peer, message, transfer = transfer); false }
+                    try { onDownloaded(message, openAttachment(peer, message, transfer = transfer)); false }
                     catch (cancel: CancellationException) { throw cancel }
                     catch (_: AttachmentDownloadPaused) { false }
                     catch (error: ChatHttpError) { !voiceOnly && error.code != 410 }

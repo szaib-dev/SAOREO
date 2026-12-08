@@ -1,5 +1,7 @@
 package com.codetic.saoreo
 
+import androidx.compose.ui.graphics.toArgb
+
 import android.Manifest
 import android.app.KeyguardManager
 import android.app.Notification
@@ -237,7 +239,7 @@ internal object PairedChatNotifications {
             .putExtra("openCallHistory", true).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
         val originalTime = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT)
             .format(java.util.Date(call.time))
-        val accent = (context.applicationContext as SaoreoApp).pairing.appearance.theme.value.accent
+        val accent = TogetherMissedRed.toArgb()
         manager.notify(call.id, 76, Notification.Builder(context, channel).setSmallIcon(missedCallIcon(call.kind))
             .setPublicVersion(Notification.Builder(context, channel).setSmallIcon(missedCallIcon(call.kind))
                 .setContentTitle("SAOREO").setContentText("Missed ${call.kind.title.lowercase()}").build())

@@ -75,6 +75,7 @@ internal data class PairState(
     val error: String? = null,
     val vanishAvailable: Boolean = false,
     val vanishSession: String? = null,
+    val requestingSilent: Boolean = false,
 )
 
 /** The pairing socket discovers the paired device. Each accepted request has separate room credentials. */
@@ -133,7 +134,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     private val storagePrefs = app.getSharedPreferences("paired-chat-storage", 0)
 
     fun mediaDownload() = MediaAutoDownload.entries.firstOrNull { it.name == storagePrefs.getString("auto", null) }
-        ?: MediaAutoDownload.Never
+        ?: MediaAutoDownload.Always
     fun mediaDownload(value: MediaAutoDownload) {
         storagePrefs.edit().putString("auto", value.name).apply()
         if (value != MediaAutoDownload.Never) TogetherMessagingService.scheduleChatSync(application)
@@ -143,6 +144,30 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         if (visible) {
             chatViewers.add(viewer)
         } else if (chatViewers.remove(viewer)) scope.launch { updateChatNotification() }
+    }
+
+    private val galleryExport = Mutex()
+    fun saveReceivedMediaToGallery() = storagePrefs.getBoolean("received-gallery", false)
+    fun saveReceivedMediaToGallery(enabled: Boolean) {
+        storagePrefs.edit().putBoolean("received-gallery", enabled).apply()
+    }
+
+    private suspend fun exportReceivedMedia(peer: ChatPeer, message: PairedMessage, file: java.io.File) {
+        val item = message.attachment ?: return
+        if (message.outgoing || !saveReceivedMediaToGallery() ||
+            !(item.mime.startsWith("image/") || item.mime.startsWith("video/"))) return
+        galleryExport.withLock {
+            val key = "gallery:${peer.conversation}:${item.id}"
+            if (storagePrefs.getBoolean(key, false)) return@withLock
+            try {
+                saveChatGallery(application, item, file)
+                storagePrefs.edit().putBoolean(key, true).apply()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                Log.w("TogetherDelivery", "Gallery export failed")
+            }
+        }
     }
 
     suspend fun storageSize() = chatPeer?.let { chat.storage(it) } ?: Triple(0L, 0L, 0L)
@@ -371,7 +396,9 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             val receive = async {
                 if (chatPeer == peer && (download == MediaAutoDownload.Always ||
                         download == MediaAutoDownload.Unmetered && !network.isActiveNetworkMetered)) {
-                    chat.autoDownload(peer) { request -> transferAttachment(endpoint, peer, request) }
+                    chat.autoDownload(peer, onDownloaded = { message, file -> exportReceivedMedia(peer, message, file) }) { request ->
+                        transferAttachment(endpoint, peer, request)
+                    }
                 }
             }
             val uploadFailure = try { upload.await(); null } catch (error: IOException) { error }
@@ -536,11 +563,12 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         return true
     }
 
-    suspend fun sendAlbum(uris: List<Uri>, reply: ChatReference?, caption: String, album: String, callSession: String?): Boolean {
+    suspend fun sendAlbum(uris: List<Uri>, reply: ChatReference?, caption: String, album: String?, callSession: String?,
+        originalQuality: Boolean): Boolean {
         val peer = chatPeer ?: return false
         val endpoint = server ?: return false
         val ids = chat.reserveAlbum(peer, uris, album, reply, caption,
-            callSession ?: TogetherActiveCallService.activeChatSession())
+            callSession ?: TogetherActiveCallService.activeChatSession(), normalQuality = !originalQuality)
         if (ids.size != uris.size) return false
         ids.forEach { prepareAttachment(peer, endpoint, it) }
         TogetherMessagingService.scheduleChatSync(application)
@@ -573,7 +601,12 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         if (retry) chat.setDownloadPaused(peer, message, false)
         if (key in chat.pausedDownloads.value ||
             !retry && chat.downloadStates.value[key] == ChatDownloads.State.Failed) return
-        chat.startDownload(peer, message) { request -> transferAttachment(endpoint, peer, request) }
+        val download = chat.startDownload(peer, message) { request -> transferAttachment(endpoint, peer, request) }
+        if (saveReceivedMediaToGallery()) scope.launch {
+            try { exportReceivedMedia(peer, message, download.await()) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { }
+        }
     }
 
     suspend fun openPreview(message: PairedMessage): java.io.File? {
@@ -1116,10 +1149,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                     TogetherMessagingService.register(application)
                 mutable.value = mutable.value.copy(connected = fromSocket || mutable.value.connected, partner = partner?.let(::displayedPartnerName), online = message.optBoolean("online"), reachableInBackground = message.optBoolean("reachableInBackground"), ring = ring, requesting = if (ring != null) null else mutable.value.requesting,
                     launch = mutable.value.launch.takeIf { partner != null },
-                    vanishAvailable = verifiedChat != null && message.optBoolean("vanishV1"),
-                    vanishSession = message.optString("vanishSession").takeIf {
-                        verifiedChat != null && message.optBoolean("vanishV1") && isVanishId(it)
-                    })
+                    vanishAvailable = false, vanishSession = null)
                 if (ring?.incoming != true) TogetherIncomingNotifications.clear(application)
                 if (verifiedChat != null) {
                     receiveCallState(endpoint, message.optJSONObject("call"))
@@ -1361,7 +1391,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         cancelPending = false
         val attempt = ++requestGeneration
         val id = ByteArray(8).also(random::nextBytes).joinToString("") { "%02x".format(it) }
-        mutable.value = mutable.value.copy(requesting = kind, error = null)
+        mutable.value = mutable.value.copy(requesting = kind, requestingSilent = silent, error = null)
         val payload = (room ?: JSONObject()).put("id", id)
             .put("kind", if (silent && kind != PairKind.WATCH) "${kind.wire}_silent" else kind.wire)
         val endpoint = server

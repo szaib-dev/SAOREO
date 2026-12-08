@@ -85,9 +85,11 @@ class TogetherMessagingService : FirebaseMessagingService() {
         }
 
         internal fun scheduleMediaSync(context: android.content.Context) {
-            WorkManager.getInstance(context).enqueueUniqueWork("paired-chat-media", ExistingWorkPolicy.KEEP,
-                OneTimeWorkRequestBuilder<PairedMediaWorker>()
-                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build())
+            val work = WorkManager.getInstance(context)
+            fun request() = OneTimeWorkRequestBuilder<PairedMediaWorker>().setConstraints(InboxWake.network)
+            work.enqueueUniqueWork("paired-chat-media", ExistingWorkPolicy.KEEP, request().build())
+            work.enqueueUniqueWork("paired-chat-media-follow-up", ExistingWorkPolicy.REPLACE,
+                request().setInitialDelay(3, TimeUnit.SECONDS).build())
         }
 
         internal fun scheduleInbox(context: Context, expedite: Boolean = false) {
@@ -243,14 +245,16 @@ class PairedVoiceDownloadWorker(context: android.content.Context, params: Worker
 }
 
 class PairedMediaWorker(context: android.content.Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result = try {
+    override suspend fun doWork(): Result = drain.withLock { try {
         (applicationContext as SaoreoApp).pairing.refreshMedia()
         Result.success()
     } catch (cancel: kotlinx.coroutines.CancellationException) {
         throw cancel
     } catch (_: java.io.IOException) {
         if (runAttemptCount < 5) Result.retry() else Result.failure()
-    }
+    } }
+
+    companion object { private val drain = Mutex() }
 }
 
 

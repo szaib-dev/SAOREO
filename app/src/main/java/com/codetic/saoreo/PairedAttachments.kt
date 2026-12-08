@@ -28,7 +28,7 @@ import java.security.MessageDigest
 import java.util.Base64
 
 private const val PART_BYTES = 48 * 1024
-private const val MAX_BYTES = PART_BYTES * 512L
+private const val MAX_BYTES = CHAT_ATTACHMENT_MAX
 private val attachmentId = Regex("[a-f0-9]{32}")
 private const val MAX_PREVIEW_BYTES = 192 * 1024L
 private val digestId = Regex("[a-f0-9]{64}")
@@ -175,7 +175,7 @@ internal class PairedAttachments(private val context: Context) {
             true, note.duration, note.waveform.take(32).map { it.coerceIn(0, 100) })
     }
 
-    fun placeholder(id: String, uri: Uri, album: String, index: Int, count: Int): ChatAttachment {
+    fun placeholder(id: String, uri: Uri, album: String?, index: Int, count: Int): ChatAttachment {
         val resolver = context.contentResolver
         val mime = runCatching { resolver.getType(uri) }.getOrNull()?.lowercase(java.util.Locale.ROOT)
             ?.takeIf { it.length <= 100 && mimeType.matches(it) } ?: "application/octet-stream"
@@ -186,25 +186,39 @@ internal class PairedAttachments(private val context: Context) {
         }.getOrNull()
         return ChatAttachment(id, safeAttachmentName(metadata?.first ?: "Attachment"), mime,
             (metadata?.second ?: 1L).coerceIn(1, MAX_BYTES), "0".repeat(64), false, 0, emptyList(),
-            album = album, albumIndex = index, albumCount = count)
+            album = album, albumIndex = index.takeIf { album != null }, albumCount = count.takeIf { album != null && count > 1 })
     }
 
     suspend fun stage(peer: ChatPeer, key: ByteArray, id: String, uri: Uri, voice: Boolean,
-        duration: Long, waveform: List<Int>, keepPreparing: () -> Boolean = { true }): ChatAttachment = withContext(Dispatchers.IO) {
+        duration: Long, waveform: List<Int>, normalQuality: Boolean = false,
+        keepPreparing: () -> Boolean = { true }): ChatAttachment = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         require(uri.scheme in setOf("content", "file"))
-        val name = if (voice) "Voice note.m4a" else resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME),
-            null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "Attachment"
-        val mime = if (voice) "audio/mp4" else resolver.getType(uri)
+        val sourceName = if (voice) "Voice note.m4a" else if (uri.scheme == "file") uri.lastPathSegment ?: "Attachment"
+            else resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "Attachment"
+        val sourceMime = if (voice) "audio/mp4" else resolver.getType(uri)
             ?.lowercase(java.util.Locale.ROOT)?.takeIf { it.length <= 100 && mimeType.matches(it) }
-                ?: "application/octet-stream"
+            ?: android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(sourceName.substringAfterLast('.', "").lowercase())
+            ?: "application/octet-stream"
         val dir = folder(peer, peer.self, id)
         check(dir.mkdirs())
         var previewId: String? = null
+        var prepared: File? = null
         try {
+            if (normalQuality && !voice) prepared = prepareNormalChatMedia(context, uri, sourceMime, keepPreparing)
+            val replacement = prepared
+            val payload = if (replacement != null) Uri.fromFile(replacement) else uri
+            val mime = when (replacement?.extension) {
+                "mp4" -> "video/mp4"
+                "jpg" -> "image/jpeg"
+                "webp" -> "image/webp"
+                else -> sourceMime
+            }
+            val name = if (replacement != null) "${sourceName.substringBeforeLast('.')}.${replacement.extension}" else sourceName
             val digest = MessageDigest.getInstance("SHA-256")
             var bytes = 0L
-            resolver.openInputStream(uri)?.use { input ->
+            resolver.openInputStream(payload)?.use { input ->
                 val buffer = ByteArray(PART_BYTES)
                 var part = 0
                 while (true) {
@@ -220,7 +234,7 @@ internal class PairedAttachments(private val context: Context) {
                 }
             } ?: throw IOException("Couldn’t open the attachment")
             if (bytes == 0L) throw IOException("The attachment is empty")
-            val (bitmap, videoDuration) = mediaPreview(uri, mime)
+            val (bitmap, videoDuration) = mediaPreview(payload, mime)
             val preview = bitmap?.let { image ->
                 try {
                     val encoded = encodePreview(image)
@@ -244,7 +258,7 @@ internal class PairedAttachments(private val context: Context) {
             dir.deleteRecursively()
             previewId?.let { folder(peer, peer.self, it).deleteRecursively() }
             throw failure
-        }
+        } finally { prepared?.delete() }
     }
 
     private fun mediaPreview(uri: Uri, mime: String): Pair<Bitmap?, Long> = runCatching {

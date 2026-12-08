@@ -51,7 +51,7 @@ internal fun TogetherHome(
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                 val compact = maxHeight < 510.dp
                 Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp).padding(top = if (compact) 8.dp else 19.dp, bottom = if (compact) 10.dp else 24.dp)) {
+                    .padding(horizontal = 20.dp).padding(top = if (compact) 4.dp else 10.dp, bottom = if (compact) 10.dp else 24.dp)) {
                     if (partner == null) {
                         Column(Modifier.fillMaxWidth().padding(vertical = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                             Surface(Modifier.size(88.dp), color = colors.primary.copy(alpha = .14f).compositeOver(colors.background),
@@ -86,12 +86,11 @@ internal fun TogetherHome(
                                     overflow = TextOverflow.Ellipsis)
                                 Row(Modifier.padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                                    Box(Modifier.size(7.dp).background(if (online) colors.primary else colors.onSurfaceVariant, CircleShape))
                                     Text(if (online) "Online" else "Offline", color = colors.onSurfaceVariant,
                                         style = MaterialTheme.typography.bodyMedium)
                                 }
                             }
-                            Spacer(Modifier.height(if (compact) 10.dp else 19.dp))
+                            Spacer(Modifier.height(if (compact) 5.dp else 9.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
                                 HomeCallButton("Audio call", R.drawable.ic_call, canCall, false, compact, audioCall)
                                 HomeCallButton("Video call", R.drawable.ic_camera, canCall, true, compact, videoCall)
@@ -118,7 +117,7 @@ internal fun TogetherHome(
             }
             HorizontalDivider(color = colors.outlineVariant.copy(alpha = .72f))
             Row(Modifier.fillMaxWidth().background(colors.surfaceContainerLow).navigationBarsPadding()
-                .padding(horizontal = 6.dp, vertical = 4.dp)) {
+                .padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 14.dp)) {
                 HomeNavItem("Home", true, {}, Modifier.weight(1f)) { tint ->
                     Icon(painterResource(R.drawable.ic_nav_home), null, Modifier.size(23.dp), tint)
                 }
@@ -129,7 +128,7 @@ internal fun TogetherHome(
                     Icon(painterResource(R.drawable.ic_call), null, Modifier.size(23.dp), tint)
                 }
                 HomeNavItem("Settings", false, openActivities, Modifier.weight(1f)) { tint ->
-                    Icon(painterResource(R.drawable.ic_profile_settings), null, Modifier.size(22.dp), tint)
+                    Icon(painterResource(R.drawable.ic_ui_settings), null, Modifier.size(22.dp), tint)
                 }
             }
         }
@@ -193,7 +192,7 @@ private fun HomeDetailsRow(@DrawableRes icon: Int, title: String, open: () -> Un
                     else -> call.outcome.replaceFirstChar(Char::titlecase)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (call.incoming) "↘" else "↗", color = if (missed) colors.error else colors.primary,
+                    Text(if (call.incoming) "↘" else "↗", color = if (missed) TogetherMissedRed else colors.primary,
                         style = MaterialTheme.typography.bodySmall)
                     Text(listOfNotNull(status, homeTime(call.time),
                         call.duration.takeIf { it > 0L }?.let(::chatMediaDuration)).joinToString(" · "),

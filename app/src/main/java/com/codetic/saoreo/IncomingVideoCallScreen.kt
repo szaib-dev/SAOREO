@@ -181,7 +181,7 @@ internal fun IncomingVideoCallScreen(
                     Row(Modifier.padding(top = if (compact) 2.dp else 7.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                         Icon(painterResource(R.drawable.ic_camera), null, Modifier.size(16.dp), tint = foreground)
-                        Text(if (incoming) "Incoming video call" else "Connecting…",
+                        Text(if (incoming) "Incoming video call" else CALL_ESTABLISHING,
                             color = foreground, fontSize = if (compact) 13.sp else 15.sp, style = textStyle)
                     }
                 }

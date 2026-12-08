@@ -178,6 +178,15 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         for ws in (wa, wb):
             state = await self.event(ws, 'state', lambda s: not s['callFullscreen'] and s['playing'])
             self.assertTrue(state['playing'])
+            self.assertEqual(mid, state['media']['id'])
+        await wb.send_json(dict(type='seek', seq=1, mediaId=mid, position=2200))
+        for ws in (wa, wb):
+            state = await self.event(ws, 'state', lambda s: s['seekRevision'] == 1)
+            self.assertGreaterEqual(state['position'], 2200)
+        await wa.send_json(dict(type='call', active=False))
+        for ws in (wa, wb):
+            state = await self.event(ws, 'state', lambda s: s['media'] is None and not s['playing'] and s['callViewSelected'] is False)
+            self.assertEqual([], state['queue'])
 
     async def test_only_source_phone_can_answer_a_pending_read(self):
         a, b, wa, wb = await self.pair()

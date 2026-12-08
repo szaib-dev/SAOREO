@@ -6,6 +6,14 @@ import android.util.AtomicFile
 import com.yausername.ffmpeg.FFmpeg
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 
 private const val RUNTIME = "ffmpeg-runtime-v1"
 
@@ -34,4 +42,42 @@ internal object FfmpegRuntime {
     }
 
     fun supportLibraries(context: Context) = File(context.noBackupFilesDir, RUNTIME)
+
+    suspend fun runLocal(context: Context, arguments: List<String>, keepRunning: () -> Boolean = { true }): Boolean {
+        val executable = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+        val packages = File(context.noBackupFilesDir, "youtubedl-android/packages")
+        withContext(Dispatchers.IO) { initialize(context) }
+        return suspendCancellableCoroutine { result ->
+            val child = AtomicReference<Process>()
+            result.invokeOnCancellation { child.get()?.destroyForcibly() }
+            thread(name = "saoreo-local-ffmpeg") {
+                try {
+                    if (!result.isActive) return@thread
+                    if (!keepRunning()) throw IOException("Media preparation cancelled.")
+                    val process = ProcessBuilder(listOf(executable.absolutePath) + arguments).apply {
+                        environment()["LD_LIBRARY_PATH"] = listOf(supportLibraries(context),
+                            File(packages, "ffmpeg/usr/lib"), File(context.applicationInfo.nativeLibraryDir))
+                            .joinToString(":") { it.absolutePath }
+                    }.redirectErrorStream(true).start()
+                    child.set(process)
+                    if (!result.isActive) process.destroyForcibly()
+                    val drain = thread(name = "saoreo-ffmpeg-output", isDaemon = true) {
+                        try {
+                            process.inputStream.use { input ->
+                                val buffer = ByteArray(4096)
+                                while (input.read(buffer) >= 0) { /* Keep the child pipe draining. */ }
+                            }
+                        } catch (_: IOException) { /* The child may have been cancelled. */ }
+                    }
+                    while (!process.waitFor(150, TimeUnit.MILLISECONDS)) {
+                        if (!result.isActive || !keepRunning()) throw IOException("Media preparation cancelled.")
+                    }
+                    drain.join()
+                    if (result.isActive) result.resume(process.exitValue() == 0)
+                } catch (failure: Exception) {
+                    if (result.isActive) result.resumeWithException(failure)
+                } finally { child.getAndSet(null)?.destroyForcibly() }
+            }
+        }
+    }
 }

@@ -49,7 +49,7 @@ internal fun TogetherCallOptionsPanel(
     openStream: () -> Unit,
     shareScreen: () -> Unit,
     toggleTorch: () -> Unit,
-    toggleRemote: () -> Unit,
+    toggleMicrophone: () -> Unit,
     modifier: Modifier = Modifier,
     audioOnly: Boolean = false,
 ) {
@@ -59,14 +59,14 @@ internal fun TogetherCallOptionsPanel(
                 calling.active, onClick = showAudio)
             OptionTile("Stream", R.drawable.ic_call_stream, Modifier.weight(1f),
                 calling.active, onClick = openStream)
-            if (audioOnly) OptionTile(if (calling.remoteMuted) "Unmute partner" else "Mute partner", R.drawable.ic_mic_off,
-                Modifier.weight(1f), calling.active, checked = calling.remoteMuted, onClick = toggleRemote)
+            if (audioOnly) OptionTile(if (calling.mic) "Mute microphone" else "Unmute microphone", R.drawable.ic_mic,
+                Modifier.weight(1f), calling.active, checked = !calling.mic, onClick = toggleMicrophone)
             else OptionTile(if (calling.sharing) "Stop sharing" else "Share screen", R.drawable.ic_call_share_screen,
                 Modifier.weight(1f), calling.active, accent = calling.sharing, onClick = shareScreen)
         }
         if (!audioOnly) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OptionTile(if (calling.remoteMuted) "Unmute partner" else "Mute partner", R.drawable.ic_mic_off,
-                Modifier.weight(1f), calling.active, checked = calling.remoteMuted, onClick = toggleRemote)
+            OptionTile(if (calling.mic) "Mute microphone" else "Unmute microphone", R.drawable.ic_mic,
+                Modifier.weight(1f), calling.active, checked = !calling.mic, onClick = toggleMicrophone)
             OptionTile(if (previewHidden) "Show self-view" else "Hide self-view", R.drawable.ic_call_hide_preview,
                 Modifier.weight(1f), hasSelfVideo, checked = previewHidden, onClick = togglePreview)
             OptionTile("Flashlight", R.drawable.ic_call_torch, Modifier.weight(1f),
@@ -162,9 +162,9 @@ private fun OptionTile(
     val shape = RoundedCornerShape(17.dp)
     val action = if (checked == null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick)
         else Modifier.toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = { onClick() })
-    Surface(modifier.height(64.dp).clip(shape).then(action), shape = shape,
+    Surface(modifier.heightIn(min = 88.dp).clip(shape).then(action), shape = shape,
         color = if (accent || checked == true) PanelAccent.copy(alpha = .20f) else MaterialTheme.colorScheme.surfaceContainerHigh) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 5.dp, vertical = 6.dp),
+        Column(Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(painterResource(icon), null, Modifier.size(25.dp),
                 tint = PanelAccent.copy(alpha = if (enabled) 1f else .48f))

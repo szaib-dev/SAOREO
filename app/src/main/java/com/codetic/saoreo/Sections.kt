@@ -2,7 +2,6 @@ package com.codetic.saoreo
 
 import android.content.Context
 import android.media.MediaMetadataRetriever
-import com.yausername.ffmpeg.FFmpeg
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -49,12 +48,12 @@ internal class SectionFailure(message: String) : IOException(message)
 
 internal fun sectionCommand(
     input: String, output: String, section: MediaSection, audio: Boolean, bitrate: Int,
-    loopback: Boolean,
+    loopback: Boolean, localFormats: String = "mov,mp4,m4a,3gp,3g2,mj2,mp3,matroska,webm,ogg,aac",
 ): List<String> {
     fun seconds(ms: Long) = "${ms / 1000}.${(ms % 1000).toString().padStart(3, '0')}"
     val inputArgs = listOf("-nostdin", "-hide_banner", "-loglevel", "error", "-y",
         "-protocol_whitelist", if (loopback) "http,tcp" else "file",
-        "-format_whitelist", if (loopback) "mov,mp4,m4a,3gp,3g2,mj2" else "mov,mp4,m4a,3gp,3g2,mj2,mp3,matroska,webm,ogg,aac",
+        "-format_whitelist", if (loopback) "mov,mp4,m4a,3gp,3g2,mj2" else localFormats,
         "-threads", "2", "-ss", seconds(section.start), "-i", input, "-t", seconds(section.duration),
         "-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn")
     val codecs = if (audio) listOf("-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-b:a", "${bitrate}k")
@@ -65,36 +64,11 @@ internal fun sectionCommand(
 
 internal suspend fun exportSection(
     context: Context, input: String, output: File, section: MediaSection, choice: Choice,
-    bitrate: Int, loopback: Boolean,
+    bitrate: Int, loopback: Boolean, localFormats: String = "mov,mp4,m4a,3gp,3g2,mj2,mp3,matroska,webm,ogg,aac",
 ): File {
-    val executable = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
-    val libraries = File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib")
-    withContext(Dispatchers.IO) { FFmpeg.init(context) }
     try {
-        suspendCancellableCoroutine<Unit> { result ->
-            val child = java.util.concurrent.atomic.AtomicReference<Process>()
-            result.invokeOnCancellation { child.get()?.destroyForcibly() }
-            thread(name = "saoreo-section") {
-                try {
-                    if (!result.isActive) return@thread
-                    val process = ProcessBuilder(listOf(executable.absolutePath) +
-                        sectionCommand(input, output.absolutePath, section, choice.audioOnly, bitrate, loopback))
-                        .apply { environment()["LD_LIBRARY_PATH"] = libraries.absolutePath }.redirectErrorStream(true).start()
-                    child.set(process)
-                    if (!result.isActive) process.destroyForcibly()
-                    process.inputStream.use { data ->
-                        val buffer = ByteArray(4096)
-                        while (data.read(buffer) >= 0) { /* Drain bounded process diagnostics. */ }
-                    }
-                    val code = process.waitFor()
-                    if (result.isActive) {
-                        if (code == 0) result.resume(Unit)
-                        else result.resumeWithException(SectionFailure("This section could not be encoded. Check the range and available storage."))
-                    }
-                } catch (error: Exception) {
-                    if (result.isActive) result.resumeWithException(error)
-                } finally { child.getAndSet(null)?.destroyForcibly() }
-            }
+        if (!FfmpegRuntime.runLocal(context, sectionCommand(input, output.absolutePath, section, choice.audioOnly, bitrate, loopback, localFormats))) {
+            throw SectionFailure("This section could not be encoded. Check the range and available storage.")
         }
         withContext(Dispatchers.IO) {
             val mime = if (choice.audioOnly) "audio/mpeg" else "video/mp4"

@@ -14,7 +14,6 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import kotlin.math.abs
 import androidx.compose.foundation.background
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.pager.HorizontalPager
@@ -36,7 +35,6 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -453,42 +451,41 @@ internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, 
                 .padding(horizontal = 18.dp, vertical = 6.dp).height(44.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 val fraction = scrub ?: if (selectedDuration > 0) ((position - start).toFloat() / selectedDuration).coerceIn(0f, 1f) else 0f
-                Text(chatMediaDuration((fraction * selectedDuration).toLong()), color = Color.White,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp))
-                Slider(value = fraction, onValueChange = {
-                    if (draftPreview) {
-                        if (scrub == null) { resumeAfterScrub = player.isPlaying; player.pause() }
-                        player.seekTo(start + (it * selectedDuration).toLong())
-                    }
-                    scrub = it; interact()
-                },
-                    enabled = selectedDuration > 0, modifier = Modifier.weight(1f).height(44.dp),
-                    onValueChangeFinished = {
+                val sideWidth = 80.dp
+                val timeStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp)
+                Box(Modifier.width(sideWidth), contentAlignment = Alignment.CenterEnd) {
+                    Text(chatMediaDuration((fraction * selectedDuration).toLong()), color = Color.White,
+                        style = timeStyle, maxLines = 1)
+                }
+                VideoSeekBar(fraction, selectedDuration > 0, Modifier.weight(1f),
+                    active = Color.White, track = Color.White.copy(alpha = .42f),
+                    onScrub = {
+                        if (draftPreview) {
+                            if (scrub == null) { resumeAfterScrub = player.isPlaying; player.pause() }
+                            player.seekTo(start + (it * selectedDuration).toLong())
+                        }
+                        scrub = it
+                        interact()
+                    },
+                    onFinished = {
                         scrub?.let { player.seekTo(start + (it * selectedDuration).toLong()) }
                         if (draftPreview && resumeAfterScrub && (scrub ?: 0f) < 1f) player.play()
                         resumeAfterScrub = false
                         scrub = null
                         interact()
-                    }, thumb = { Box(Modifier.size(8.dp).background(Color.White, CircleShape)) },
-                    track = {
-                        Canvas(Modifier.fillMaxWidth().height(2.dp)) {
-                            drawLine(Color.White.copy(alpha = .42f),
-                                androidx.compose.ui.geometry.Offset(0f, center.y),
-                                androidx.compose.ui.geometry.Offset(size.width, center.y), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-                            if (fraction > 0f) drawLine(Color.White,
-                                androidx.compose.ui.geometry.Offset(0f, center.y),
-                                androidx.compose.ui.geometry.Offset(size.width * fraction, center.y), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-                        }
                     })
-                Text(chatMediaDuration(selectedDuration), color = Color.White, style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp))
-                IconButton({
-                    if (draftPreview) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    muted = !muted
-                    player.volume = if (muted) 0f else 1f
-                    interact()
-                }, Modifier.size(40.dp)) {
-                    Icon(painterResource(if (muted) R.drawable.ic_media_mute else R.drawable.ic_media_volume),
-                        if (muted) "Unmute video" else "Mute video", Modifier.size(18.dp), Color.White)
+                Row(Modifier.width(sideWidth), verticalAlignment = Alignment.CenterVertically) {
+                    Text(chatMediaDuration(selectedDuration), Modifier.weight(1f), color = Color.White,
+                        style = timeStyle, maxLines = 1)
+                    IconButton({
+                        if (draftPreview) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        muted = !muted
+                        player.volume = if (muted) 0f else 1f
+                        interact()
+                    }, Modifier.size(40.dp)) {
+                        Icon(painterResource(if (muted) R.drawable.ic_media_mute else R.drawable.ic_media_volume),
+                            if (muted) "Unmute video" else "Mute video", Modifier.size(18.dp), Color.White)
+                    }
                 }
             }
         }

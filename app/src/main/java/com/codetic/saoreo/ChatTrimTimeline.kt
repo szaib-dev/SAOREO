@@ -4,8 +4,9 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -20,6 +21,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -106,44 +108,61 @@ internal fun ChatTrimTimeline(frames: List<Bitmap>, duration: Long, range: Draft
                 CustomAccessibilityAction("Move end earlier") { accessibleMove(DraftTrimEdge.END, -500) },
                 CustomAccessibilityAction("Move end later") { accessibleMove(DraftTrimEdge.END, 500) })
         }
+        .then(if (enabled) Modifier.systemGestureExclusion() else Modifier)
         .pointerInput(duration, enabled) {
             if (!enabled) return@pointerInput
-            detectTapGestures { touch ->
-                val position = (touch.x / size.width.coerceAtLeast(1) * total).toLong()
-                latestSeek(position.coerceIn(latestRange.start, latestRange.end))
-            }
-        }
-        .pointerInput(duration, enabled) {
-            if (!enabled) return@pointerInput
-            var edge = DraftTrimEdge.SCRUB
-            var working = latestRange
-            detectDragGestures(onDragStart = { touch ->
-                latestDragging(true)
-                working = latestRange
-                val left = size.width * working.start.toFloat() / total
-                val right = size.width * working.end.toFloat() / total
-                val leftDistance = abs(touch.x - left)
-                val rightDistance = abs(touch.x - right)
+            awaitEachGesture {
+                val down = awaitFirstDown(pass = PointerEventPass.Initial)
+                val inset = 8.5.dp.toPx().coerceAtMost(size.width / 2f)
+                val travel = (size.width - 2 * inset).coerceAtLeast(1f)
+                var working = latestRange
+                val left = inset + travel * working.start.toFloat() / total
+                val right = inset + travel * working.end.toFloat() / total
                 val hit = 26.dp.toPx()
-                edge = when {
-                    leftDistance <= hit && leftDistance <= rightDistance -> DraftTrimEdge.START
-                    rightDistance <= hit -> DraftTrimEdge.END
+                val startDistance = abs(down.position.x - left)
+                val endDistance = abs(down.position.x - right)
+                val edge = when {
+                    startDistance <= hit && startDistance <= endDistance -> DraftTrimEdge.START
+                    endDistance <= hit -> DraftTrimEdge.END
                     else -> DraftTrimEdge.SCRUB
                 }
-                if (edge != DraftTrimEdge.SCRUB) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            }, onDragEnd = {
-                if (edge != DraftTrimEdge.SCRUB) latestFinish(working, edge)
-                latestDragging(false)
-            }, onDragCancel = {
-                if (edge != DraftTrimEdge.SCRUB) latestFinish(working, edge)
-                latestDragging(false)
-            }) { change, _ ->
-                change.consume()
-                val position = (change.position.x / size.width.coerceAtLeast(1) * total).toLong().coerceIn(0L, duration)
-                if (edge == DraftTrimEdge.SCRUB) latestSeek(position.coerceIn(working.start, working.end))
-                else {
-                    working = moveTrimEdge(working, edge, position, duration)
-                    latestChange(working, edge)
+                val anchor = when (edge) {
+                    DraftTrimEdge.START -> left
+                    DraftTrimEdge.END -> right
+                    DraftTrimEdge.SCRUB -> down.position.x
+                }
+                var dragging = false
+                if (edge != DraftTrimEdge.SCRUB) down.consume()
+                try {
+                    val pass = if (edge == DraftTrimEdge.SCRUB) PointerEventPass.Main else PointerEventPass.Initial
+                    do {
+                        val change = awaitPointerEvent(pass).changes.firstOrNull { it.id == down.id } ?: break
+                        if (change.isConsumed) break
+                        val delta = change.position.x - down.position.x
+                        val position = ((anchor + delta - inset) / travel * total).toLong().coerceIn(0L, duration)
+                        if (!change.pressed) {
+                            if (dragging && edge != DraftTrimEdge.SCRUB) latestFinish(working, edge)
+                            else if (!dragging) latestSeek(position.coerceIn(working.start, working.end))
+                            change.consume()
+                            break
+                        }
+                        if (!dragging && abs(delta) >= if (edge == DraftTrimEdge.SCRUB) viewConfiguration.touchSlop else 2.dp.toPx()) {
+                            dragging = true
+                            latestDragging(true)
+                            if (edge != DraftTrimEdge.SCRUB)
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                        if (dragging) {
+                            change.consume()
+                            if (edge == DraftTrimEdge.SCRUB) latestSeek(position.coerceIn(working.start, working.end))
+                            else {
+                                working = moveTrimEdge(working, edge, position, duration)
+                                latestChange(working, edge)
+                            }
+                        }
+                    } while (true)
+                } finally {
+                    if (dragging) latestDragging(false)
                 }
             }
         }) {
@@ -151,15 +170,17 @@ internal fun ChatTrimTimeline(frames: List<Bitmap>, duration: Long, range: Draft
             frames.forEach { frame -> Image(frame.asImageBitmap(), null, Modifier.weight(1f).fillMaxHeight(), contentScale = ContentScale.Crop) }
         }
         Canvas(Modifier.fillMaxSize()) {
-            val left = (size.width * range.start.toDouble() / total).toFloat().coerceIn(0f, size.width)
-            val right = (size.width * range.end.toDouble() / total).toFloat().coerceIn(left, size.width)
+            val handleWidth = 17.dp.toPx().coerceAtMost(size.width)
+            val inset = handleWidth / 2
+            val travel = size.width - handleWidth
+            val left = inset + travel * range.start.toFloat() / total
+            val right = inset + travel * range.end.toFloat() / total
             drawRect(Color.Black.copy(alpha = .68f), size = Size(left, size.height))
             drawRect(Color.Black.copy(alpha = .68f), Offset(right, 0f), Size(size.width - right, size.height))
             val stroke = 2.dp.toPx()
             drawRoundRect(accent, topLeft = Offset(left + stroke / 2, stroke / 2),
                 size = Size((right - left - stroke).coerceAtLeast(0f), size.height - stroke),
                 cornerRadius = CornerRadius(8.dp.toPx()), style = Stroke(stroke))
-            val handleWidth = 17.dp.toPx()
             val handleHeight = size.height - 4.dp.toPx()
             val y = (size.height - handleHeight) / 2
             for (x in listOf(left - handleWidth / 2, right - handleWidth / 2)) {

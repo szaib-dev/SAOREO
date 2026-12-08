@@ -57,6 +57,7 @@ internal fun ChatVoiceControls(
     val currentLock by rememberUpdatedState(lock)
     val currentCancelGesture by rememberUpdatedState(cancelGesture)
     val colors = MaterialTheme.colorScheme
+    val tones = premiumChatColors()
     var discardDirection by remember { mutableIntStateOf(0) }
     var dropFrom by remember { mutableStateOf(Offset.Zero) }
     val drop = remember { Animatable(0f) }
@@ -176,13 +177,13 @@ internal fun ChatVoiceControls(
             ) {
                 val scale = holdScale * (1f - .65f * dropFraction)
                 Box(Modifier.size(44.dp).graphicsLayer { scaleX = scale; scaleY = scale }
-                    .background(colors.primary, CircleShape), contentAlignment = Alignment.Center) {
-                    Icon(painterResource(R.drawable.ic_mic), null, Modifier.size(18.dp), tint = colors.onPrimary)
+                    .background(tones.composerAction, CircleShape).border(1.dp, tones.outline, CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(painterResource(R.drawable.ic_mic), null, Modifier.size(18.dp), tint = tones.composerActionTint)
                 }
             }
         }
     } else {
-        FilledIconButton(send, modifier = Modifier.size(44.dp)) {
+        FilledIconButton(send, modifier = Modifier.size(44.dp), colors = chatComposerActionColors()) {
             Icon(Icons.AutoMirrored.Outlined.Send, "Send voice note", Modifier.size(17.dp))
         }
     }

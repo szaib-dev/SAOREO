@@ -19,7 +19,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 internal enum class MediaAutoDownload(val label: String) {
-    Never("Never"), Unmetered("Unmetered networks"), Always("Any connection")
+    Always("Wi-Fi and mobile data"), Unmetered("Wi-Fi only"), Never("Off")
 }
 
 @Composable
@@ -51,6 +51,7 @@ internal fun PairedStoragePage(pairing: TogetherPairing, back: () -> Unit) {
     val scope = rememberCoroutineScope()
     var sizes by remember { mutableStateOf(Triple(0L, 0L, 0L)) }
     var auto by remember { mutableStateOf(pairing.mediaDownload()) }
+    var gallery by remember { mutableStateOf(pairing.saveReceivedMediaToGallery()) }
     var password by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var instruction by remember { mutableStateOf<String?>(null) }
@@ -101,6 +102,12 @@ internal fun PairedStoragePage(pairing: TogetherPairing, back: () -> Unit) {
                 Text(policy.label)
             }
         }
+        TogetherSettingRow("Save received media to Gallery", R.drawable.ic_profile_image, trailing = {
+            TogetherSettingToggle("Save received media to Gallery", gallery, {
+                gallery = it
+                pairing.saveReceivedMediaToGallery(it)
+            })
+        })
         TogetherSettingSection("Encrypted backup") {
             Text("Includes this conversation, call history and locally downloaded attachments.")
             Button({ operation = false }, enabled = !busy && pairing.conversationId != null) { Text("Create backup") }

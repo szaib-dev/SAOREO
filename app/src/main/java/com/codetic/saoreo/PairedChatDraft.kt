@@ -158,7 +158,8 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
 @Composable
 internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCaption: (String) -> Unit,
     submitting: Boolean, sendError: String?,
-    add: () -> Unit, remove: (Uri) -> Unit, replace: (Uri, Uri) -> Unit, close: () -> Unit, send: () -> Unit) {
+    add: () -> Unit, remove: (Uri) -> Unit, replace: (Uri, Uri) -> Unit, close: () -> Unit, send: () -> Unit,
+    originalQuality: Boolean = false, changeQuality: (Boolean) -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -168,6 +169,9 @@ internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCa
     val mime = remember(current) { context.contentResolver.getType(current).orEmpty() }
     val video = mime.startsWith("video/")
     val photo = mime.startsWith("image/")
+    val offerQuality = remember(items) { items.any {
+        context.contentResolver.getType(it)?.substringBefore('/') in setOf("video", "image")
+    } }
     var expandedPreview by remember(current) { mutableStateOf(false) }
     var toolsMenu by remember(current) { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -184,23 +188,15 @@ internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCa
     } }
     var range by remember(current, duration) { mutableStateOf(DraftTrimRange(0, duration)) }
     var previewSeek by remember(current) { mutableStateOf<DraftPreviewSeek?>(null) }
-    var draggingTimeline by remember(current) { mutableStateOf(false) }
     fun seek(position: Long) { previewSeek = DraftPreviewSeek(position, (previewSeek?.revision ?: 0L) + 1L) }
-    LaunchedEffect(timeline.keyframes, draggingTimeline) {
-        if (video && !draggingTimeline && timeline.keyframes.isNotEmpty() && range.start > 0L) {
-            val snapped = previousTrimKeyframe(range.start, timeline.keyframes)
-            if (snapped != range.start) { range = range.copy(start = snapped); seek(snapped) }
-        }
-    }
     val changedRange = video && duration > 0 && (range.start != 0L || range.end != duration)
     fun resetTrim() { range = DraftTrimRange(0, duration) }
     fun back() { if (!busy) { if (expandedPreview) expandedPreview = false else if (changedRange) resetTrim() else close() } }
     fun applyEdit() {
         if (busy) return
         if (video && !changedRange) return
-        val selectedRange = if (video && timeline.keyframes.isNotEmpty())
-            range.copy(start = previousTrimKeyframe(range.start, timeline.keyframes)) else range
-        if (video && selectedRange.start == 0L && selectedRange.end == duration) { range = selectedRange; return }
+        val selectedRange = range
+        val copyVideo = selectedRange.start == 0L || selectedRange.start in timeline.keyframes
         editingFile = true
         error = null
         scope.launch {
@@ -208,7 +204,7 @@ internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCa
                 val output = withContext(Dispatchers.IO) {
                     val (file, uri) = chatDraftFile(context, if (video) ".mp4" else ".jpg")
                     try {
-                        if (video) trimChatVideo(context, current, file, selectedRange.start, selectedRange.end)
+                        if (video) exportChatTrim(context, current, file, selectedRange, copyVideo)
                         else {
                             val source = ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, current)) { decoder, info, _ ->
                                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
@@ -226,7 +222,10 @@ internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCa
                 }
                 replace(current, output)
             } catch (cancel: CancellationException) { throw cancel }
-            catch (_: Exception) { error = "Couldn’t edit this attachment." }
+            catch (_: Exception) {
+                error = if (video) "Couldn’t trim this video. Check available storage or try a different range."
+                    else "Couldn’t rotate this photo."
+            }
             finally { editingFile = false }
         }
     }
@@ -244,6 +243,13 @@ internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCa
                     }
                     Text("${index.coerceIn(items.indices) + 1} of ${items.size}", Modifier.weight(1f).padding(start = 3.dp),
                         style = MaterialTheme.typography.titleMedium)
+                    if (offerQuality) FilledIconToggleButton(checked = originalQuality, onCheckedChange = changeQuality,
+                        modifier = Modifier.size(42.dp).semantics { contentDescription = "HD original quality" }, enabled = !busy,
+                        colors = IconButtonDefaults.filledIconToggleButtonColors(containerColor = Color(0xff25282a),
+                            contentColor = Color.White, checkedContainerColor = MaterialTheme.colorScheme.primary,
+                            checkedContentColor = MaterialTheme.colorScheme.onPrimary)) {
+                        Text("HD", style = MaterialTheme.typography.labelLarge)
+                    }
                     if (video || photo) DraftTool(if (expandedPreview) "Exit expanded preview" else "Expand preview", enabled = !busy,
                         action = { expandedPreview = !expandedPreview }) {
                         Icon(painterResource(if (expandedPreview) R.drawable.ic_room_exit_fullscreen else R.drawable.ic_room_fullscreen), null, Modifier.size(21.dp))
@@ -270,16 +276,16 @@ internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCa
                 }
                 AnimatedVisibility(video && duration > 0 && !expandedPreview,
                     enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 3.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Column(Modifier.fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.systemGestures.only(WindowInsetsSides.Horizontal))
+                        .padding(horizontal = 6.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         ChatTrimTimeline(timeline.frames, duration, range, !busy, onRangeChange = { next, edge ->
                             range = next
                             seek(if (edge == DraftTrimEdge.START) next.start else next.end.coerceAtLeast(1L) - 1L)
                         }, onSeek = ::seek, onFinish = { next, edge ->
-                            val snapped = if (edge == DraftTrimEdge.START && timeline.keyframes.isNotEmpty())
-                                next.copy(start = previousTrimKeyframe(next.start, timeline.keyframes)) else next
-                            range = snapped
-                            if (edge == DraftTrimEdge.START) seek(snapped.start)
-                        }, onDraggingChanged = { draggingTimeline = it })
+                            range = next
+                            if (edge == DraftTrimEdge.START) seek(next.start)
+                        })
                     }
                 }
                 if (!expandedPreview) {
@@ -290,7 +296,7 @@ internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCa
                         estimateTrimBytes(bytes, duration, range, timeline.byteBuckets, timeline.bucketMillis)) else Formatter.formatShortFileSize(context, bytes) }
                     Column(Modifier.weight(1f)) {
                         Text(listOfNotNull(time, size).joinToString(" · "), color = Color(0xffbec3c5), style = MaterialTheme.typography.labelMedium)
-                        if (changedRange) Text("Estimated size · lossless trim", color = Color(0xffbec3c5), style = MaterialTheme.typography.labelSmall)
+                        if (changedRange) Text("Estimated size", color = Color(0xffbec3c5), style = MaterialTheme.typography.labelSmall)
                     }
                     if (video && duration > 0) FilledTonalButton(onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); applyEdit() },
                         modifier = Modifier.semantics { contentDescription = "Apply trim" }, enabled = !busy && changedRange,
@@ -408,7 +414,8 @@ private suspend fun readDraftTimeline(context: Context, uri: Uri, duration: Long
     return DraftTimelineInfo(frames, keyframes, byteBuckets.takeIf { scanned && it.sum() > 0 } ?: longArrayOf(), bucketMillis)
 }
 
-private fun trimChatVideo(context: Context, input: Uri, output: File, start: Long, end: Long) {
+private suspend fun trimChatVideo(context: Context, input: Uri, output: File, start: Long, end: Long) {
+    val job = currentCoroutineContext()
     val extractor = MediaExtractor()
     try {
         extractor.setDataSource(context, input, null)
@@ -441,6 +448,7 @@ private fun trimChatVideo(context: Context, input: Uri, output: File, start: Lon
             muxer.start()
             started = true
             while (extractor.sampleTrackIndex >= 0) {
+                job.ensureActive()
                 val time = extractor.sampleTime
                 val track = tracks.getValue(extractor.sampleTrackIndex)
                 if (time in anchor until end * 1000) {
@@ -456,6 +464,21 @@ private fun trimChatVideo(context: Context, input: Uri, output: File, start: Lon
             try { if (started) muxer.stop() } finally { muxer.release() }
         }
     } finally { extractor.release() }
+}
+
+internal suspend fun exportChatTrim(context: Context, input: Uri, output: File, range: DraftTrimRange, copyVideo: Boolean) {
+    if (copyVideo) {
+        try {
+            trimChatVideo(context, input, output, range.start, range.end)
+            verifyDownloadedMedia(output, "video/mp4", requireAudio = false)
+            return
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { output.delete() }
+    }
+    withLocalChatMedia(context, input) { source ->
+        exportSection(context, source.path, output, MediaSection(range.start, range.end),
+            Choice("chat-trim", null, "mp4", null), 160, loopback = false, localFormats = CHAT_VIDEO_FORMATS)
+    }
 }
 
 @Composable

@@ -24,9 +24,12 @@ import kotlinx.coroutines.launch
 internal const val EXTRA_PAIR_ANSWER = "com.codetic.saoreo.PAIR_ANSWER"
 internal const val EXTRA_SHOW_RING = "com.codetic.saoreo.SHOW_RING"
 
-internal fun togetherCallAlertsAllowed(context: Context): Boolean =
+internal fun togetherCallPopupAllowed(context: Context): Boolean =
     context.getSystemService(NotificationManager::class.java).currentInterruptionFilter ==
-        NotificationManager.INTERRUPTION_FILTER_ALL &&
+        NotificationManager.INTERRUPTION_FILTER_ALL
+
+internal fun togetherCallAlertsAllowed(context: Context): Boolean =
+    togetherCallPopupAllowed(context) &&
         context.getSystemService(AudioManager::class.java).ringerMode == AudioManager.RINGER_MODE_NORMAL
 
 class TogetherBootReceiver : BroadcastReceiver() {
@@ -92,10 +95,23 @@ internal object TogetherIncomingNotifications {
                 AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build())
             enableVibration(true)
         })
-        // Let SystemUI apply DND and priority exceptions to the regular ringtone channel.
-        val quiet = ring.silent || pairing.state.value.visible ||
-            context.getSystemService(AudioManager::class.java).ringerMode == AudioManager.RINGER_MODE_SILENT
-        val channel = if (quiet) SILENT_RING else RING_CHANNEL
+        val watch = ring.kind == PairKind.WATCH
+        val quiet = ring.silent || pairing.state.value.visible || (!watch && !togetherCallPopupAllowed(context))
+        val ringerMode = context.getSystemService(AudioManager::class.java).ringerMode
+        val channel = when {
+            quiet || (watch && ringerMode == AudioManager.RINGER_MODE_SILENT) -> SILENT_RING
+            !watch && ringerMode == AudioManager.RINGER_MODE_SILENT -> MUTED_CALL
+            !watch && ringerMode == AudioManager.RINGER_MODE_VIBRATE -> VIBRATING_CALL
+            else -> RING_CHANNEL
+        }
+        if (channel == MUTED_CALL || channel == VIBRATING_CALL) {
+            val name = if (channel == MUTED_CALL) "Together calls in Silent mode" else "Together calls in Vibrate mode"
+            notifications.createNotificationChannel(NotificationChannel(channel, name, NotificationManager.IMPORTANCE_HIGH).apply {
+                setSound(null, null)
+                if (channel == VIBRATING_CALL) vibrationPattern = TogetherVibration.incomingPattern
+                enableVibration(channel == VIBRATING_CALL)
+            })
+        }
         if (notifications.getNotificationChannel(channel).importance == NotificationManager.IMPORTANCE_NONE) {
             Log.i("TogetherDelivery", "event=notification_skipped call_id=${ring.id} reason=channel_blocked")
             return false
@@ -117,8 +133,7 @@ internal object TogetherIncomingNotifications {
                 .putExtra("pairAnswerNonce", answer?.let(pairing::notificationAnswerToken))
                 .putExtra(EXTRA_SHOW_RING, showRing), pendingFlags)
         val answer = openTogether(4, ring.id)
-        val watch = ring.kind == PairKind.WATCH
-        val fullScreen = !watch && allowFullscreen && !quiet && !alreadyPosted && togetherCallAlertsAllowed(context) &&
+        val fullScreen = !watch && allowFullscreen && !quiet && !alreadyPosted && togetherCallPopupAllowed(context) &&
             notifications.getNotificationChannel(channel).importance >= NotificationManager.IMPORTANCE_HIGH &&
             (Build.VERSION.SDK_INT < 34 || notifications.canUseFullScreenIntent())
         fun buildNotification(useFullScreen: Boolean): Notification {
@@ -193,6 +208,12 @@ internal object TogetherIncomingNotifications {
     fun isPosted(context: Context, id: String) =
         isPosted(context.getSystemService(NotificationManager::class.java), id)
 
+    fun vibratingNotificationPosted(context: Context, id: String): Boolean =
+        context.getSystemService(NotificationManager::class.java).activeNotifications.any {
+            it.id == RING_ID && it.notification.channelId == VIBRATING_CALL &&
+                it.notification.extras.getString(RING_KEY) == id
+        }
+
     private fun isPosted(manager: NotificationManager, id: String) = manager.activeNotifications.any {
         it.id == RING_ID && it.notification.extras.getString(RING_KEY) == id
     }
@@ -201,6 +222,8 @@ internal object TogetherIncomingNotifications {
     private const val RING_QUIET_KEY = "saoreo.ring-quiet"
     const val RING_CHANNEL = "together-incoming"
     private const val SILENT_RING = "together-incoming-silent-v2"
+    private const val MUTED_CALL = "together-incoming-muted"
+    private const val VIBRATING_CALL = "together-incoming-vibrating"
     private const val RING_ID = 83
     private const val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 }
