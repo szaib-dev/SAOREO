@@ -4,6 +4,7 @@ internal enum class NotificationMedia(val singular: String, val plural: String) 
     Photo("Photo", "Photos"),
     Video("Video", "Videos"),
     Voice("Voice message", "Voice messages"),
+    Private("Private media", "private attachments"),
     Attachment("Attachment", "Attachments");
 
     fun label(count: Int, mixed: Boolean) = when {
@@ -16,6 +17,7 @@ internal enum class NotificationMedia(val singular: String, val plural: String) 
         fun from(mime: String?, voice: Boolean): NotificationMedia? = when {
             mime == null -> null
             voice -> Voice
+            mime == "application/x-saoreo-private" -> Private
             mime.startsWith("image/") -> Photo
             mime.startsWith("video/") -> Video
             else -> Attachment

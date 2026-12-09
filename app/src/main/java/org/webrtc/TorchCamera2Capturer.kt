@@ -7,7 +7,9 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.os.Build
 import android.util.Range
+import android.view.OrientationEventListener
 import android.view.Surface
 
 // WebRTC keeps its Camera2 session private. Supply a session for flash-equipped cameras
@@ -22,6 +24,30 @@ internal class TorchCamera2Capturer(
     @Volatile private var torchRequested = false
     private lateinit var texture: SurfaceTextureHelper
     private var torchSession: TorchSession? = null
+    @Volatile private var deviceAngle = OrientationEventListener.ORIENTATION_UNKNOWN
+    private val orientation = object : OrientationEventListener(context.applicationContext) {
+        override fun onOrientationChanged(angle: Int) {
+            deviceAngle = stableDeviceAngle(angle, deviceAngle)
+        }
+    }
+
+    override fun startCapture(width: Int, height: Int, framerate: Int) {
+        if (orientation.canDetectOrientation()) orientation.enable()
+        try { super.startCapture(width, height, framerate) }
+        catch (failure: RuntimeException) {
+            orientation.disable()
+            deviceAngle = OrientationEventListener.ORIENTATION_UNKNOWN
+            throw failure
+        }
+    }
+
+    override fun stopCapture() {
+        try { super.stopCapture() }
+        finally {
+            orientation.disable()
+            deviceAngle = OrientationEventListener.ORIENTATION_UNKNOWN
+        }
+    }
 
     override fun initialize(helper: SurfaceTextureHelper, context: Context, observer: CapturerObserver) {
         texture = helper
@@ -44,16 +70,37 @@ internal class TorchCamera2Capturer(
         val captureWidth = format?.width ?: minOf(width, 1280)
         val captureHeight = format?.height ?: minOf(height, 720)
         val captureFps = minOf(fps, (format?.framerate?.max ?: 30_000) / 1000)
-        if (name !in flashCameras) {
+        val manager = context.getSystemService(CameraManager::class.java)
+        val characteristics = runCatching { manager.getCameraCharacteristics(name) }.getOrNull()
+        // Both Camera2 session types retain WebRTC's texture and front-camera transform.
+        // Resolve orientation per lens from the physical sensor, independently of the display.
+        val portrait = PortraitCameraFrames(
+            characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION),
+            characteristics?.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT,
+        )
+        val portraitEvents = object : CameraSession.Events by events {
+            override fun onFrameCaptured(session: CameraSession, frame: VideoFrame) {
+                portrait.deliver(frame, deviceAngle) { events.onFrameCaptured(session, it) }
+            }
+        }
+        if (name !in flashCameras && (characteristics == null ||
+                !canBoostLowLight(characteristics) && !canDenoise(characteristics))) {
             torchSession = null
-            super.createCameraSession(callback, events, context, helper, name, captureWidth, captureHeight, captureFps)
+            super.createCameraSession(callback, portraitEvents, context, helper, name, captureWidth, captureHeight, captureFps)
             return
         }
-        val manager = context.getSystemService(CameraManager::class.java)
-        val session = TorchSession(callback, events, context, manager, helper, name)
+        val session = TorchSession(callback, portraitEvents, context, manager, helper, name)
         torchSession = session
         session.open(captureWidth, captureHeight, captureFps)
     }
+
+    private fun canBoostLowLight(characteristics: CameraCharacteristics): Boolean =
+        Build.VERSION.SDK_INT >= 35 && characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
+            ?.contains(CaptureRequest.CONTROL_AE_MODE_ON_LOW_LIGHT_BOOST_BRIGHTNESS_PRIORITY) == true
+
+    private fun canDenoise(characteristics: CameraCharacteristics): Boolean =
+        characteristics.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+            ?.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) == true
 
     private inner class TorchSession(
         private val callback: CameraSession.CreateSessionCallback,
@@ -71,6 +118,7 @@ internal class TorchCamera2Capturer(
         private var started = false
         private var stopped = false
         private var torchApplied = false
+        private var enhancementsRejected = false
         private lateinit var characteristics: CameraCharacteristics
         private lateinit var size: Size
         private lateinit var fpsRange: Range<Int>
@@ -162,7 +210,7 @@ internal class TorchCamera2Capturer(
         }
 
         fun updateTorch() {
-            val enabled = torchRequested
+            val enabled = torchRequested && name in flashCameras
             if (capture == null || stopped || enabled == torchApplied) return
             try {
                 repeatCapture(enabled)
@@ -173,9 +221,24 @@ internal class TorchCamera2Capturer(
 
         private fun repeatCapture(enabled: Boolean) {
             val builder = requireNotNull(request)
-            builder.set(CaptureRequest.FLASH_MODE,
+            val session = requireNotNull(capture)
+            if (name in flashCameras) builder.set(CaptureRequest.FLASH_MODE,
                 if (enabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
-            requireNotNull(capture).setRepeatingRequest(builder.build(), null, handler)
+            val boost = !enabled && fpsRange.upper <= 30 && !enhancementsRejected && canBoostLowLight(characteristics)
+            val denoise = !enhancementsRejected && canDenoise(characteristics)
+            try {
+                if (boost) builder.set(CaptureRequest.CONTROL_AE_MODE,
+                    CaptureRequest.CONTROL_AE_MODE_ON_LOW_LIGHT_BOOST_BRIGHTNESS_PRIORITY)
+                else builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                if (denoise) builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+                session.setRepeatingRequest(builder.build(), null, handler)
+            } catch (error: IllegalArgumentException) {
+                if (!boost && !denoise) throw error
+                enhancementsRejected = true
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, null)
+                session.setRepeatingRequest(builder.build(), null, handler)
+            }
             torchApplied = enabled
         }
 

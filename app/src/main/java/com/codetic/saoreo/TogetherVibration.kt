@@ -17,8 +17,16 @@ internal object TogetherVibration {
         context.getSystemService(NotificationManager::class.java).currentInterruptionFilter ==
         NotificationManager.INTERRUPTION_FILTER_ALL
 
+    fun recordingUsesHaptics(context: Context): Boolean =
+        context.getSystemService(AudioManager::class.java).ringerMode != AudioManager.RINGER_MODE_NORMAL
+
     fun recordingStarted(context: Context) {
-        vibrate(context, VibrationEffect.createOneShot(22, 100), VibrationAttributes.USAGE_TOUCH)
+        vibrate(context, VibrationEffect.createOneShot(22, 110), VibrationAttributes.USAGE_TOUCH, recording = true)
+    }
+
+    fun recordingReleased(context: Context) {
+        if (recordingUsesHaptics(context))
+            vibrate(context, VibrationEffect.createOneShot(14, 90), VibrationAttributes.USAGE_TOUCH, recording = true)
     }
 
     fun callEnded(context: Context) {
@@ -29,8 +37,8 @@ internal object TogetherVibration {
     fun incoming(context: Context): (() -> Unit)? =
         vibrate(context, VibrationEffect.createWaveform(incomingPattern, 0), VibrationAttributes.USAGE_RINGTONE)
 
-    private fun vibrate(context: Context, effect: VibrationEffect, usage: Int): (() -> Unit)? {
-        if (!allowed(context)) return null
+    private fun vibrate(context: Context, effect: VibrationEffect, usage: Int, recording: Boolean = false): (() -> Unit)? {
+        if (!recording && !allowed(context)) return null
         val vibrator = context.getSystemService(VibratorManager::class.java).defaultVibrator
         if (!vibrator.hasVibrator()) return null
         val attributes = VibrationAttributes.Builder().setUsage(usage).build()

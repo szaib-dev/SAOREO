@@ -24,7 +24,15 @@ import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
@@ -220,7 +228,6 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
     showCallHistory: (() -> Unit)?, headerSelection: ChatSelectionState?, callSession: String?,
     vanishBoundary: ((Boolean) -> Unit)? = null, since: Long? = null) {
     val theme = LocalPairedTheme.current
-    val wallpaper by pairing.appearance.wallpaper.collectAsStateWithLifecycle()
     val pairState by pairing.state.collectAsStateWithLifecycle()
     val callHistory by pairing.chat.calls.collectAsStateWithLifecycle()
     val allMessages by pairing.chat.messages.collectAsStateWithLifecycle()
@@ -229,7 +236,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
     }
     val messages = (if (callSession == null) allMessages else sessionMessages)
         .filter { since == null || it.time >= since }
-    var draft by rememberSaveable { mutableStateOf("") }
+    var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     var reply by remember { mutableStateOf<ChatReference?>(null) }
     var editing by remember { mutableStateOf<PairedMessage?>(null) }
     val selectionState = headerSelection ?: remember(pairing.conversationId) { ChatSelectionState() }
@@ -260,6 +267,9 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
     fun toggleSelection(item: PairedMessage) {
         val key = item.chatKey()
         selection = if (key in selection) selection - key else selection + key
+    }
+    fun selectMessage(item: PairedMessage) {
+        selection = selection + item.chatKey()
     }
     BackHandler(selection.isNotEmpty()) { selection = emptySet() }
     val recorder = remember(context) { ChatRecorder(context) }
@@ -341,6 +351,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
     DisposableEffect(floatingActivity) {
         onDispose { floatingActivity?.floatingChatLimitPx = null }
     }
+    var privateDraft by rememberSaveable { mutableStateOf(false) }
     var attachmentDraft by rememberSaveable { mutableStateOf<ArrayList<Uri>>(arrayListOf()) }
     var attachmentCaption by rememberSaveable { mutableStateOf("") }
     var originalQuality by rememberSaveable { mutableStateOf(false) }
@@ -349,6 +360,51 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
         togetherActivity?.showingExternalPicker = false
         if (uris.isNotEmpty()) attachmentDraft = ArrayList((attachmentDraft + uris).distinct())
     }
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val sharedStickers by pairing.chat.stickerLibrary.collectAsStateWithLifecycle()
+    val savedStickers by pairing.savedStickerLibrary.collectAsStateWithLifecycle()
+    val stickerLibrary = remember(savedStickers, sharedStickers) { savedStickers.pickerItems(sharedStickers) }
+    val pickerPrefs = remember(context, pairing.conversationId) {
+        ChatPickerPreferences(context, pairing.conversationId.orEmpty())
+    }
+    var showStickers by rememberSaveable { mutableStateOf(false) }
+    var emojiTab by remember(pickerPrefs) { mutableStateOf(pickerPrefs.emojiTab) }
+    var recentStickers by remember(pickerPrefs) { mutableStateOf(pickerPrefs.recent("stickers")) }
+    var recentEmoji by remember(pickerPrefs) { mutableStateOf(pickerPrefs.recent("emoji")) }
+    var importing by remember { mutableStateOf(false) }
+    var importError by remember { mutableStateOf<String?>(null) }
+
+    fun importStickers(uris: List<Uri> = emptyList()) {
+        if (importing) return
+        importing = true
+        importError = null
+        scope.launch {
+            try { pairing.syncImportedStickers(uris) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) {
+                importError = (failure as? java.io.IOException)?.message ?: "Couldn’t import stickers."
+            } finally { importing = false }
+        }
+    }
+    val pickStickers = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        togetherActivity?.showingExternalPicker = false
+        if (uris.isNotEmpty()) importStickers(uris.take(20))
+    }
+    fun openStickers() {
+        if (showStickers) {
+            showStickers = false
+        } else {
+            focusManager.clearFocus()
+            keyboard?.hide()
+            showStickers = true
+        }
+    }
+    LaunchedEffect(showStickers, pairing.conversationId) {
+        if (showStickers) importStickers()
+    }
+    BackHandler(showStickers && selection.isEmpty()) { showStickers = false }
+
     fun openAttachments() {
         togetherActivity?.showingExternalPicker = true
         try { pickFile.launch(arrayOf("*/*")) }
@@ -389,23 +445,39 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
         items = attachmentDraft, caption = attachmentCaption, changeCaption = { attachmentCaption = it },
         submitting = sending, sendError = attachmentError, originalQuality = originalQuality,
         changeQuality = { originalQuality = it; attachmentError = null },
-        add = ::openGallery, remove = { attachmentDraft = ArrayList(attachmentDraft - it) },
-        replace = { old, new -> attachmentDraft = ArrayList(attachmentDraft.map { if (it == old) new else it }) },
-        close = { attachmentDraft = arrayListOf(); attachmentCaption = ""; originalQuality = false; attachmentError = null },
+        privateBatch = privateDraft,
+        changePrivate = { privateDraft = it },
+        add = ::openGallery, remove = {
+            attachmentDraft = ArrayList(attachmentDraft - it)
+        },
+        replace = { old, new ->
+            attachmentDraft = ArrayList(attachmentDraft.map { if (it == old) new else it })
+        },
+        close = { attachmentDraft = arrayListOf(); privateDraft = false; attachmentCaption = ""; originalQuality = false; attachmentError = null },
         send = {
             val chosen = attachmentDraft.toList()
             val album = if (chosen.size > 1) java.util.UUID.randomUUID().toString().replace("-", "") else null
             val sendOriginal = originalQuality
+            val privateItems = if (privateDraft) chosen.toSet() else emptySet()
             sending = true
             attachmentError = null
             scope.launch {
                 try {
-                    if (sendOriginal && withContext(Dispatchers.IO) {
-                            chosen.any { (chatMediaSize(context, it) ?: 0) > CHAT_ATTACHMENT_MAX }
-                        }) {
-                        attachmentError = "HD keeps the original file. Choose files up to 24 MB each."
-                    } else if (pairing.sendAlbum(chosen, reply, attachmentCaption, album, callSession, sendOriginal)) {
+                    val overLimit = withContext(Dispatchers.IO) {
+                        chosen.firstNotNullOfOrNull { uri ->
+                            val size = chatMediaSize(context, uri) ?: return@firstNotNullOfOrNull null
+                            val hdVideo = sendOriginal && context.contentResolver.getType(uri)?.startsWith("video/") == true
+                            when {
+                                hdVideo && size > CHAT_HD_VIDEO_MAX -> "HD video can be up to 1 GB. Choose Normal or trim the video."
+                                size > CHAT_ATTACHMENT_MAX -> "Files can be up to 2 GB each."
+                                else -> null
+                            }
+                        }
+                    }
+                    if (overLimit != null) attachmentError = overLimit
+                    else if (pairing.sendAlbum(chosen, reply, attachmentCaption, album, callSession, sendOriginal, privateItems)) {
                         attachmentDraft = arrayListOf()
+                        privateDraft = false
                         attachmentCaption = ""
                         originalQuality = false
                         reply = null
@@ -435,11 +507,12 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
             }).sortedBy { it.time }
         }
     val list = rememberLazyListState()
-    LaunchedEffect(list, vanishBoundary, selection, search, reply, editing) {
+    LaunchedEffect(list, vanishBoundary, selectionState, search) {
         snapshotFlow { !list.canScrollForward && selection.isEmpty() && !search && reply == null && editing == null }
             .collect { vanishBoundary?.invoke(it) }
     }
     val originals = remember(messages) { messages.associateBy { it.chatKey() } }
+    val mediaGallery = remember(shown) { shown.filter { it.attachment?.isVisualMedia == true } }
     val albums = remember(shown) {
         shown.filter { !it.deleted && it.attachment?.isVisualMedia == true && it.attachment.album != null }
             .groupBy { it.outgoing to it.attachment?.album }
@@ -566,18 +639,29 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
         }
     }
     Box(modifier.fillMaxWidth()) {
-    if (LocalPairedDark.current && wallpaper == ChatWallpaperOption()) {
-        DefaultChatBackdrop(Modifier.matchParentSize())
-    } else {
-        ChatWallpaper(wallpaper, pairing.appearance.pictureSource, Modifier.matchParentSize())
-    }
+    ConversationBackdrop(pairing, Modifier.matchParentSize())
     Column(Modifier.fillMaxSize()) {
         if (search) OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(8.dp),
             label = { Text("Search conversation") }, singleLine = true)
         val messageBounds = if (floatingActivity == null) Modifier else Modifier.onGloballyPositioned {
             floatingActivity.floatingChatLimitPx = it.boundsInRoot().bottom
         }
-        Box(Modifier.weight(1f).fillMaxWidth().then(messageBounds)) {
+        val dismissPickerOnTap = if (!showStickers) Modifier else Modifier.pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                do {
+                    val event = awaitPointerEvent(PointerEventPass.Final)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                    if ((change.position - down.position).getDistance() > viewConfiguration.touchSlop ||
+                        event.changes.count { it.pressed } > 1) return@awaitEachGesture
+                    if (!change.pressed) {
+                        showStickers = false
+                        return@awaitEachGesture
+                    }
+                } while (true)
+            }
+        }
+        Box(Modifier.weight(1f).fillMaxWidth().then(messageBounds).then(dismissPickerOnTap)) {
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
             item(key = "older") {
@@ -606,25 +690,31 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                     }
                 }
                 if (grouped && albumItems.isNotEmpty()) {
-                    val marked = albumItems.any { it.chatKey() in selection }
-                    ChatSelectionRow(item.outgoing, marked, highlighted == itemKey) {
-                        ChatAlbum(pairing, albumItems, item.outgoing, selection,
-                            select = ::toggleSelection, quote = {
+                    val keys = albumItems.map { it.chatKey() }.toSet()
+                    val marked = keys.all { it in selection }
+                    val selecting = selection.isNotEmpty()
+                    fun toggleAlbum() { selection = if (marked) selection - keys else selection + keys }
+                    fun selectAlbum() { selection = selection + keys }
+                    ChatSelectionRow(item.outgoing, marked, highlighted == itemKey,
+                        onHold = ::selectAlbum, onToggle = if (selecting) ::toggleAlbum else null) {
+                        ChatAlbum(pairing, albumItems, item.outgoing, selecting,
+                            select = ::toggleAlbum, hold = ::selectAlbum, quote = {
                                 item.reply?.let { reference ->
                                     ChatReplyPreview(pairing, reference, originals["${reference.outgoing}:${reference.id}"],
                                         pairState.partner, Modifier.fillMaxWidth().padding(5.dp),
                                         onOpen = if (selection.isEmpty()) { { openReply(reference) } } else null,
-                                        onSelect = { toggleSelection(item) })
+                                        onSelect = ::selectAlbum)
                                 }
                             })
                     }
                     return@itemsIndexed
                 }
                 if (item.call != null) {
-                    ChatSelectionRow(item.outgoing, itemKey in selection, highlighted == itemKey) {
+                    ChatSelectionRow(item.outgoing, itemKey in selection, highlighted == itemKey,
+                        onHold = { selectMessage(item) }, onToggle = if (selection.isNotEmpty()) { { toggleSelection(item) } } else null) {
                         ChatCallCard(item.call, pairState.partner,
                             if (selection.isEmpty()) showCallHistory ?: {} else { { toggleSelection(item) } },
-                            { toggleSelection(item) })
+                            { selectMessage(item) })
                     }
                     return@itemsIndexed
                 }
@@ -637,6 +727,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                 val marked = itemKey in selection
                 val visual = item.attachment?.isVisualMedia == true
                 val voice = item.attachment?.voice == true
+                val sticker = item.attachment?.sticker == true
                 val colors = MaterialTheme.colorScheme
                 val tones = premiumChatColors(item.outgoing)
                 val caption = visual && item.hasMediaCaption
@@ -659,34 +750,33 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                         drag = (drag + amount).coerceIn(0f, 78.dp.toPx())
                     }
                 }
-                ChatSelectionRow(item.outgoing, marked, highlighted == itemKey, reserveSelectionSpace = !voice) {
-                    Surface(Modifier.widthIn(max = 280.dp).then(swipe).offset { IntOffset(drag.roundToInt(), 0) }
-                        .combinedClickable(onClick = {
-                            when {
-                                selection.isNotEmpty() -> toggleSelection(item)
-                                !voice && item.status in setOf(-1, -3) -> pairing.retryMessage(item.id)
-                            }
-                        }, onDoubleClick = {
-                            if (selection.isEmpty() && !item.deleted)
-                                action(item, ChatAction.REACT, if (item.ownReaction == "👍") "" else "👍")
-                        }, onLongClick = { toggleSelection(item) }),
-                        border = BorderStroke(1.dp, when {
+                ChatSelectionRow(item.outgoing, marked, highlighted == itemKey, reserveSelectionSpace = !voice,
+                    transparentArtwork = sticker, onHold = { selectMessage(item) },
+                    onToggle = if (selection.isNotEmpty()) { { toggleSelection(item) } } else null) {
+                    Column(horizontalAlignment = if (item.outgoing) Alignment.End else Alignment.Start) {
+                    Surface(Modifier.widthIn(max = if (item.attachment == null) 340.dp else 280.dp).then(swipe).offset { IntOffset(drag.roundToInt(), 0) }
+                        .then(if (selection.isNotEmpty()) Modifier else Modifier.combinedClickable(onClick = {
+                            if (!voice && item.status in setOf(-1, -3)) pairing.retryMessage(item.id)
+                        }, onDoubleClick = if (item.deleted) null else { {
+                            action(item, ChatAction.REACT, if (item.ownReaction == "👍") "" else "👍")
+                        } }, onLongClick = { selectMessage(item) })),
+                        border = if (sticker) null else BorderStroke(1.dp, when {
                             voicePlaying -> tones.waveformActive.copy(alpha = .65f)
                             voice || caption -> tones.outline
                             item.outgoing && lightBubble -> Color.White.copy(alpha = .27f)
                             else -> colors.onSurface.copy(alpha = .07f)
                         }),
-                        shape = RoundedCornerShape(
+                        shape = if (sticker) androidx.compose.ui.graphics.RectangleShape else RoundedCornerShape(
                             topStart = bubbleRadius, topEnd = bubbleRadius,
                             bottomStart = bubbleRadius,
                             bottomEnd = bubbleRadius,
                         ),
-                        color = bubbleColor,
+                        color = if (sticker) Color.Transparent else bubbleColor,
                         contentColor = if (voice || caption) tones.text
                             else if (!item.outgoing) colors.onSurface
                             else if (Color(theme.bubble).luminance() > 0.43f) Color(0xff141a0a) else Color.White) {
                         val highlight = if (item.outgoing && !lightBubble) .04f else .11f
-                        val gradient = if (voice || caption) Modifier else Modifier.background(Brush.verticalGradient(listOf(
+                        val gradient = if (voice || caption || sticker) Modifier else Modifier.background(Brush.verticalGradient(listOf(
                             Color.White.copy(alpha = highlight), Color.Transparent, Color.Black.copy(alpha = .08f),
                         )))
                         Column(gradient.then(when {
@@ -700,27 +790,39 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                                         .then(if (visual) Modifier.padding(horizontal = 6.dp, vertical = 5.dp)
                                             else Modifier.padding(bottom = 4.dp)),
                                     onOpen = if (selection.isEmpty()) { { openReply(reference) } } else null,
-                                    onSelect = { toggleSelection(item) })
+                                    onSelect = { selectMessage(item) })
                             }
-                            if (item.attachment == null) Row(verticalAlignment = Alignment.Bottom,
-                                horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                                ChatLongMessage(item.body,
-                                    MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 19.sp, letterSpacing = 0.sp,
-                                        fontStyle = if (item.deleted) androidx.compose.ui.text.font.FontStyle.Italic else null),
-                                    colors.primary, bubbleColor, Modifier.weight(1f, fill = false),
-                                    interactive = selection.isEmpty() && !item.deleted, collapse = !search,
-                                    onSelect = { toggleSelection(item) },
-                                    onReact = { action(item, ChatAction.REACT, if (item.ownReaction == "👍") "" else "👍") },
-                                    onExpansion = { anchored = false })
-                                ChatMessageMetadata(item, bubbleColor, LocalContentColor.current)
+                            if (item.attachment == null) {
+                                val stacked = item.body.length > 34 || '\n' in item.body
+                                val body: @Composable (Modifier) -> Unit = { textModifier ->
+                                    ChatLongMessage(item.body,
+                                        MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 20.sp,
+                                            letterSpacing = 0.sp, fontStyle = if (item.deleted)
+                                                androidx.compose.ui.text.font.FontStyle.Italic else null),
+                                        colors.primary, bubbleColor, textModifier,
+                                        interactive = selection.isEmpty() && !item.deleted, collapse = !search,
+                                        onSelect = { selectMessage(item) },
+                                        onReact = { action(item, ChatAction.REACT, if (item.ownReaction == "👍") "" else "👍") },
+                                        onExpansion = { anchored = false })
+                                }
+                                if (stacked) Column {
+                                    body(Modifier)
+                                    Box(Modifier.align(Alignment.End).padding(top = 3.dp)) {
+                                        ChatMessageMetadata(item, bubbleColor, LocalContentColor.current)
+                                    }
+                                } else Row(verticalAlignment = Alignment.Bottom,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                    body(Modifier.weight(1f, fill = false))
+                                    ChatMessageMetadata(item, bubbleColor, LocalContentColor.current)
+                                }
                             }
                             else ChatAttachmentBubble(pairing, item, compact = true, interactive = selection.isEmpty(),
-                                gallery = shown.filter { it.attachment?.isVisualMedia == true }, onSelect = { toggleSelection(item) },
+                                gallery = mediaGallery, onSelect = { selectMessage(item) },
                                 onVoicePlayingChanged = { voicePlaying = it },
                                 visualCaption = if (caption) {
                                     {
                                         ChatMediaCaption(item, Modifier.fillMaxWidth(), interactive = selection.isEmpty(),
-                                            collapse = !search, onSelect = { toggleSelection(item) }, onExpansion = { anchored = false })
+                                            collapse = !search, onSelect = { selectMessage(item) }, onExpansion = { anchored = false })
                                     }
                                 } else null,
                                 mediaFooter = if (visual && !caption) {
@@ -729,16 +831,16 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                             if (!caption && item.hasMediaCaption) {
                                 ChatLongMessage(item.body, MaterialTheme.typography.bodyMedium, colors.primary, bubbleColor,
                                     Modifier.padding(horizontal = if (visual) 9.dp else 0.dp, vertical = 4.dp),
-                                    interactive = selection.isEmpty(), collapse = !search, onSelect = { toggleSelection(item) },
+                                    interactive = selection.isEmpty(), collapse = !search, onSelect = { selectMessage(item) },
                                     onExpansion = { anchored = false })
                             }
-                            if (item.reactions.isNotEmpty()) Text(item.reactions.joinToString(" "),
-                                modifier = if (visual) Modifier.padding(5.dp) else Modifier,
-                                style = MaterialTheme.typography.labelMedium)
-                            if (!visual && !voice && item.attachment != null) Box(Modifier.align(Alignment.End)) {
+                            if (!visual && !voice && !sticker && item.attachment != null) Box(Modifier.align(Alignment.End)) {
                                 ChatMessageMetadata(item, bubbleColor, LocalContentColor.current)
                             }
                         }
+                    }
+                    if (item.reactions.isNotEmpty()) ChatReactionBadge(item.reactions, item.ownReaction != null,
+                        onClick = { toggleSelection(item) })
                     }
                 }
             }
@@ -758,10 +860,13 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
         }
         }
         error?.let { Text(it, Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.error) }
+        val reactionTarget = if (selection.size == 1)
+            shown.firstOrNull { it.chatKey() in selection && !it.deleted && it.call == null }
+        else null
         editing?.let { item ->
             ListItem(headlineContent = { Text("Edit message") },
                 supportingContent = { Text(item.body, maxLines = 1) },
-                trailingContent = { TextButton({ draft = ""; editing = null }) { Text("Cancel") } })
+                trailingContent = { TextButton({ draft = TextFieldValue(); editing = null }) { Text("Cancel") } })
         }
         reply?.let { reference ->
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -770,57 +875,121 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                 IconButton({ reply = null }) { Icon(Icons.Outlined.Close, "Cancel reply") }
             }
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            if (voiceStage == VoiceStage.Idle || voiceStage == VoiceStage.Held) {
-                ChatComposerAttach(::openAttachments, enabled = voiceStage == VoiceStage.Idle && !sending && editing == null)
-            }
-            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                // Keep the focused field composed so recording gestures do not move the keyboard.
-                ChatMessageField(draft, {
-                    if (voiceStage == VoiceStage.Idle) {
-                        draft = it.take(2000)
-                        if (draft.isNotBlank()) pairing.typing()
-                    }
-                }, ::openCamera, Modifier.fillMaxWidth().graphicsLayer {
-                    alpha = if (voiceStage == VoiceStage.Idle) 1f else 0f
-                })
-                if (voiceStage != VoiceStage.Idle) ChatRecordingBar(voiceStage, voiceDraft?.duration ?: recordTime,
-                    liveLevels, { discardRecording(feedback = true) }, Modifier.fillMaxWidth(), cancelArmed = voiceCancelArmed)
-            }
-
-            if (voiceStage == VoiceStage.Idle && draft.isNotBlank()) FilledIconButton({
-                val text = draft
-                sending = true
-                scope.launch {
-                    try {
-                        val target = editing
-                        val sent = if (target == null) pairing.sendMessage(text, reply, callSession)
-                            else pairing.messageAction(target, ChatAction.EDIT, text)
-                        if (sent) {
-                            if (draft == text) draft = ""
-                            editing = null
-                            reply = null
-                            error = null
-                        } else error = "Secure chat unavailable. Connect to the updated Together server."
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { error = "Couldn’t save the message. Try again." }
-                    finally { sending = false }
+        Box(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp)
+                    .then(if (reactionTarget == null) Modifier else Modifier.alpha(0f).clearAndSetSemantics {}),
+                verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    // Keep the focused field composed so recording gestures do not move the keyboard.
+                    ChatMessageField(draft, {
+                        if (voiceStage == VoiceStage.Idle) {
+                            if (it.text.length <= 2000) {
+                                if (draft.text != it.text && it.text.isNotBlank()) pairing.typing()
+                                draft = it
+                            }
+                        }
+                    }, ::openCamera, Modifier.fillMaxWidth().graphicsLayer {
+                        alpha = if (voiceStage == VoiceStage.Idle) 1f else 0f
+                    }, openAttachments = ::openAttachments, openStickers = ::openStickers,
+                        onFieldFocus = { showStickers = false }, pickerOpen = showStickers,
+                        mediaEnabled = voiceStage == VoiceStage.Idle && !sending && editing == null && reactionTarget == null,
+                        textEnabled = reactionTarget == null)
+                    if (voiceStage != VoiceStage.Idle) ChatRecordingBar(voiceStage, voiceDraft?.duration ?: recordTime,
+                        liveLevels, { discardRecording(feedback = true) }, Modifier.fillMaxWidth(), cancelArmed = voiceCancelArmed)
                 }
-            }, Modifier.size(44.dp), enabled = !sending, colors = chatComposerActionColors()) {
-                Icon(Icons.AutoMirrored.Outlined.Send, "Send message", Modifier.size(17.dp))
-            } else ChatVoiceControls(voiceStage, allowRecording && !sending && editing == null,
-                press = { beginVoice(VoiceStage.Held) },
-                release = {
-                    if (voiceStage == VoiceStage.Held) {
-                        if (recorder.elapsed < 250) discardRecording() else sendRecording()
+
+                if (voiceStage == VoiceStage.Idle && draft.text.isNotBlank()) FilledIconButton({
+                    val text = draft.text
+                    sending = true
+                    scope.launch {
+                        try {
+                            val target = editing
+                            val sent = if (target == null) pairing.sendMessage(text, reply, callSession)
+                                else pairing.messageAction(target, ChatAction.EDIT, text)
+                            if (sent) {
+                                if (draft.text == text) draft = TextFieldValue()
+                                editing = null
+                                reply = null
+                                error = null
+                            } else error = "Secure chat unavailable. Connect to the updated Together server."
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { error = "Couldn’t save the message. Try again." }
+                        finally { sending = false }
+                    }
+                }, Modifier.size(44.dp), enabled = !sending && reactionTarget == null, colors = chatComposerActionColors()) {
+                    Icon(Icons.AutoMirrored.Outlined.Send, "Send message", Modifier.size(17.dp))
+                } else ChatVoiceControls(voiceStage, allowRecording && !sending && editing == null && reactionTarget == null,
+                    press = { beginVoice(VoiceStage.Held) },
+                    release = {
+                        if (voiceStage == VoiceStage.Held) {
+                            if (recorder.elapsed < 250) discardRecording() else sendRecording()
+                            TogetherVibration.recordingReleased(context)
+                        }
+                    },
+                    cancelHold = {
+                        if (voiceStage == VoiceStage.Held) {
+                            discardRecording(feedback = true)
+                            TogetherVibration.recordingReleased(context)
+                        }
+                    },
+                    lock = { if (voiceStage == VoiceStage.Held) voiceStage = VoiceStage.Locked },
+                    accessibleStart = { beginVoice(VoiceStage.Locked) },
+                    send = ::sendRecording,
+                    cancelGesture = { voiceCancelArmed = it },
+                )
+            }
+            if (reactionTarget != null) {
+                Box(Modifier.matchParentSize(), contentAlignment = Alignment.Center) {
+                    ChatReactionBar(reactionTarget.ownReaction) { value ->
+                        action(reactionTarget, ChatAction.REACT, if (reactionTarget.ownReaction == value) "" else value)
+                        selection = emptySet()
+                    }
+                }
+            }
+        }
+        if (showStickers && selection.isEmpty() && voiceStage == VoiceStage.Idle && editing == null) {
+            ChatExpressionPicker(
+                emojiTab, { emojiTab = it; pickerPrefs.emojiTab = it },
+                stickerLibrary, recentStickers, recentEmoji, importing, importError,
+                onImport = {
+                    togetherActivity?.showingExternalPicker = true
+                    try { pickStickers.launch(arrayOf("image/png", "image/webp", "image/gif", "image/jpeg", "application/zip", "application/octet-stream")) }
+                    catch (_: android.content.ActivityNotFoundException) {
+                        togetherActivity?.showingExternalPicker = false
+                        importError = "No file picker is available."
                     }
                 },
-                cancelHold = { if (voiceStage == VoiceStage.Held) discardRecording(feedback = true) },
-                lock = { if (voiceStage == VoiceStage.Held) voiceStage = VoiceStage.Locked },
-                accessibleStart = { beginVoice(VoiceStage.Locked) },
-                send = ::sendRecording,
-                cancelGesture = { voiceCancelArmed = it },
+                onSticker = { stickerItem ->
+                    val reference = reply
+                    showStickers = false
+                    scope.launch {
+                        try {
+                            if (pairing.sendSticker(stickerItem, reference, callSession)) {
+                                recentStickers = pickerPrefs.used("stickers", stickerItem.id)
+                                if (reply == reference) reply = null
+                                error = null
+                            } else error = "Secure chat is unavailable."
+                        } catch (cancel: CancellationException) { throw cancel }
+                        catch (_: Exception) { error = "Couldn’t send the sticker. Try again." }
+                    }
+                },
+                onDelete = { stickerIds ->
+                    scope.launch {
+                        try { pairing.removeSavedStickers(stickerIds) }
+                        catch (cancel: CancellationException) { throw cancel }
+                        catch (_: Exception) { importError = "Couldn’t delete this sticker." }
+                    }
+                },
+                onEmoji = { emoji ->
+                    val from = draft.selection.min
+                    val to = draft.selection.max
+                    val next = draft.text.replaceRange(from, to, emoji)
+                    if (next.length <= 2000) {
+                        draft = TextFieldValue(next, TextRange(from + emoji.length))
+                        recentEmoji = pickerPrefs.used("emoji", emoji)
+                        pairing.typing()
+                    }
+                }, pairing = pairing,
             )
         }
     }
@@ -851,7 +1020,7 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
                     }) { Text("Copy") }
                     if (item.outgoing && item.attachment == null) TextButton({
                         editing = item
-                        draft = item.body
+                        draft = TextFieldValue(item.body, TextRange(item.body.length))
                         reply = null
                         selected = null
                     }) { Text("Edit") }
@@ -899,7 +1068,8 @@ private fun PairedChatContent(pairing: TogetherPairing, modifier: Modifier, sear
 
 @Composable
 private fun ChatSelectionRow(outgoing: Boolean, marked: Boolean, highlighted: Boolean,
-    reserveSelectionSpace: Boolean = true, content: @Composable () -> Unit) {
+    reserveSelectionSpace: Boolean = true, transparentArtwork: Boolean = false, onHold: (() -> Unit)? = null, onToggle: (() -> Unit)? = null,
+    content: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val leading = if (outgoing) Alignment.CenterStart else Alignment.CenterEnd
     val shading = when {
@@ -907,7 +1077,35 @@ private fun ChatSelectionRow(outgoing: Boolean, marked: Boolean, highlighted: Bo
         highlighted -> colors.primary.copy(alpha = .24f)
         else -> Color.Transparent
     }
-    Box(Modifier.fillMaxWidth().background(shading, RoundedCornerShape(13.dp))
+    val currentHold by rememberUpdatedState(onHold)
+    val hold = if (onHold == null) Modifier else Modifier.pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val held = withTimeoutOrNull(maxOf(550L, viewConfiguration.longPressTimeoutMillis)) {
+                do {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull false
+                    if (!change.pressed || event.changes.count { it.pressed } > 1 ||
+                        (change.position - down.position).getDistance() > viewConfiguration.touchSlop) {
+                        return@withTimeoutOrNull false
+                    }
+                } while (true)
+            }
+            if (held == null) {
+                currentHold?.invoke()
+                do {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    event.changes.forEach { it.consume() }
+                } while (event.changes.any { it.pressed })
+            }
+        }
+    }
+    val shape = RoundedCornerShape(13.dp)
+    val highlight = if (transparentArtwork) {
+        if (marked || highlighted) Modifier.border(1.dp, colors.primary, shape) else Modifier
+    } else Modifier.background(shading, shape)
+    Box(Modifier.fillMaxWidth().then(highlight).then(hold)
+        .then(if (onToggle == null) Modifier else Modifier.clickable(onClick = onToggle))
         .semantics { selected = marked }) {
         val selectionSpace = if (reserveSelectionSpace || marked) 32.dp else 0.dp
         Box(Modifier.fillMaxWidth().padding(start = if (outgoing) selectionSpace else 0.dp,
@@ -991,8 +1189,10 @@ private fun ChatReplyPreview(
                 }
             }
         if (visual && original != null) {
-            Box(Modifier.size(60.dp, 43.dp).clip(shape).background(colors.surface), contentAlignment = Alignment.Center) {
-                if (!video) Icon(painterResource(R.drawable.ic_chat_photo), null, Modifier.size(17.dp), foreground)
+            val sticker = item?.sticker == true
+            Box(Modifier.size(60.dp, 43.dp).clip(shape)
+                .then(if (sticker) Modifier else Modifier.background(colors.surface)), contentAlignment = Alignment.Center) {
+                if (!video && !sticker) Icon(painterResource(R.drawable.ic_chat_photo), null, Modifier.size(17.dp), foreground)
                 ChatTilePreview(pairing, original, Modifier.fillMaxSize(), loadOriginal = false,
                     description = if (video) "Video thumbnail" else "Photo thumbnail")
                 if (video) Box(Modifier.size(22.dp).background(Color.Black.copy(alpha = .58f), CircleShape),
@@ -1006,27 +1206,47 @@ private fun ChatReplyPreview(
 
 
 @Composable
-internal fun ChatMessageField(value: String, change: (String) -> Unit, openCamera: () -> Unit, modifier: Modifier) {
+internal fun ChatMessageField(value: String, change: (String) -> Unit, openCamera: () -> Unit, modifier: Modifier,
+    openAttachments: (() -> Unit)? = null, mediaEnabled: Boolean = true) {
+    var field by remember { mutableStateOf(TextFieldValue(value)) }
+    ChatMessageField(field.copy(text = value), { field = it; change(it.text) }, openCamera, modifier,
+        openAttachments = openAttachments, mediaEnabled = mediaEnabled)
+}
+
+@Composable
+private fun ChatMessageField(value: TextFieldValue, change: (TextFieldValue) -> Unit, openCamera: () -> Unit,
+    modifier: Modifier, openAttachments: (() -> Unit)? = null, openStickers: (() -> Unit)? = null,
+    mediaEnabled: Boolean = true, onFieldFocus: () -> Unit = {}, pickerOpen: Boolean = false,
+    textEnabled: Boolean = true) {
     val colors = MaterialTheme.colorScheme
     val tones = premiumChatColors()
     val fieldStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, letterSpacing = 0.sp)
     Surface(modifier, shape = RoundedCornerShape(22.dp), color = tones.composerSurface,
         border = BorderStroke(1.dp, tones.outline)) {
-        Row(Modifier.heightIn(min = 44.dp).padding(start = 13.dp),
+        Row(Modifier.heightIn(min = 44.dp).padding(start = if (openStickers == null) 13.dp else 2.dp),
             verticalAlignment = Alignment.CenterVertically) {
+            if (openStickers != null) IconButton(openStickers, Modifier.size(44.dp), enabled = mediaEnabled) {
+                Icon(painterResource(if (pickerOpen) R.drawable.ic_close_picker else R.drawable.ic_chat_sticker),
+                    if (pickerOpen) "Close sticker and emoji picker" else "Stickers and emoji",
+                    Modifier.size(20.dp), tones.controlTint)
+            }
             BasicTextField(value, change, Modifier.weight(1f).padding(vertical = 6.dp)
+                .onFocusChanged { if (it.isFocused) onFieldFocus() }
                 .semantics { contentDescription = "Message" },
-                textStyle = fieldStyle.copy(color = colors.onSurface),
+                enabled = textEnabled, textStyle = fieldStyle.copy(color = colors.onSurface),
                 cursorBrush = SolidColor(colors.primary), maxLines = 4,
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                 decorationBox = { input ->
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-                        if (value.isEmpty()) Text("Message", color = tones.metadata,
+                        if (value.text.isEmpty()) Text("Message", color = tones.metadata,
                             style = fieldStyle)
                         input()
                     }
                 })
-            IconButton(openCamera, Modifier.size(44.dp)) {
+            if (openAttachments != null) IconButton(openAttachments, Modifier.size(44.dp), enabled = mediaEnabled) {
+                Icon(painterResource(R.drawable.ic_chat_attachment), "Attach files", Modifier.size(20.dp), tones.controlTint)
+            }
+            IconButton(openCamera, Modifier.size(44.dp), enabled = mediaEnabled) {
                 Icon(painterResource(R.drawable.ic_chat_photo), "Camera", Modifier.size(20.dp), tones.controlTint)
             }
         }
@@ -1039,39 +1259,59 @@ internal fun chatComposerActionColors(): IconButtonColors {
     return IconButtonDefaults.filledIconButtonColors(containerColor = tones.composerAction, contentColor = tones.composerActionTint)
 }
 
+private val PairedMessage.hasMediaCaption: Boolean
+    get() = attachment?.let { !it.voice && !it.sticker && body.isNotBlank() && body != it.name } == true
+
 @Composable
-internal fun ChatComposerAttach(open: () -> Unit, enabled: Boolean) {
+internal fun ChatReactionBar(selected: String?, react: (String) -> Unit) {
     val tones = premiumChatColors()
-    IconButton(open, Modifier.size(44.dp).clip(CircleShape).background(tones.composerSurface)
-        .border(1.dp, tones.outline, CircleShape), enabled = enabled,
-        colors = IconButtonDefaults.iconButtonColors(contentColor = tones.controlTint)) {
-        Icon(Icons.Outlined.Add, "Attach files", Modifier.size(20.dp))
+    Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp), contentAlignment = Alignment.Center) {
+        Surface(shape = RoundedCornerShape(22.dp), color = tones.composerSurface, border = BorderStroke(1.dp, tones.outline)) {
+            Row(Modifier.padding(horizontal = 3.dp, vertical = 2.dp).horizontalScroll(rememberScrollState())) {
+                for (emoji in chatReactions) {
+                    IconButton({ react(emoji) }, Modifier.size(42.dp).clip(CircleShape)
+                        .background(if (selected == emoji) tones.controlActive else Color.Transparent)) {
+                        Text(emoji, fontSize = 22.sp, modifier = Modifier.semantics {
+                            contentDescription = if (selected == emoji) "Remove $emoji reaction" else "React $emoji"
+                        })
+                    }
+                }
+            }
+        }
     }
 }
 
-private val PairedMessage.hasMediaCaption: Boolean
-    get() = attachment?.let { !it.voice && body.isNotBlank() && body != it.name } == true
+@Composable
+private fun ChatReactionBadge(reactions: List<String>, reacted: Boolean, onClick: () -> Unit) {
+    val tones = premiumChatColors()
+    val grouped = reactions.groupingBy { it }.eachCount()
+    Surface(Modifier.padding(top = 2.dp, start = 5.dp, end = 5.dp)
+        .clip(CircleShape).clickable(onClickLabel = "Message reactions", onClick = onClick),
+        shape = CircleShape, color = if (reacted) tones.controlActive else tones.chip,
+        border = BorderStroke(1.dp, tones.outline), contentColor = tones.text) {
+        Text(grouped.entries.joinToString("  ") { (emoji, count) -> if (count == 1) emoji else "$emoji $count" },
+            Modifier.padding(horizontal = 7.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall)
+    }
+}
 
 @Composable
 internal fun ChatMediaCaption(item: PairedMessage, modifier: Modifier = Modifier, interactive: Boolean = true,
     collapse: Boolean = true, onSelect: () -> Unit = {}, onExpansion: () -> Unit = {}, metadata: PairedMessage = item) {
     val tones = premiumChatColors(item.outgoing)
-    Column(modifier.background(tones.captionSurface)) {
-        HorizontalDivider(color = tones.outline)
-        Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            CompositionLocalProvider(LocalContentColor provides tones.text) {
-                ChatLongMessage(item.body, MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 19.sp),
-                    tones.receipt, tones.captionSurface, Modifier.weight(1f),
-                    interactive = interactive, collapse = collapse, onSelect = onSelect, onExpansion = onExpansion)
-            }
+    Column(modifier.background(tones.captionSurface).padding(start = 10.dp, end = 9.dp, top = 8.dp, bottom = 5.dp)) {
+        CompositionLocalProvider(LocalContentColor provides tones.text) {
+            ChatLongMessage(item.body, MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 19.sp),
+                tones.receipt, tones.captionSurface, Modifier.fillMaxWidth(),
+                interactive = interactive, collapse = collapse, onSelect = onSelect, onExpansion = onExpansion)
+        }
+        Box(Modifier.align(Alignment.End).padding(top = 2.dp)) {
             ChatMessageMetadata(metadata, tones.captionSurface, tones.metadata, tones.receipt)
         }
     }
 }
 
 @Composable
-private fun ChatMessageMetadata(item: PairedMessage, background: Color, foreground: Color, readTint: Color = chatReadColor(background)) {
+internal fun ChatMessageMetadata(item: PairedMessage, background: Color, foreground: Color, readTint: Color = chatReadColor(background)) {
     Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
         val style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp, lineHeight = 12.sp, letterSpacing = 0.sp)
         val color = foreground.copy(alpha = .84f)
@@ -1164,6 +1404,13 @@ private fun ChatCallCard(call: PairedCallEntry, partner: String?, open: () -> Un
 }
 
 @Composable
+internal fun ConversationBackdrop(pairing: TogetherPairing, modifier: Modifier) {
+    val wallpaper by pairing.appearance.wallpaper.collectAsStateWithLifecycle()
+    if (LocalPairedDark.current && wallpaper == ChatWallpaperOption()) DefaultChatBackdrop(modifier)
+    else ChatWallpaper(wallpaper, pairing.appearance.pictureSource, modifier)
+}
+
+@Composable
 private fun DefaultChatBackdrop(modifier: Modifier) {
     val accent = MaterialTheme.colorScheme.primary
     Canvas(modifier.background(Color(0xff0d1014))) {
@@ -1187,34 +1434,37 @@ private fun DefaultChatBackdrop(modifier: Modifier) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatAlbum(pairing: TogetherPairing, items: List<PairedMessage>, outgoing: Boolean,
-    selection: Set<String>, select: (PairedMessage) -> Unit, quote: @Composable () -> Unit) {
+    selecting: Boolean, select: () -> Unit, hold: () -> Unit,
+    quote: @Composable () -> Unit) {
     var current by remember { mutableIntStateOf(-1) }
     val expectedCount = maxOf(items.size, items.maxOfOrNull { it.attachment?.albumCount ?: 0 } ?: 0)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start) {
         val tones = premiumChatColors(outgoing)
         val shape = RoundedCornerShape(14.dp)
-        Column(Modifier.width(220.dp).clip(shape).background(tones.captionSurface).border(1.dp, tones.outline, shape)
+        Column(horizontalAlignment = if (outgoing) Alignment.End else Alignment.Start) {
+        Column(Modifier.width(if (items.first().hasMediaCaption) 248.dp else 220.dp).clip(shape).background(tones.captionSurface).border(1.dp, tones.outline, shape)
             .combinedClickable(onClick = {
-                if (selection.isEmpty()) current = 0 else select(items.first())
-            }, onLongClick = { select(items.first()) })) {
+                if (!selecting) current = 0 else select()
+            }, onLongClick = hold)) {
             quote()
             val first = items.first()
             val indexed = items.any { it.attachment?.albumIndex != null }
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val tileHeight = (maxWidth - 2.dp) / 2
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    for (start in 0 until minOf(expectedCount, 4) step 2) {
+                    val visibleCount = minOf(expectedCount, 4)
+                    for (start in 0 until visibleCount step 2) {
                         Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                            for (index in start until minOf(start + 2, expectedCount, 4)) {
+                            for (index in start until minOf(start + 2, visibleCount)) {
                                 val item = if (indexed) items.firstOrNull { it.attachment?.albumIndex == index }
                                     else items.getOrNull(index)
                                 Box(Modifier.weight(1f).height(tileHeight).then(if (item == null) Modifier else
                                     Modifier.combinedClickable(
-                                        onClick = { if (selection.isEmpty()) current = index else select(item) },
-                                        onLongClick = { select(item) })), contentAlignment = Alignment.Center) {
+                                        onClick = { if (!selecting) current = index else select() },
+                                        onLongClick = hold)), contentAlignment = Alignment.Center) {
                                     if (item != null) {
                                         ChatTilePreview(pairing, item, Modifier.fillMaxSize())
-                                        if (item.attachment?.mime?.startsWith("video/") == true)
+                                        if (item.attachment?.let { !it.privateMedia && it.mime.startsWith("video/") } == true)
                                             Icon(painterResource(R.drawable.ic_media_play), "Video", tint = Color.White)
                                         item.attachment?.takeIf { it.mime.startsWith("video/") && it.duration > 0 }?.let {
                                             VideoDurationChip(it.duration, Modifier.align(Alignment.TopEnd).padding(4.dp))
@@ -1222,10 +1472,6 @@ private fun ChatAlbum(pairing: TogetherPairing, items: List<PairedMessage>, outg
                                         if (index == 3 && expectedCount > 4)
                                             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)),
                                                 contentAlignment = Alignment.Center) { Text("+" + (expectedCount - 4), color = Color.White) }
-                                        if (item.chatKey() in selection) {
-                                            Box(Modifier.matchParentSize().background(Color.Gray.copy(alpha = .24f)))
-                                            ChatSelectionCheck(Modifier.align(Alignment.TopEnd).padding(4.dp))
-                                        }
                                     } else {
                                         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant),
                                             contentAlignment = Alignment.Center) {
@@ -1238,7 +1484,7 @@ private fun ChatAlbum(pairing: TogetherPairing, items: List<PairedMessage>, outg
                         }
                     }
                 }
-                ChatThumbnailTransferFooter(pairing, items, selection.isEmpty(),
+                ChatThumbnailTransferFooter(pairing, items, !selecting,
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                         .padding(start = 5.dp, end = 5.dp, bottom = 5.dp, top = 18.dp),
                     metadata = if (first.hasMediaCaption) null else {
@@ -1246,7 +1492,11 @@ private fun ChatAlbum(pairing: TogetherPairing, items: List<PairedMessage>, outg
                     })
             }
             if (first.hasMediaCaption) ChatMediaCaption(first, Modifier.fillMaxWidth(),
-                interactive = selection.isEmpty(), onSelect = { select(first) }, metadata = items.last())
+                interactive = !selecting, onSelect = hold, metadata = items.last())
+        }
+        val reacted = items.firstOrNull { it.reactions.isNotEmpty() }
+        if (reacted != null) ChatReactionBadge(items.flatMap { it.reactions }, reacted.ownReaction != null,
+            onClick = select)
         }
     }
     if (current >= 0) {

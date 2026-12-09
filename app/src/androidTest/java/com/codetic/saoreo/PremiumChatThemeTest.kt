@@ -23,6 +23,8 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -40,6 +42,98 @@ import org.junit.Test
 
 class PremiumChatThemeTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+
+    @Test fun captureCurrentChatAndPlayer() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val database = "chat-release-preview-${UUID.randomUUID()}.sqlite"
+        val chat = PairedChat(app, database) { _, _, _ -> ByteArray(32) { it.toByte() } }
+        val peer = ChatPeer(UUID.randomUUID().toString().replace("-", ""), "a".repeat(64), "b".repeat(64))
+        val preferences = app.getSharedPreferences("together-pairing", 0)
+        val fixture = mapOf("partner" to "Mira", "chatConversation" to peer.conversation,
+            "chatSelf" to peer.self, "chatPartner" to peer.partner)
+        val previous = fixture.keys.associateWith { preferences.getString(it, null) }
+        preferences.edit().apply { fixture.forEach { (name, value) -> putString(name, value) } }.commit()
+        val pairing = try { TogetherPairing(app, chat) } finally {
+            preferences.edit().apply { previous.forEach { (name, value) -> putString(name, value) } }.commit()
+        }
+        val (photo, photoUri) = chatDraftFile(app, ".jpg")
+        val document = File(app.cacheDir, "Weekend itinerary.pdf")
+        val video = File(app.cacheDir, "saoreo-release-preview.mp4")
+        val caption = "The last light over the hills. I saved the longer route and all the stops in the itinerary below."
+        try {
+            runBlocking {
+                chat.activate(peer)
+                samplePhoto(photo)
+                assertTrue(chat.enqueueAttachment(peer, photoUri, 0, emptyList(), caption = caption))
+                document.writeText("%PDF-1.4\n% SAOREO screenshot fixture")
+                assertTrue(chat.enqueueAttachment(peer, android.net.Uri.fromFile(document), 0, emptyList()))
+                val messages = chat.messages.value
+                val image = messages.first { it.attachment?.mime == "image/jpeg" }
+                val pdf = messages.first { it.id != image.id }
+                app.openOrCreateDatabase(database, 0, null).use { db ->
+                    db.execSQL("UPDATE message SET status=3 WHERE id=?", arrayOf(image.id))
+                    db.execSQL("UPDATE message SET status=-1 WHERE id=?", arrayOf(pdf.id))
+                }
+                chat.applyReceipts(peer, JSONArray())
+                chat.openAttachment(peer, image) { error("Local fixture expected") }
+            }
+            compose.activityRule.scenario.onActivity { activity ->
+                activity.setContent {
+                    PairedConversationTheme(ChatThemeOption(bubble = Color(0xffd5bbff).toArgb())) {
+                        Surface(Modifier.fillMaxSize()) {
+                            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                                PartnerChatHeader(PairState(partner = "Mira", connected = true), {}, {}, {}, {}, false)
+                                PairedChatThread(pairing, Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+            compose.onNodeWithText("Weekend itinerary.pdf").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Stickers").assertIsDisplayed()
+            compose.onNodeWithText(caption).assertIsDisplayed()
+            capture(app, "saoreo-2.10.24-chat.png")
+            compose.onNodeWithText(caption).performTouchInput { longClick() }
+            compose.onNodeWithContentDescription("React ❤️").assertIsDisplayed()
+            capture(app, "saoreo-2.10.24-reactions.png")
+            compose.onNodeWithContentDescription("React ❤️").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithContentDescription("Stickers").performClick()
+            compose.onNodeWithText("Import stickers").assertIsDisplayed()
+            capture(app, "saoreo-2.10.24-stickers.png")
+
+            InstrumentationRegistry.getInstrumentation().context.assets.open("playback-fixture.mp4").use { input ->
+                video.outputStream().use { input.copyTo(it) }
+            }
+            compose.activityRule.scenario.onActivity { activity ->
+                activity.setContent {
+                    PairedConversationTheme(ChatThemeOption()) {
+                        Surface(Modifier.fillMaxSize()) {
+                            ChatViewerVideo(android.net.Uri.fromFile(video), true, {}, {}, textureSurface = true)
+                        }
+                    }
+                }
+            }
+            compose.waitUntil(15_000) {
+                (compose.onAllNodesWithContentDescription("Play video").fetchSemanticsNodes() +
+                    compose.onAllNodesWithContentDescription("Pause video").fetchSemanticsNodes()).isNotEmpty()
+            }
+            capture(app, "saoreo-2.10.24-player.png")
+        } finally {
+            runBlocking { chat.activate(null) }
+            listOf(photo, document, video).forEach(File::delete)
+            app.deleteDatabase(database)
+        }
+    }
+
+    private fun capture(app: Application, name: String) {
+        compose.waitForIdle()
+        Thread.sleep(500)
+        val bitmap = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+        try {
+            assertTrue(File(app.filesDir, name).outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) })
+        } finally { bitmap.recycle() }
+    }
 
     @Test fun realConversationAcrossThemes() {
         val app = ApplicationProvider.getApplicationContext<Application>()

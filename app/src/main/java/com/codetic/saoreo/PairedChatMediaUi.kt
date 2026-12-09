@@ -96,7 +96,7 @@ internal class ChatRecorder(private val context: Context) {
                 }
             }
         }, handler)
-        val vibrate = TogetherVibration.allowed(context)
+        val vibrate = TogetherVibration.recordingUsesHaptics(context)
         if ((vibrate || feedbackAllowed()) && runCatching { input.pause() }.isSuccess) {
             feedbackPausedAt = SystemClock.elapsedRealtime()
             val resumeCapture = {
@@ -276,12 +276,33 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
     visualCaption: (@Composable () -> Unit)? = null,
     mediaFooter: (@Composable () -> Unit)? = null) {
     val item = message.attachment ?: return
+    if (item.sticker) {
+        var retry by remember(item.id) { mutableIntStateOf(0) }
+        val (file, unavailable) = rememberStickerFile(pairing, message, retry)
+        val colors = MaterialTheme.colorScheme
+        Column(Modifier.width(132.dp).padding(3.dp), horizontalAlignment = Alignment.End) {
+            ChatStickerImage(file, Modifier.size(126.dp).then(
+                if (interactive && unavailable && !message.outgoing)
+                    Modifier.clickable(onClickLabel = "Reload sticker") { retry++ }
+                else Modifier
+            ), unavailable)
+            Surface(shape = CircleShape, color = colors.surfaceContainerHigh) {
+                Box(Modifier.then(if (interactive && message.outgoing && message.status < 0 && message.status != -2)
+                    Modifier.clickable(onClickLabel = "Retry sticker") { pairing.retryMessage(message.id) }
+                else Modifier).padding(horizontal = 6.dp, vertical = 3.dp)) {
+                    val receipt = if (message.status == -2) message.copy(status = 0) else message
+                    ChatMessageMetadata(receipt, colors.surfaceContainerHigh, colors.onSurface)
+                }
+            }
+        }
+        return
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var local by remember(item.id) { mutableStateOf(pairing.cachedAttachment(message)) }
     var viewing by remember(item.id) { mutableStateOf(false) }
     LaunchedEffect(item.id, message.outgoing) {
-        if (message.outgoing && item.isVisualMedia && local == null)
+        if (message.outgoing && item.isVisualMedia && !item.privateMedia && local == null)
             local = runCatching { pairing.openAttachment(message) }.getOrNull()
     }
     var opening by remember(item.id) { mutableStateOf(false) }
@@ -388,23 +409,32 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
     }
 
     if (visual) {
-        val ratio = (preview?.let { it.width.toFloat() / it.height } ?: if (video) 1.6f else .82f)
-            .coerceIn(.58f, 1.85f)
-        val height = (218f / ratio).coerceIn(112f, 248f)
-        val width = (height * ratio).coerceIn(if (message.outgoing) 200f else 112f, 218f)
+        val ratio = (item.preview?.let { it.width.toFloat() / it.height }
+            ?: preview?.let { it.width.toFloat() / it.height } ?: if (video) 1.6f else .82f).coerceIn(.52f, 2.15f)
+        val minimumWidth = when {
+            visualCaption != null && message.body.length > 35 -> 248f
+            visualCaption != null -> 200f
+            else -> 136f
+        }
+        val width = (244f * ratio).coerceIn(minimumWidth, 268f)
+        val height = (width / ratio).coerceIn(115f, 340f)
         Column(Modifier.width(width.dp)) {
             Box(Modifier.fillMaxWidth().height(height.dp).background(Color(0xff191b1e))
-                .combinedClickable(enabled = interactive, role = Role.Button, onClickLabel = if (video) "Open video" else "Open image",
+                .combinedClickable(enabled = interactive, role = Role.Button, onClickLabel = when {
+                        item.privateMedia -> "Open private media"
+                        video -> "Open video"
+                        else -> "Open image"
+                    },
                     onClick = ::openMedia, onLongClick = onSelect), contentAlignment = Alignment.Center) {
                 ChatTilePreview(pairing, message, Modifier.fillMaxSize(), local)
-                if (video || localImage == null && preview == null) {
+                if (!item.privateMedia && (video || localImage == null && preview == null)) {
                     Box(Modifier.size(40.dp).background(Color.Black.copy(alpha = .62f), CircleShape),
                         contentAlignment = Alignment.Center) {
                         Icon(painterResource(if (video) R.drawable.ic_media_play else R.drawable.ic_profile_image),
                             if (video) "Play video" else "Open image", Modifier.size(19.dp), Color.White)
                     }
                 }
-                if (video && item.duration > 0) VideoDurationChip(item.duration, Modifier.align(Alignment.TopEnd).padding(6.dp))
+                if (video && !item.privateMedia && item.duration > 0) VideoDurationChip(item.duration, Modifier.align(Alignment.TopEnd).padding(6.dp))
                 ChatThumbnailTransferFooter(pairing, listOf(message), interactive,
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(5.dp), metadata = mediaFooter)
             }
@@ -486,14 +516,9 @@ internal fun ChatAttachmentBubble(pairing: TogetherPairing, message: PairedMessa
         )
         return
     }
-    Column {
-        Text(item.name, maxLines = 2)
-        TextButton(onClick = ::openMedia, enabled = !opening, shape = RoundedCornerShape(12.dp),
-            contentPadding = PaddingValues(horizontal = 4.dp)) {
-            Text(if (opening) "Opening…" else "Open attachment", color = LocalContentColor.current)
-        }
-    }
-    ChatThumbnailTransferFooter(pairing, listOf(message), interactive, Modifier.widthIn(max = 180.dp))
+    ChatThumbnailTransferFooter(pairing, listOf(message), interactive && !opening, Modifier.width(244.dp),
+        document = item, openDocument = ::openMedia, selectDocument = onSelect)
+    if (opening) Text("Opening…", style = MaterialTheme.typography.labelSmall)
     error?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
 }
 

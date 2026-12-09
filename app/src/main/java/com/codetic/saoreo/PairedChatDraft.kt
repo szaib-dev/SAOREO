@@ -31,6 +31,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -71,11 +72,15 @@ internal fun chatDraftFile(context: Context, extension: String): Pair<File, Uri>
 
 @Composable
 internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<PairedMessage>,
-    interactive: Boolean, modifier: Modifier = Modifier, metadata: (@Composable () -> Unit)? = null) {
+    interactive: Boolean, modifier: Modifier = Modifier, metadata: (@Composable () -> Unit)? = null,
+    document: ChatAttachment? = null, openDocument: () -> Unit = {}, selectDocument: () -> Unit = {}) {
+    val context = LocalContext.current
     val stats by pairing.chat.transferProgress.collectAsStateWithLifecycle()
     val downloads by pairing.chat.downloadStates.collectAsStateWithLifecycle()
     val paused by pairing.chat.pausedDownloads.collectAsStateWithLifecycle()
-    val attachments = items.mapNotNull { message -> message.attachment?.let { it to message } }
+    val attachments = items.mapNotNull { message ->
+        message.attachment?.takeIf { !it.privateMedia || message.outgoing }?.let { it to message }
+    }
     val pending = attachments.filter { (_, message) -> message.outgoing && message.status in setOf(0, -2) }
     val failed = attachments.filter { (_, message) -> message.outgoing && message.status in setOf(-1, -3) }
     val receiving = attachments.filter { (_, message) -> !message.outgoing && pairing.cachedAttachment(message) == null }
@@ -92,7 +97,7 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
     val showProgress = pending.isNotEmpty() || requested.isNotEmpty()
     val showRetry = !showProgress && (failed.isNotEmpty() || retryDownloads.isNotEmpty())
     val showDownload = !showProgress && !showRetry && idle.isNotEmpty()
-    if (!showProgress && !showRetry && !showDownload && stopped.isEmpty()) {
+    if (document == null && !showProgress && !showRetry && !showDownload && stopped.isEmpty()) {
         if (metadata != null) Box(modifier, contentAlignment = Alignment.CenterEnd) {
             Surface(shape = CircleShape, color = Color(0xb317171a), contentColor = Color.White) {
                 Box(Modifier.padding(horizontal = 7.dp, vertical = 4.dp)) { metadata() }
@@ -113,7 +118,63 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
         showRetry -> "Retry"
         else -> "Sender paused"
     }
-    Surface(modifier, shape = RoundedCornerShape(24.dp), color = Color(0xcc17171a), contentColor = Color.White) {
+    val retry = {
+        retryDownloads.forEach { (_, message) -> pairing.downloadAttachment(message, retry = true) }
+        failed.forEach { (_, message) -> pairing.retryMessage(message.id) }
+    }
+    val cancel = {
+        requested.forEach { (_, message) -> pairing.setDownloadPaused(message, true) }
+        pending.forEach { (_, message) -> pairing.cancelUpload(message.id) }
+    }
+    val download = { idle.forEach { (_, message) -> pairing.downloadAttachment(message) } }
+    if (document != null) {
+        val tones = premiumChatColors(items.single().outgoing)
+        val action = when {
+            showProgress -> "Cancel transfer"
+            showRetry -> "Retry transfer"
+            showDownload -> "Download attachment"
+            else -> "Open attachment"
+        }
+        val sizeLabel = Formatter.formatShortFileSize(context, document.size)
+        val eta = stats[document.id]?.remainingSeconds(document.size)
+        val detail = when {
+            showProgress -> "$label${eta?.let { " · ${it}s left" }.orEmpty()} · $sizeLabel"
+            showRetry -> "Tap to retry · $sizeLabel"
+            stopped.isNotEmpty() -> "Sender paused · $sizeLabel"
+            else -> sizeLabel
+        }
+        Surface(modifier.combinedClickable(enabled = interactive && stopped.isEmpty(),
+            onClickLabel = action, onLongClickLabel = "Select attachment", onLongClick = selectDocument,
+            onClick = { when {
+                showProgress -> cancel()
+                showRetry -> retry()
+                showDownload -> download()
+                else -> openDocument()
+            } }), shape = RoundedCornerShape(12.dp), color = tones.chip, contentColor = tones.text) {
+            Row(Modifier.padding(horizontal = 10.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.size(32.dp).background(tones.control, RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
+                    Icon(painterResource(R.drawable.ic_chat_document), null, Modifier.size(21.dp), tones.controlTint)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(document.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                    Text(detail, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall, color = tones.metadata)
+                }
+                if (showProgress || showRetry || showDownload) Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                    if (showProgress) {
+                        CircularProgressIndicator(progress = { fraction }, modifier = Modifier.size(32.dp),
+                            color = tones.waveformActive, strokeWidth = 2.dp, trackColor = tones.outline)
+                        Icon(Icons.Outlined.Close, null, Modifier.size(16.dp), tones.controlTint)
+                    } else Icon(painterResource(if (showRetry) R.drawable.ic_chat_retry else R.drawable.ic_nav_downloads),
+                        null, Modifier.size(20.dp), tones.controlTint)
+                }
+            }
+        }
+        return
+    }
+    Surface(modifier.then(if (showRetry) Modifier.clickable(enabled = interactive,
+        onClickLabel = "Retry transfer", onClick = retry) else Modifier), shape = RoundedCornerShape(24.dp), color = Color(0xcc17171a), contentColor = Color.White) {
         Row(Modifier.padding(horizontal = 6.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             if (showProgress || showRetry || showDownload) {
@@ -124,15 +185,9 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
                 }
                 Box(Modifier.size(40.dp).clip(CircleShape).clickable(enabled = interactive, onClickLabel = action) {
                     when {
-                        showProgress -> {
-                            requested.forEach { (_, message) -> pairing.setDownloadPaused(message, true) }
-                            pending.forEach { (_, message) -> pairing.cancelUpload(message.id) }
-                        }
-                        showRetry -> {
-                            retryDownloads.forEach { (_, message) -> pairing.downloadAttachment(message, retry = true) }
-                            failed.forEach { (_, message) -> pairing.retryMessage(message.id) }
-                        }
-                        else -> idle.forEach { (_, message) -> pairing.downloadAttachment(message) }
+                        showProgress -> cancel()
+                        showRetry -> retry()
+                        else -> download()
                     }
                 }, contentAlignment = Alignment.Center) {
                     if (showProgress) {
@@ -159,7 +214,8 @@ internal fun ChatThumbnailTransferFooter(pairing: TogetherPairing, items: List<P
 internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCaption: (String) -> Unit,
     submitting: Boolean, sendError: String?,
     add: () -> Unit, remove: (Uri) -> Unit, replace: (Uri, Uri) -> Unit, close: () -> Unit, send: () -> Unit,
-    originalQuality: Boolean = false, changeQuality: (Boolean) -> Unit = {}) {
+    originalQuality: Boolean = false, changeQuality: (Boolean) -> Unit = {},
+    privateBatch: Boolean = false, changePrivate: (Boolean) -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -230,7 +286,9 @@ internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCa
         }
     }
     Dialog(onDismissRequest = ::back,
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
+            securePolicy = if (privateBatch) androidx.compose.ui.window.SecureFlagPolicy.SecureOn
+                else androidx.compose.ui.window.SecureFlagPolicy.Inherit)) {
         MaterialTheme(colorScheme = darkColorScheme(primary = draftAccent, onPrimary = if (draftAccent.luminance() > .179f) Color.Black else Color.White,
             background = Color(0xff101214), surface = Color(0xff101214), onSurface = Color.White,
             onSurfaceVariant = Color(0xffb7b9bf), outline = Color(0xff55585f))) {
@@ -244,11 +302,19 @@ internal fun ChatAttachmentDraftView(items: List<Uri>, caption: String, changeCa
                     Text("${index.coerceIn(items.indices) + 1} of ${items.size}", Modifier.weight(1f).padding(start = 3.dp),
                         style = MaterialTheme.typography.titleMedium)
                     if (offerQuality) FilledIconToggleButton(checked = originalQuality, onCheckedChange = changeQuality,
-                        modifier = Modifier.size(42.dp).semantics { contentDescription = "HD original quality" }, enabled = !busy,
+                        modifier = Modifier.size(42.dp).semantics { contentDescription = "HD original quality for all photos and videos" }, enabled = !busy,
                         colors = IconButtonDefaults.filledIconToggleButtonColors(containerColor = Color(0xff25282a),
                             contentColor = Color.White, checkedContainerColor = MaterialTheme.colorScheme.primary,
                             checkedContentColor = MaterialTheme.colorScheme.onPrimary)) {
                         Text("HD", style = MaterialTheme.typography.labelLarge)
+                    }
+                    if (offerQuality) FilledIconToggleButton(checked = privateBatch,
+                        onCheckedChange = changePrivate, enabled = !busy,
+                        modifier = Modifier.size(42.dp).semantics { contentDescription = "Private for all photos and videos" },
+                        colors = IconButtonDefaults.filledIconToggleButtonColors(containerColor = Color(0xff25282a),
+                            contentColor = Color.White, checkedContainerColor = MaterialTheme.colorScheme.primary,
+                            checkedContentColor = MaterialTheme.colorScheme.onPrimary)) {
+                        Icon(painterResource(R.drawable.ic_chat_private_eye), null, Modifier.size(18.dp))
                     }
                     if (video || photo) DraftTool(if (expandedPreview) "Exit expanded preview" else "Expand preview", enabled = !busy,
                         action = { expandedPreview = !expandedPreview }) {
@@ -485,6 +551,16 @@ internal suspend fun exportChatTrim(context: Context, input: Uri, output: File, 
 internal fun ChatTilePreview(pairing: TogetherPairing, message: PairedMessage, modifier: Modifier, supplied: File? = null,
     loadOriginal: Boolean = true, description: String? = message.attachment?.name, scale: ContentScale = ContentScale.Crop) {
     val item = message.attachment ?: return
+    if (item.privateMedia) {
+        PrivateMediaCover(modifier)
+        return
+    }
+    if (item.sticker) {
+        val file = supplied ?: if (loadOriginal) rememberStickerFile(pairing, message).first
+            else message.stickerLocalSource()?.takeIf(File::isFile) ?: pairing.cachedAttachment(message)
+        if (file != null || loadOriginal) ChatStickerImage(file, modifier)
+        return
+    }
     val video = item.mime.startsWith("video/")
     val transfers by pairing.chat.transferProgress.collectAsStateWithLifecycle()
     val downloads by pairing.chat.downloadStates.collectAsStateWithLifecycle()
@@ -526,4 +602,17 @@ internal fun ChatTilePreview(pairing: TogetherPairing, message: PairedMessage, m
     if (source != null) AsyncImage(source, description, modifier, contentScale = scale)
     else if (image != null) androidx.compose.foundation.Image(image.asImageBitmap(), description,
         if (local == null) modifier.blur(2.dp) else modifier, contentScale = scale)
+}
+
+@Composable
+internal fun PrivateMediaCover(modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    Box(modifier.background(colors.surfaceVariant), contentAlignment = Alignment.Center) {
+        Box(Modifier.fillMaxSize().blur(18.dp).background(androidx.compose.ui.graphics.Brush.radialGradient(
+            listOf(colors.primary.copy(alpha = .26f), colors.surfaceVariant))))
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(painterResource(R.drawable.ic_chat_private_eye), null, Modifier.size(24.dp), colors.onSurfaceVariant)
+            Text("Private", color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
+        }
+    }
 }

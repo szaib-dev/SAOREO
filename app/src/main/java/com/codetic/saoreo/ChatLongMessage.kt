@@ -17,6 +17,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
@@ -35,7 +38,9 @@ internal fun ChatLongMessage(body: String, style: TextStyle, accent: Color, bubb
         (minOf(accent.luminance(), bubble.luminance()) + .05f)
     val linkColor = if (contrast >= 4.5f) accent else foreground
     val renderedStyle = style.copy(color = foreground)
-    val links = remember(body) { chatWebLinks(body) }
+    val formatted = remember(body) { formatChatBody(body) }
+    val links = remember(formatted) { chatWebLinks(formatted.text) }
+    val heightLimit = with(LocalDensity.current) { (LocalConfiguration.current.screenHeightDp * .70f).dp.roundToPx() }
     var expanded by rememberSaveable { mutableStateOf(false) }
     val currentSelect by rememberUpdatedState(onSelect)
     val currentReact by rememberUpdatedState(onReact)
@@ -58,28 +63,39 @@ internal fun ChatLongMessage(body: String, style: TextStyle, accent: Color, bubb
 
     BoxWithConstraints(modifier.animateContentSize(tween(220))) {
         val width = constraints.maxWidth
-        val limit = 8
         val more = "… Read more"
-        val cutoff = remember(body, width, renderedStyle, collapse, measurer) {
-            if (!collapse || width == Constraints.Infinity || width <= 0) return@remember body.length
-            fun measure(value: String) = measurer.measure(value, renderedStyle, maxLines = limit, constraints = Constraints(maxWidth = width))
-            val layout = measure(body)
-            if (!layout.didOverflowHeight) return@remember body.length
+        val cutoff = remember(formatted, width, heightLimit, renderedStyle, collapse, links, measurer) {
+            val text = formatted.text
+            val shortLineWithLink = links.isNotEmpty() && '\n' !in text &&
+                text.length - links.sumOf { it.end - it.start } <= 220
+            if (!collapse || shortLineWithLink || width == Constraints.Infinity || width <= 0 || heightLimit <= 0)
+                return@remember text.length
+            val bounds = Constraints(maxWidth = width, maxHeight = heightLimit)
+            if (!measurer.measure(formatted, renderedStyle, constraints = bounds).didOverflowHeight)
+                return@remember text.length
+            fun safeEnd(end: Int): Int =
+                if (end > 0 && text[end - 1].isHighSurrogate()) end - 1 else end
             var low = 0
-            var high = layout.getLineEnd(limit - 1, visibleEnd = true)
+            var high = text.length
             while (low < high) {
                 val middle = (low + high + 1) / 2
-                if (measure(body.take(middle).trimEnd() + more).didOverflowHeight) high = middle - 1
+                val candidate = buildAnnotatedString {
+                    append(formatted.subSequence(0, safeEnd(middle)))
+                    append(more)
+                }
+                if (measurer.measure(candidate, renderedStyle, constraints = bounds).didOverflowHeight) high = middle - 1
                 else low = middle
             }
-            // Avoid making a truncated destination actionable.
-            val end = links.firstOrNull { low > it.start && low < it.end }?.start ?: low
-            if (end > 0 && body[end - 1].isHighSurrogate()) end - 1 else end
+            val linkStart = links.firstOrNull { low > it.start && low < it.end }?.start ?: low
+            val wordEnd = text.take(linkStart).indexOfLast(Char::isWhitespace)
+            val end = if (wordEnd > 0 && linkStart - wordEnd < 35) wordEnd else linkStart
+            safeEnd(end)
         }
-        val long = cutoff < body.length
-        val annotated = remember(body, cutoff, expanded, linkColor) {
+        val long = cutoff < formatted.length
+        val annotated = remember(formatted, cutoff, expanded, linkColor) {
             buildAnnotatedString {
-                append(if (long && !expanded) body.take(cutoff).trimEnd() else body)
+                val end = if (long && !expanded) formatted.text.take(cutoff).trimEnd().length else formatted.length
+                append(formatted.subSequence(0, end))
                 for (link in links) {
                     if (link.end > length) break
                     addStringAnnotation("web", link.destination, link.start, link.end)

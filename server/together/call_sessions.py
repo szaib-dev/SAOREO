@@ -74,18 +74,26 @@ class CallSessions:
         digest = hmac.new(self.key, label.encode(), hashlib.sha256).digest()
         return base64.urlsafe_b64encode(digest).rstrip(b'=').decode()
 
-    def prepare(self, call):
-        if self.active.get(call['id']) is not call or call['room'] or call['deadline'] <= self.clock():
-            return
+    def reserve_room(self, identifier, participants):
         service = self.pairing.service
         room = service.new_room()
+        room.paired_devices = tuple(participants)
+        room.invitation = self.credential(f"invite:{identifier}")
+        for device in participants:
+            member = service.member(room, self.pairing.device(device)[0])
+            member.token = self.credential(f"member:{identifier}:{member.id}")
+        return room
+
+    def prepare(self, call, room=None):
+        if self.active.get(call['id']) is not call or call['room'] or call['deadline'] <= self.clock():
+            return
+        if room is None:
+            room = self.reserve_room(call['id'], call['participants'])
         room.call_session = call['id']
-        room.paired_devices = tuple(call['participants'])
-        room.invitation = self.credential(f"invite:{call['id']}")
-        members = [service.member(room, self.pairing.device(device)[0]) for device in call['participants']]
-        for member in members:
-            member.token = self.credential(f"member:{call['id']}:{member.id}")
+        room.preparing_call = False
+        members = sorted(room.members.values(), key=lambda member: member.ordinal)
         call.update(room=dict(id=room.id, members=[dict(id=m.id, name=m.name) for m in members]),
+                    progress=['attached' if m.ws is not None else 'waiting' for m in members],
                     phase='attaching', deadline=self.clock() + SETUP_MS)
         self.persist(call)
         self.arm(call)

@@ -522,6 +522,32 @@ class PairingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcome, history[0]['outcome'])
             self.assertEqual(incoming, history[0]['incoming'])
 
+    async def test_large_attachment_accepts_bounded_chunks_and_resumes_at_four_digit_indices(self):
+        await self.pair()
+        _, state = await self.post('state', self.a)
+        conversation = state['conversation']
+        item = secrets.token_hex(16)
+        envelope = 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..AAAAAAAAAAAAAAAA.' + 'A' * 932100 + '.AAAAAAAAAAAAAAAAAAAAAA'
+        headers = self.auth(self.a) | {'X-Part-Count': '3815', 'X-Part-Bytes': '524288'}
+        path = f'/together/api/pair/attachment/{conversation}/{item}'
+        async with self.client.put(f'{path}/0', data=envelope, headers=self.auth(self.a) | {'X-Part-Count': '3815'}) as response:
+            self.assertEqual(400, response.status)
+        async with self.client.put(f'{path}/0', data=envelope, headers=headers) as response:
+            self.assertEqual(200, response.status)
+        with self.service.pairing.db:
+            self.service.pairing.db.execute('UPDATE chat_attachment SET stored=1024 WHERE id=?', (item,))
+        async with self.client.head(f'{path}/0', headers=self.auth(self.a)) as response:
+            self.assertEqual('1024', response.headers['X-Parts-Stored'])
+        async with self.client.put(f'{path}/1024', data=envelope, headers=headers) as response:
+            self.assertEqual(200, response.status)
+        async with self.client.get(f'{path}/1024', headers=self.auth(self.b)) as response:
+            self.assertEqual(200, response.status)
+            self.assertEqual(envelope, await response.text())
+        async with self.client.put(f'{path}/3815', data=envelope, headers=headers) as response:
+            self.assertEqual(400, response.status)
+        async with self.client.put(f'{path}/1025', data=envelope + 'A' * 10000, headers=headers) as response:
+            self.assertEqual(413, response.status)
+
     async def test_encrypted_attachment_authentication_restart_cleanup_and_expiry(self):
         await self.pair()
         _, state = await self.post('state', self.a)

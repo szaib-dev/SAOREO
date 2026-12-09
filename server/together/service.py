@@ -88,6 +88,7 @@ class Room:
     playing: bool = False
     wait: bool = True
     call_fullscreen: bool = False
+    preparing_call: bool = False
     call_view_selected: bool = False
     seek_revision: int = 0
     revision: int = 0
@@ -139,6 +140,9 @@ class Together:
             raise RuntimeError('Set TOGETHER_ACCESS_KEY to a random private deployment key')
         self.turn_secret = turn_secret or os.environ.get('TOGETHER_TURN_SECRET', '')
         self.turn_host = turn_host or os.environ.get('TOGETHER_TURN_HOST', '')
+        self.turn_tls_host = os.environ.get('TOGETHER_TURN_TLS_HOST', '').strip()
+        if self.turn_tls_host and not re.fullmatch(r'[A-Za-z0-9.-]+', self.turn_tls_host):
+            raise RuntimeError('TOGETHER_TURN_TLS_HOST must be a hostname')
         self.rooms = {}
         self.rates = {}
         self.pending_room_sockets = 0
@@ -270,9 +274,11 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
             return []
         username = f'{int(time.time()) + 43200}:{member.id}'
         credential = base64.b64encode(hmac.new(self.turn_secret.encode(), username.encode(), hashlib.sha1).digest()).decode()
+        relay = [f'turn:{self.turn_host}:3478?transport=udp', f'turn:{self.turn_host}:3478?transport=tcp']
+        if self.turn_tls_host:
+            relay.append(f'turns:{self.turn_tls_host}:443?transport=tcp')
         return [dict(urls=[f'stun:{self.turn_host}:3478']),
-                dict(urls=[f'turn:{self.turn_host}:3478?transport=udp', f'turn:{self.turn_host}:3478?transport=tcp'],
-                     username=username, credential=credential)]
+                dict(urls=relay, username=username, credential=credential)]
 
     def ticket(self, room, member):
         return dict(room=room.id, token=member.token, member=member.id,
@@ -365,10 +371,14 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
                 m.slow_connection = slow
                 await self.broadcast(room, dict(type='network', member=m.id, slow=slow))
             return
+        if room.preparing_call and op not in ('ping', 'call', 'signal', 'leave'):
+            raise ValueError('Call is still ringing')
         if op == 'signal':
             payload = data.get('payload')
             if not isinstance(payload, dict) or len(json.dumps(payload)) > 24000:
                 raise ValueError('Invalid call signal')
+            if room.preparing_call and payload.get('type') not in ('authHello', 'authReady', 'authenticatedSignal'):
+                return
             for peer in room.members.values():
                 if peer.id != m.id and peer.ws is not None and peer.call and m.call:
                     await peer.ws.send_json(dict(type='signal', sender=m.id, payload=payload))
@@ -491,8 +501,8 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
         elif op == 'call':
             was_active = m.call
             m.call = data.get('active') is True
-            m.mic = m.call and data.get('mic') is True
-            m.camera = m.call and data.get('camera') is True
+            m.mic = not room.preparing_call and m.call and data.get('mic') is True
+            m.camera = not room.preparing_call and m.call and data.get('camera') is True
             if was_active and not m.call: room.end_call_stream()
         elif op == 'wait':
             room.wait = data.get('enabled') is True
@@ -508,6 +518,9 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
             room.wanted = False
             await m.ws.send_json(dict(type='invite', invite=room.id + '.' + room.invitation))
         elif op == 'leave':
+            if room.preparing_call:
+                await m.ws.close(code=1000)
+                return
             if room.call_session:
                 call = self.pairing.calls.by_room(room.id)
                 if call:
@@ -648,7 +661,7 @@ main{{max-width:24rem;padding:2rem}}a{{display:inline-block;background:#d5ef72;c
         async def health(request):
             return web.json_response(dict(status='ok', version='1.4', protocol=3, features=[
                 'rangeRelay', 'sharedFullCall', 'pairing', 'progressiveAttachments', 'recoverableCalls',
-                'vanishModeV1', 'backgroundCallDeliveryV2']))
+                'vanishModeV1', 'backgroundCallDeliveryV2', 'warmCallSetup']))
         async def asset_links(request):
             return web.json_response([{
                 'relation': ['delegate_permission/common.handle_all_urls'],

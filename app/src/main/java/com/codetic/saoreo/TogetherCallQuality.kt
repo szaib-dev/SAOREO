@@ -5,11 +5,11 @@ import org.webrtc.RTCStatsReport
 
 internal enum class CallQualityMode(val label: String, val maxHeight: Int, val bitrateCap: Int) {
     AUTOMATIC("Automatic", 1080, 5_000_000),
-    SMART("Smart Clarity (recommended)", 1080, 5_000_000),
+    P240("240p", 240, 480_000),
+    P360("360p", 360, 950_000),
     SD("480p", 480, 1_800_000),
     HD("720p HD", 720, 3_500_000),
     FHD("1080p Full HD", 1080, 5_000_000),
-    MAXIMUM("1440p QHD · Maximum Clarity", 1440, 8_000_000),
 }
 
 internal data class CallVideoProfile(val height: Int, val fps: Int) {
@@ -19,14 +19,14 @@ internal data class CallVideoProfile(val height: Int, val fps: Int) {
 /** An outgoing-only envelope. WebRTC still chooses the actual encoder bitrate below the cap. */
 internal class CallVideoQuality(private val mode: CallQualityMode, maxCaptureHeight: Int, previousProfile: CallVideoProfile? = null) {
     private val tiers = listOf(
-        CallVideoProfile(0, 0), CallVideoProfile(360, 8), CallVideoProfile(480, 12),
+        CallVideoProfile(0, 0), CallVideoProfile(240, 8), CallVideoProfile(360, 8), CallVideoProfile(480, 12),
         CallVideoProfile(720, 18), CallVideoProfile(1080, 15),
-        CallVideoProfile(1080, 24), CallVideoProfile(1080, 30), CallVideoProfile(1440, 24),
+        CallVideoProfile(1080, 24), CallVideoProfile(1080, 30),
     )
-    private val bandwidth = listOf(0, 180_000, 400_000, 850_000, 1_650_000, 2_800_000, 4_000_000, 5_800_000)
+    private val bandwidth = listOf(0, 140_000, 230_000, 400_000, 850_000, 1_650_000, 2_800_000, 4_000_000)
     private val ceiling = tiers.indexOfLast { it.height <= minOf(mode.maxHeight, maxCaptureHeight) }.coerceAtLeast(1)
     private var level = previousProfile?.let { tiers.indexOf(it).takeIf { index -> index >= 0 }?.coerceAtMost(ceiling) }
-        ?: if (mode == CallQualityMode.AUTOMATIC) ceiling else minOf(3, ceiling)
+        ?: minOf(4, ceiling)
     private var good = 0
     private var bad = 0
     private var pausedSamples = 0
@@ -59,13 +59,15 @@ internal class CallVideoQuality(private val mode: CallQualityMode, maxCaptureHei
             estimate < bandwidth[level] -> bandwidth.indexOfLast { estimate >= it }.coerceAtMost(ceiling)
             else -> bandwidth.indexOfLast { estimate >= it * 1.18 }.coerceIn(level, ceiling)
         }
-        val desired = if (stressed) minOf(target, (level - 1).coerceAtLeast(floor)) else target
+        val congested = currentLoss >= .15 && (stats.rttMs ?: 0.0) >= 350
+        val desired = if (stressed) minOf(target, (level - 1).coerceAtLeast(floor),
+            if (congested || audioStressed) 2 else level) else target
         when {
             desired < level -> {
                 good = 0
-                if (++bad >= 2) {
+                if (audioStressed || ++bad >= 2) {
                     // Reduce pacing first at Full HD, except when audio needs the link immediately.
-                    level = if (desired > 0 && level > 4 && !stats.encoderLimited) level - 1 else desired
+                    level = if (desired >= 5 && level > 5 && !stats.encoderLimited && !audioStressed) level - 1 else desired
                     bad = 0
                 }
             }
@@ -134,8 +136,16 @@ internal class CallStatsSampler {
         previousAudio = currentAudio
         // Repair streams may also report kind=video. Select the actual camera/screen RTP stream.
         val video = all.values.filter { it.video() && it.type in setOf("inbound-rtp", "outbound-rtp") }
-        val outbound = video.filter { it.type == "outbound-rtp" }.maxByOrNull { it.value("framesEncoded") ?: -1.0 }
-        val inbound = video.filter { it.type == "inbound-rtp" }.maxByOrNull { it.value("framesDecoded") ?: -1.0 }
+        fun activeStream(type: String, frames: String, bytes: String): RTCStats? =
+            video.filter { it.type == type && it.members["active"] != false }
+                .maxWithOrNull(compareBy<RTCStats> { stat ->
+                    val before = previous[stat.id]?.bytes
+                    val currentBytes = stat.value(bytes)
+                    if (before != null && currentBytes != null) (currentBytes - before).coerceAtLeast(0.0)
+                    else 0.0
+                }.thenBy { it.timestampUs }.thenBy { it.value(frames) ?: -1.0 })
+        val outbound = activeStream("outbound-rtp", "framesEncoded", "bytesSent")
+        val inbound = activeStream("inbound-rtp", "framesDecoded", "bytesReceived")
         val transport = all[(outbound ?: inbound)?.members?.get("transportId") as? String]
             ?: all.values.firstOrNull { it.type == "transport" && it.members["selectedCandidatePairId"] != null }
         val pair = all[transport?.members?.get("selectedCandidatePairId") as? String]
@@ -208,6 +218,12 @@ internal class CallStatsSampler {
             "Dropped frames: ${inbound?.members?.get("framesDropped") ?: "Unavailable"} · Freezes: ${inbound?.members?.get("freezeCount") ?: "Unavailable"}",
             "Quality limit: ${limitation ?: "Unavailable"}",
         ).joinToString("\n")
+        // Keep every stream baseline so an old high lifetime frame count cannot mask a new SSRC.
+        for (stat in video) {
+            val sending = stat.type == "outbound-rtp"
+            current[stat.id] = Counters(stat.value(if (sending) "bytesSent" else "bytesReceived"),
+                stat.value(if (sending) "framesEncoded" else "framesDecoded"), stat.timestampUs)
+        }
         previous = current
         return CallNetworkStats(rtt, loss, jitter, available, limitation == "cpu", limitation, summary,
             VideoFlowSample(encodedDelta, decodedDelta, sentDelta, receivedDelta, route), receivedAudio, audio)

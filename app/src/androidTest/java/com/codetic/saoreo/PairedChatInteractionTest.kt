@@ -4,12 +4,22 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.Alignment
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasAnyDescendant
@@ -19,6 +29,8 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -40,6 +52,142 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class PairedChatInteractionTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+
+    @Test fun aSingleLineWithALinkDoesNotShowReadMore() {
+        val message = "Check this https://example.com/" + "abc".repeat(75)
+        compose.activityRule.scenario.onActivity { activity ->
+            activity.setContent {
+                MaterialTheme {
+                    ChatLongMessage(message, MaterialTheme.typography.bodyMedium, MaterialTheme.colorScheme.primary,
+                        MaterialTheme.colorScheme.surface, Modifier.width(90.dp))
+                }
+            }
+        }
+        compose.onNodeWithText(message, useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("Read more", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun openingPrivateMediaSecuresTheWindowAndHidesExportActions() {
+        val app = ApplicationProvider.getApplicationContext<SaoreoApp>()
+        val pairing = TogetherPairing(app)
+        val item = ChatAttachment("4".repeat(32), "private.png", "image/png", 32, "a".repeat(64),
+            false, 0, emptyList(), privateMedia = true)
+        val message = PairedMessage(item.id, item.name, false, 1, 2, item)
+        compose.activityRule.scenario.onActivity { activity ->
+            activity.setContent { MaterialTheme { ChatMediaViewer(pairing, message) {} } }
+        }
+        compose.onNodeWithContentDescription("Close media").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Save to gallery").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Share").assertDoesNotExist()
+        compose.activityRule.scenario.onActivity {
+            assertTrue(it.window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE != 0)
+        }
+    }
+
+    @Test fun fullscreenWatchFitsAnEvenLeftCameraRailBesideThePlayer() {
+        lateinit var session: TogetherSession
+        compose.activityRule.scenario.onActivity { activity ->
+            session = TogetherSession(activity.application)
+            activity.setContent {
+                MaterialTheme {
+                    WatchVideoStage(Modifier.size(350.dp, 210.dp).testTag("Fullscreen stage"), showCameras = true,
+                        cameras = { FullscreenWatchCameras(session.callController, TogetherCallState(), null, null, {}) }) {
+                        Box(Modifier.matchParentSize().testTag("Playback panel"))
+                    }
+                }
+            }
+        }
+        try {
+            val stage = compose.onNodeWithTag("Fullscreen stage").fetchSemanticsNode().boundsInRoot
+            val partner = compose.onNodeWithContentDescription("Partner camera", useUnmergedTree = true)
+                .fetchSemanticsNode().boundsInRoot
+            val self = compose.onNodeWithContentDescription("Your camera preview", useUnmergedTree = true)
+                .fetchSemanticsNode().boundsInRoot
+            val player = compose.onNodeWithTag("Playback panel").fetchSemanticsNode().boundsInRoot
+            assertTrue(partner.left >= stage.left && partner.right < stage.center.x)
+            assertEquals(partner.left, self.left, 1f)
+            assertEquals(partner.right, self.right, 1f)
+            assertEquals(partner.height, self.height, 1f)
+            assertTrue(partner.top > player.top)
+            assertTrue(self.bottom < player.bottom)
+            assertTrue((self.top - partner.bottom) in 1f..(stage.height * .04f))
+            assertTrue((player.left - partner.right) in 1f..(stage.width * .03f))
+            assertTrue(player.width > stage.width * .70f)
+        } finally {
+            compose.activityRule.scenario.onActivity { session.callController.close(); session.leave() }
+        }
+    }
+
+    @Test fun stickerTransparencyCompositesAgainstTheWallpaper() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val sticker = java.io.File.createTempFile("alpha-sticker", ".png", context.cacheDir)
+        val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        try {
+            for (x in 16 until 48) for (y in 16 until 48) {
+                bitmap.setPixel(x, y, if (y < 32) Color.RED else Color.argb(128, 255, 0, 0))
+            }
+            sticker.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            compose.activityRule.scenario.onActivity { activity ->
+                activity.setContent {
+                    MaterialTheme {
+                        ChatStickerImage(sticker, Modifier.size(96.dp)
+                            .background(androidx.compose.ui.graphics.Color.Blue).testTag("Sticker pixels"))
+                    }
+                }
+            }
+            val node = compose.onNodeWithTag("Sticker pixels")
+            compose.waitUntil(timeoutMillis = 8_000) {
+                val pixels = node.captureToImage().toPixelMap()
+                pixels[pixels.width / 2, pixels.height * 3 / 8].red > .95f
+            }
+            val pixels = node.captureToImage().toPixelMap()
+            val clear = pixels[pixels.width / 8, pixels.height / 8]
+            val translucent = pixels[pixels.width / 2, pixels.height * 5 / 8]
+            assertTrue(clear.blue > .98f && clear.red < .02f)
+            assertTrue(translucent.red in 0.45f..0.55f && translucent.blue in 0.45f..0.55f)
+        } finally {
+            bitmap.recycle()
+            sticker.delete()
+        }
+    }
+
+    @Test fun emojiPickerRemembersTabAndShowsLocalRecents() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val databaseName = "picker-interaction-" + UUID.randomUUID() + ".sqlite"
+        val chat = PairedChat(app, databaseName) { _, _, _ -> ByteArray(32) }
+        val pairing = TogetherPairing(app, chat)
+        val prefs = app.getSharedPreferences("paired-chat-picker", Application.MODE_PRIVATE)
+        val prefix = pairing.conversationId.orEmpty()
+        val tabKey = "$prefix:emoji-tab"
+        val emojiKey = "$prefix:emoji"
+        val oldTab = prefs.all[tabKey] as? Boolean
+        val oldEmoji = prefs.getString(emojiKey, null)
+        prefs.edit().remove(tabKey).remove(emojiKey).apply()
+        try {
+            compose.activityRule.scenario.onActivity { activity ->
+                activity.setContent { MaterialTheme { PairedChatThread(pairing, Modifier.fillMaxSize()) } }
+            }
+            compose.onNodeWithContentDescription("Stickers and emoji").performClick()
+            compose.onNodeWithText("Stickers").assertIsSelected()
+            compose.onNodeWithText("Emoji").performClick()
+            compose.onNodeWithText("Emoji").assertIsSelected()
+            compose.onNodeWithText(chatEmojiGroups.getValue("Faces").first(), useUnmergedTree = true)
+                .performTouchInput { click() }
+            compose.onNodeWithText("Recently used").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Message").assertTextContains(chatEmojiGroups.getValue("Faces").first())
+            compose.onRoot().performTouchInput { click(center.copy(y = height / 5f)) }
+            compose.onNodeWithText("Emoji").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Stickers and emoji").performClick()
+            compose.onNodeWithText("Emoji").assertIsSelected()
+            compose.onNodeWithText("Recently used").assertIsDisplayed()
+        } finally {
+            prefs.edit().apply {
+                if (oldTab == null) remove(tabKey) else putBoolean(tabKey, oldTab)
+                putString(emojiKey, oldEmoji)
+            }.apply()
+            app.deleteDatabase(databaseName)
+        }
+    }
 
     @Test fun mediaRepliesJumpToOriginalAndSelectionKeepsMessagePosition() {
         val app = ApplicationProvider.getApplicationContext<Application>()
@@ -101,7 +249,7 @@ class PairedChatInteractionTest {
             val middle = compose.onNodeWithText("Earlier message 63", useUnmergedTree = true)
             middle.assertIsDisplayed()
             val middleBounds = middle.fetchSemanticsNode().boundsInRoot
-            middle.performTouchInput { longClick() }
+            middle.performTouchInput { longClick(durationMillis = 650) }
             compose.onNodeWithText("1 selected").assertIsDisplayed()
             assertEquals(middleBounds, middle.fetchSemanticsNode().boundsInRoot)
             compose.onNodeWithContentDescription("Clear selection").performClick()
@@ -121,7 +269,7 @@ class PairedChatInteractionTest {
 
             val reply = compose.onNodeWithText("Video reply", useUnmergedTree = true)
             val initialBounds = reply.fetchSemanticsNode().boundsInRoot
-            reply.performTouchInput { longClick() }
+            reply.performTouchInput { longClick(durationMillis = 650) }
             compose.onNodeWithText("1 selected").assertIsDisplayed()
             compose.onNodeWithContentDescription("Audio call").assertDoesNotExist()
             compose.onNode(isSelected() and hasAnyDescendant(hasText("Video reply")), useUnmergedTree = true)
@@ -131,7 +279,18 @@ class PairedChatInteractionTest {
             assertEquals(initialBounds, reply.fetchSemanticsNode().boundsInRoot)
 
             compose.onNodeWithText("Photo", useUnmergedTree = true).performTouchInput { click() }
-            compose.onNodeWithText("Original album caption").assertIsDisplayed()
+            val albumCaption = compose.onNodeWithText("Original album caption", useUnmergedTree = true)
+            albumCaption.assertIsDisplayed()
+            albumCaption.performTouchInput { longClick(durationMillis = 650) }
+            compose.onNodeWithText("2 selected").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Clear selection").performClick()
+            albumCaption.performTouchInput { click() }
+            compose.onNodeWithText("2 media").assertIsDisplayed()
+            compose.onNodeWithTag("Album media " + photo.id).performTouchInput { longClick(durationMillis = 650) }
+            compose.onNodeWithText("React").assertIsDisplayed()
+            compose.onNodeWithText("Delete media").assertIsDisplayed()
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
             compose.onNodeWithText("Video · 0:28", useUnmergedTree = true).performTouchInput { click() }
             compose.onNodeWithText("Original video caption", useUnmergedTree = true).assertIsDisplayed()
             assertTrue(chat.messages.value.any { it.id == video.id })

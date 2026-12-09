@@ -51,13 +51,13 @@ internal enum class PairKind(val wire: String, val title: String) {
     }
 }
 
-internal data class PairRing(val id: String, val kind: PairKind, val incoming: Boolean, val until: Long, val silent: Boolean, val delivered: Boolean = false, val started: Long = 0L)
+internal data class PairRing(val id: String, val kind: PairKind, val incoming: Boolean, val until: Long, val silent: Boolean, val delivered: Boolean = false, val started: Long = 0L, val warmTicket: JSONObject? = null)
 internal class PairDeliveryHttpError(val code: Int) : IOException("Call delivery HTTP $code") {
     val retryable get() = code == 408 || code == 429 || code >= 500
 }
 internal data class PairLaunch(
     val id: String, val server: String, val kind: PairKind, val ticket: JSONObject,
-    val recoverable: Boolean = false, val estimatedAcceptanceAt: Long? = null,
+    val recoverable: Boolean = false, val estimatedAcceptanceAt: Long? = null, val voiceOnly: Boolean = false,
 )
 internal data class PairState(
     val partner: String? = null,
@@ -154,7 +154,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
 
     private suspend fun exportReceivedMedia(peer: ChatPeer, message: PairedMessage, file: java.io.File) {
         val item = message.attachment ?: return
-        if (message.outgoing || !saveReceivedMediaToGallery() ||
+        if (message.outgoing || item.privateMedia || item.sticker || !saveReceivedMediaToGallery() ||
             !(item.mime.startsWith("image/") || item.mime.startsWith("video/"))) return
         galleryExport.withLock {
             val key = "gallery:${peer.conversation}:${item.id}"
@@ -179,7 +179,17 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     }
     private val chatSync = Mutex()
     private val notificationDisplay = Mutex()
-    private val mediaSync = Mutex()
+    private class MediaQueue {
+        val lock = Mutex()
+        var job: Job? = null
+        var dirty = false
+    }
+    private val mediaQueue = MediaQueue()
+    private val stickerQueue = MediaQueue()
+    private val stickerImport = Mutex()
+    private val savedStickers = SavedChatStickers(application)
+    private var recoveredCachedStickers = false
+    val savedStickerLibrary get() = savedStickers.state
     private val missedNotifications = Mutex()
     private var socketChat = false
     private var requestSequence = 0L
@@ -187,8 +197,6 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     private var reconcileChat = false
     private var activeNetwork: Network? = null
     private var networkWasLost = false
-    private var mediaJob: Job? = null
-    private var mediaDirty = false
     private var chatJob: Job? = null
     private var chatPeer: ChatPeer? = null
     val conversationId get() = chatPeer?.conversation
@@ -208,10 +216,10 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     private val ringHttp = http.newBuilder().callTimeout(2500, TimeUnit.MILLISECONDS).build()
     private val alertAckHttp = http.newBuilder().callTimeout(1500, TimeUnit.MILLISECONDS).build()
     private val mutable = MutableStateFlow(PairState(partner = preferences.getString("partner", null),
-        availableInBackground = preferences.getBoolean("backgroundCalls", false)))
+        availableInBackground = preferences.getBoolean("backgroundCalls", true)))
     val state = mutable.asStateFlow()
     val server: String? get() = preferences.getString("server", null)
-    val resumeAvailabilityAtBoot: Boolean get() = server != null && preferences.getBoolean("backgroundCalls", false)
+    val resumeAvailabilityAtBoot: Boolean get() = server != null && preferences.getBoolean("backgroundCalls", true)
     fun setAvailabilityPreference(enabled: Boolean) {
         preferences.edit().putBoolean("backgroundCalls", enabled).apply()
         mutable.value = mutable.value.copy(availableInBackground = enabled)
@@ -243,7 +251,11 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         chatPeer = peer
         preferences.edit().putString("chatConversation", peer?.conversation)
             .putString("chatSelf", peer?.self).putString("chatPartner", peer?.partner).apply()
-        scope.launch { chat.activate(peer) }
+        scope.launch {
+            chat.activate(peer)
+            val endpoint = server
+            if (peer != null && endpoint != null) requestMediaSync(endpoint, peer, stickers = true)
+        }
     }
 
     private fun requestChatSync(reconcile: Boolean = false) {
@@ -260,6 +272,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 try {
                     syncChat(endpoint, peer, reconcileNow)
                     requestMediaSync(endpoint, peer)
+                    requestMediaSync(endpoint, peer, stickers = true)
                     notifyUnread(peer, state.value.partner.orEmpty())
                 } catch (cancel: CancellationException) {
                     throw cancel
@@ -284,6 +297,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 reconcileReceipts = reconcile || !socketChat,
                 onInboxPage = {
                     TogetherMessagingService.scheduleVoiceDownloads(application)
+                    requestMediaSync(endpoint, peer, stickers = true)
                     updateChatNotification(peer, state.value.partner.orEmpty())
                 })
         }
@@ -298,31 +312,43 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         }
     }
 
-    private suspend fun syncMedia(endpoint: String, peer: ChatPeer) = mediaSync.withLock {
-        if (chatPeer != peer || server != endpoint) return@withLock
-        chat.sync(peer, { route, body -> post(endpoint, route, body) },
-            { request -> transferAttachment(endpoint, peer, request) }, mediaOnly = true)
-        if (chat.pendingMediaEvents(peer)) requestChatSync()
-    }
-
-    private fun requestMediaSync(endpoint: String, peer: ChatPeer) {
-        if (chatPeer != peer || server != endpoint) return
-        mediaDirty = true
-        if (mediaJob?.isActive == true) return
-        mediaJob = scope.launch {
-            try {
-                while (mediaDirty && chatPeer == peer && server == endpoint) {
-                    mediaDirty = false
-                    try { syncMedia(endpoint, peer) }
-                    catch (_: IOException) { TogetherMessagingService.scheduleChatSync(application) }
+    private suspend fun syncMedia(endpoint: String, peer: ChatPeer, stickers: Boolean = false) {
+        val queue = if (stickers) stickerQueue else mediaQueue
+        queue.lock.withLock {
+            if (chatPeer != peer || server != endpoint) return
+            val transfer: suspend (AttachmentRequest) -> String = { transferAttachment(endpoint, peer, it) }
+            if (stickers) shareSavedStickers(peer, endpoint)
+            chat.sync(peer, { route, body -> post(endpoint, route, body) }, transfer,
+                mediaOnly = true, stickersOnly = stickers)
+            if (chat.pendingMediaEvents(peer)) requestChatSync()
+            if (stickers) {
+                val saved = savedStickers.state.value
+                val known = saved.removed + saved.files.map { it.savedStickerId }
+                chat.downloadStickerLibrary(peer, known, transfer) { message, file ->
+                    stickerImport.withLock { withContext(Dispatchers.IO) { savedStickers.keep(message, file) } }
                 }
             }
-            finally {
-                mediaJob = null
-                if (mediaDirty) {
+        }
+    }
+
+    private fun requestMediaSync(endpoint: String, peer: ChatPeer, stickers: Boolean = false) {
+        if (chatPeer != peer || server != endpoint) return
+        val queue = if (stickers) stickerQueue else mediaQueue
+        queue.dirty = true
+        if (queue.job?.isActive == true) return
+        queue.job = scope.launch {
+            try {
+                while (queue.dirty && chatPeer == peer && server == endpoint) {
+                    queue.dirty = false
+                    try { syncMedia(endpoint, peer, stickers) }
+                    catch (_: IOException) { TogetherMessagingService.scheduleChatSync(application) }
+                }
+            } finally {
+                queue.job = null
+                if (queue.dirty) {
                     val next = chatPeer
                     val nextEndpoint = server
-                    if (next != null && nextEndpoint != null) requestMediaSync(nextEndpoint, next)
+                    if (next != null && nextEndpoint != null) requestMediaSync(nextEndpoint, next, stickers)
                 }
             }
         }
@@ -389,10 +415,12 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         val endpoint = server ?: return@withContext
         val peer = chatPeer ?: return@withContext
         for (id in chat.pendingPreparation(peer)) prepareAttachment(peer, endpoint, id)
+        for (id in chat.pendingPreparation(peer, sticker = true)) prepareAttachment(peer, endpoint, id, sticker = true)
         val download = mediaDownload()
         val network = application.getSystemService(android.net.ConnectivityManager::class.java)
         supervisorScope {
             val upload = async { syncMedia(endpoint, peer) }
+            val stickers = async { syncMedia(endpoint, peer, stickers = true) }
             val receive = async {
                 if (chatPeer == peer && (download == MediaAutoDownload.Always ||
                         download == MediaAutoDownload.Unmetered && !network.isActiveNetworkMetered)) {
@@ -403,7 +431,8 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             }
             val uploadFailure = try { upload.await(); null } catch (error: IOException) { error }
             val receiveFailure = try { receive.await(); null } catch (error: IOException) { error }
-            (uploadFailure ?: receiveFailure)?.let { throw it }
+            val stickerFailure = try { stickers.await(); null } catch (error: IOException) { error }
+            (uploadFailure ?: receiveFailure ?: stickerFailure)?.let { throw it }
         }
     }
 
@@ -564,22 +593,84 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
     }
 
     suspend fun sendAlbum(uris: List<Uri>, reply: ChatReference?, caption: String, album: String?, callSession: String?,
-        originalQuality: Boolean): Boolean {
+        originalQuality: Boolean, privateItems: Set<Uri> = emptySet(), sticker: Boolean = false): Boolean {
         val peer = chatPeer ?: return false
         val endpoint = server ?: return false
         val ids = chat.reserveAlbum(peer, uris, album, reply, caption,
-            callSession ?: TogetherActiveCallService.activeChatSession(), normalQuality = !originalQuality)
+            callSession ?: TogetherActiveCallService.activeChatSession(), normalQuality = !originalQuality, privateItems = privateItems, sticker = sticker)
         if (ids.size != uris.size) return false
-        ids.forEach { prepareAttachment(peer, endpoint, it) }
+        ids.forEach { prepareAttachment(peer, endpoint, it, sticker) }
         TogetherMessagingService.scheduleChatSync(application)
         return true
     }
 
-    private fun prepareAttachment(peer: ChatPeer, endpoint: String, id: String) {
+    suspend fun syncImportedStickers(uris: List<Uri> = emptyList()) {
+        val importError = stickerImport.withLock {
+            recoverCachedStickers()
+            withContext(Dispatchers.IO) {
+                var failure: IOException? = null
+                val removed = savedStickers.refresh().removed
+                for (uri in uris) {
+                    try { importChatStickers(application, uri, removed) }
+                    catch (error: IOException) { if (failure == null) failure = error }
+                }
+                if (uris.isNotEmpty()) savedStickers.refresh()
+                failure
+            }
+        }
+        val peer = chatPeer
+        val endpoint = server
+        if (peer != null && endpoint != null) requestMediaSync(endpoint, peer, stickers = true)
+        importError?.let { throw it }
+    }
+
+    suspend fun removeSavedStickers(ids: Set<String>) = stickerImport.withLock {
+        withContext(Dispatchers.IO) { savedStickers.remove(ids) }
+        chatPeer?.let { chat.cancelSavedStickerShares(it, ids) }
+    }
+
+    private suspend fun recoverCachedStickers() {
+        if (recoveredCachedStickers) return
+        val saved = withContext(Dispatchers.IO) { savedStickers.refresh() }
+        val known = saved.removed + saved.files.map { it.savedStickerId }
+        val cached = chat.recoverCachedLibraryStickers(known)
+        withContext(Dispatchers.IO) { cached.forEach { (message, file) -> savedStickers.keep(message, file) } }
+        recoveredCachedStickers = true
+    }
+
+    private suspend fun shareSavedStickers(peer: ChatPeer, endpoint: String) = stickerImport.withLock {
+        recoverCachedStickers()
+        val files = withContext(Dispatchers.IO) { savedStickers.refresh().files }
+        if (chatPeer != peer) return@withLock
+        val known = chat.stickerLibrary.value.mapTo(hashSetOf()) { it.id }
+        val additions = files.filterNot { it.savedStickerId in known }
+        for ((pack, stickers) in additions.groupBy { it.parentFile?.name.orEmpty().ifBlank { "Imported" } }) {
+            for (batch in stickers.chunked(20)) {
+                val ids = chat.reserveAlbum(peer, batch.map(Uri::fromFile), null, null, "", null,
+                    sticker = true, stickerPack = pack)
+                if (ids.isEmpty()) return@withLock
+                ids.forEach { prepareAttachment(peer, endpoint, it, sticker = true) }
+            }
+        }
+        if (additions.isNotEmpty()) TogetherMessagingService.scheduleMediaSync(application)
+    }
+
+    suspend fun sendSticker(sticker: PairedMessage, reply: ChatReference?, callSession: String?): Boolean {
+        val peer = chatPeer ?: return false
+        val local = sticker.stickerLocalSource()?.takeIf { it.isFile }
+        val source = if (local != null) local else {
+            val file = openAttachment(sticker)
+            withContext(Dispatchers.IO) { durableStickerSource(application, sticker, file) }
+        }
+        if (peer != chatPeer) return false
+        return sendAlbum(listOf(Uri.fromFile(source)), reply, "", null, callSession, originalQuality = true, sticker = true)
+    }
+
+    private fun prepareAttachment(peer: ChatPeer, endpoint: String, id: String, sticker: Boolean = false) {
         scope.launch {
             if (chatPeer != peer || server != endpoint) return@launch
-            if (chat.prepareReserved(peer, id)) {
-                requestMediaSync(endpoint, peer)
+            if (chat.prepareReserved(peer, id, sticker)) {
+                requestMediaSync(endpoint, peer, stickers = sticker)
                 TogetherMessagingService.scheduleChatSync(application)
             }
         }
@@ -596,7 +687,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         val endpoint = server ?: return
         val item = message.attachment ?: return
         val key = "${peer.conversation}:${item.id}"
-        if (message.outgoing || cachedAttachment(message) != null ||
+        if (item.privateMedia || message.outgoing || cachedAttachment(message) != null ||
             message.remoteTransferState in setOf("cancelled", "failed")) return
         if (retry) chat.setDownloadPaused(peer, message, false)
         if (key in chat.pausedDownloads.value ||
@@ -624,14 +715,31 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         return chat.openAttachment(peer, message) { request -> transferAttachment(endpoint, peer, request) }
     }
 
+    suspend fun withPrivateAttachment(message: PairedMessage, show: suspend (java.io.File) -> Unit) {
+        val endpoint = server ?: throw IOException("Together is unavailable")
+        val peer = chatPeer ?: throw IOException("Secure chat is unavailable")
+        val directory = java.io.File(privateChatViewCache(application), java.util.UUID.randomUUID().toString())
+        try {
+            val file = chat.viewPrivateAttachment(peer, message, directory) { transferAttachment(endpoint, peer, it) }
+            show(file)
+        } finally {
+            withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { directory.deleteRecursively() }
+        }
+    }
+
     private suspend fun transferAttachment(endpoint: String, peer: ChatPeer, part: AttachmentRequest): String {
         if (peer != chatPeer || endpoint != server) throw IOException("Pairing changed")
         // Bulk parts are deliberately paced while the real-time call service is active.
-        if (!part.interactive && part.method in setOf("PUT", "GET")) BulkTransferBudget.beforePart()
+        if (!part.interactive && part.method in setOf("PUT", "GET")) BulkTransferBudget.beforePart(part.partBytes)
         val request = Request.Builder()
             .url("$endpoint/together/api/pair/attachment/${peer.conversation}/${part.id}/${part.part}")
             .header("Authorization", "Bearer ${token(endpoint)}")
-            .apply { if (part.total > 0) header("X-Part-Count", part.total.toString()) }
+            .apply {
+                if (part.total > 0) {
+                    header("X-Part-Count", part.total.toString())
+                    if (part.partBytes == 512 * 1024) header("X-Part-Bytes", part.partBytes.toString())
+                }
+            }
             .method(part.method, part.envelope?.toRequestBody("application/jose".toMediaType())).build()
         return withContext(Dispatchers.IO) {
             http.newCall(request).execute().use { response ->
@@ -720,7 +828,9 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             val endpoint = server
             if (peer != null && endpoint != null) {
                 if (id in chat.pendingPreparation(peer)) prepareAttachment(peer, endpoint, id)
+                if (id in chat.pendingPreparation(peer, sticker = true)) prepareAttachment(peer, endpoint, id, sticker = true)
                 requestMediaSync(endpoint, peer)
+                requestMediaSync(endpoint, peer, stickers = true)
             }
         }
     }
@@ -1105,7 +1215,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             incomingDelivery.isResolved(id) || lifecycle.isFinished(id) || joinedCallId == id ||
             mutable.value.launch?.id == id || (incoming && suppressIncoming(id))) return null
         return PairRing(id, kind, incoming, until, wire.endsWith("_silent"), item.optBoolean("delivered"),
-            item.optLong("started", System.currentTimeMillis()))
+            item.optLong("started", System.currentTimeMillis()), item.optJSONObject("warmTicket"))
     }
 
     private fun receive(endpoint: String, message: JSONObject, fromSocket: Boolean = true,
@@ -1150,7 +1260,13 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
                 mutable.value = mutable.value.copy(connected = fromSocket || mutable.value.connected, partner = partner?.let(::displayedPartnerName), online = message.optBoolean("online"), reachableInBackground = message.optBoolean("reachableInBackground"), ring = ring, requesting = if (ring != null) null else mutable.value.requesting,
                     launch = mutable.value.launch.takeIf { partner != null },
                     vanishAvailable = false, vanishSession = null)
-                if (ring?.incoming != true) TogetherIncomingNotifications.clear(application)
+                if (ring?.incoming == true) {
+                    val requested = crossedCallIntent
+                    if (requested != null && requested.until > SystemClock.elapsedRealtime() && ring.kind != PairKind.WATCH) {
+                        crossedCallIntent = null
+                        answer(ring.id, true, voiceOnly = requested.kind == PairKind.AUDIO)
+                    }
+                } else TogetherIncomingNotifications.clear(application)
                 if (verifiedChat != null) {
                     receiveCallState(endpoint, message.optJSONObject("call"))
                     if (fromSocket && reconnecting && recoverableCalls) scope.launch { flushCallEnds(endpoint) }
@@ -1251,7 +1367,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         rememberRingResolution(id)
         mutable.value = mutable.value.copy(requesting = null,
             ring = mutable.value.ring?.takeUnless { it.id == id },
-            launch = PairLaunch(id, endpoint, kind, ticket, recoverable, estimatedAcceptanceAt))
+            launch = PairLaunch(id, endpoint, kind, ticket, recoverable, estimatedAcceptanceAt, voiceOnlyJoinId == id))
     }
 
     private suspend fun callCommand(endpoint: String, id: String, type: String, fields: JSONObject = JSONObject()) =
@@ -1259,6 +1375,12 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
 
     private fun receiveCallReply(endpoint: String, id: String, response: JSONObject) {
         if (endpoint != server || id != knownCallId || lifecycle.isFinished(id)) return
+        if (response.optJSONObject("ring")?.optBoolean("incoming") == true && crossedCallIntent != null) {
+            receive(endpoint, response, fromSocket = false)
+            return
+        }
+        val returnedRing = response.optJSONObject("ring")?.let { parseRing(it, SystemClock.elapsedRealtime()) }
+        if (returnedRing?.id == id) mutable.value = mutable.value.copy(ring = returnedRing, requesting = null)
         val legacy = response.optJSONObject("legacyLaunch")?.takeIf { it.optString("id") == id }
         if (legacy != null) receiveLaunch(endpoint, legacy, recoverable = false)
         else receiveCallState(endpoint, response.optJSONObject("call"))
@@ -1385,14 +1507,26 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         return false
     }
 
+    private data class CrossedCallIntent(val kind: PairKind, val until: Long)
+    private var crossedCallIntent: CrossedCallIntent? = null
+    private var voiceOnlyJoinId: String? = null
+
     fun ring(kind: PairKind, room: JSONObject? = null, silent: Boolean = false) {
+        val incoming = mutable.value.ring?.takeIf { it.incoming && it.kind != PairKind.WATCH }
+        if (incoming != null && kind != PairKind.WATCH) {
+            answer(incoming.id, true, voiceOnly = kind == PairKind.AUDIO)
+            return
+        }
         if (knownCallId?.let { !lifecycle.isFinished(it) } == true || cancelPending || mutable.value.requesting != null || mutable.value.ring != null || mutable.value.launch != null ||
             kind != PairKind.WATCH && TogetherActiveCallService.inCall.value) return
         cancelPending = false
+        crossedCallIntent = kind.takeUnless { it == PairKind.WATCH }
+            ?.let { CrossedCallIntent(it, SystemClock.elapsedRealtime() + 8_000L) }
         val attempt = ++requestGeneration
         val id = ByteArray(8).also(random::nextBytes).joinToString("") { "%02x".format(it) }
         mutable.value = mutable.value.copy(requesting = kind, requestingSilent = silent, error = null)
         val payload = (room ?: JSONObject()).put("id", id)
+            .put("warmCall", kind != PairKind.WATCH)
             .put("kind", if (silent && kind != PairKind.WATCH) "${kind.wire}_silent" else kind.wire)
         val endpoint = server
         val peer = consentPeer()
@@ -1439,8 +1573,10 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
             }
         }
     }
-    fun answer(id: String, accepted: Boolean): Boolean {
+    fun answer(id: String, accepted: Boolean, voiceOnly: Boolean = false): Boolean {
         val ring = mutable.value.ring?.takeIf { it.incoming && it.id == id && it.until > SystemClock.elapsedRealtime() } ?: return false
+        crossedCallIntent = null
+        voiceOnlyJoinId = id.takeIf { accepted && voiceOnly }
         val kind = ring.kind
         val busy = TogetherActiveCallService.inCall.value && kind != PairKind.WATCH
         if (accepted && !busy) {
@@ -1479,6 +1615,7 @@ internal class TogetherPairing(app: Application, val chat: PairedChat = PairedCh
         return send("answer", payload).also { if (!it) callConsent.clear() }
     }
     fun cancelPendingCall() {
+        crossedCallIntent = null
         if (mutable.value.requesting == null) return
         if (knownCallId != null && lifecycle.current?.phase == CallPhase.Requesting) {
             finishCall(knownCallId, "cancel")

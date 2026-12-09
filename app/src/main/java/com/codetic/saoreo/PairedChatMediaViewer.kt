@@ -20,6 +20,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -38,6 +39,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.res.painterResource
@@ -65,6 +67,19 @@ internal fun ChatMediaViewer(pairing: TogetherPairing, message: PairedMessage,
     onLoaded: (File) -> Unit = {}, album: List<PairedMessage> = emptyList(), initialIndex: Int = 0,
     close: () -> Unit) {
     val initial = album.getOrNull(initialIndex) ?: message
+    if (initial.attachment?.privateMedia == true) {
+        val activity = LocalActivity.current
+        DisposableEffect(activity) {
+            val release = activity?.let { (it.application as? SaoreoApp)?.screenCaptureProtection?.acquireTransient(it) }
+            onDispose { release?.invoke() }
+        }
+        Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false, securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn)) {
+            ShowMediaSystemBars()
+            ChatMediaPage(pairing, initial, active = true, scrolling = false, onLoaded = {}, close = close)
+        }
+        return
+    }
     val live by pairing.chat.messages.collectAsState()
     val liveById = remember(live) { live.associateBy { it.outgoing to it.id } }
     var pages by remember(initial.id, initial.outgoing) { mutableStateOf<List<PairedMessage>>(emptyList()) }
@@ -97,7 +112,11 @@ internal fun ChatMediaViewer(pairing: TogetherPairing, message: PairedMessage,
     }
     LaunchedEffect(live, initial.attachment?.album) {
         val albumId = initial.attachment?.album ?: return@LaunchedEffect
-        val additions = live.filter { it.outgoing == initial.outgoing && it.attachment?.album == albumId }
+        val additions = live.filter {
+            it.outgoing == initial.outgoing && it.attachment?.let { attachment ->
+                attachment.album == albumId && !attachment.privateMedia
+            } == true
+        }
         if (pages.isNotEmpty() && additions.any { entry -> pages.none { it.id == entry.id && it.outgoing == entry.outgoing } })
             pages = progressiveMediaOrder(pages + additions)
     }
@@ -106,9 +125,10 @@ internal fun ChatMediaViewer(pairing: TogetherPairing, message: PairedMessage,
         ShowMediaSystemBars()
         HorizontalPager(pager, Modifier.fillMaxSize(), beyondViewportPageCount = 1,
             key = { pages[it].outgoing to pages[it].id }) { index ->
-            val page = pages[index]
-            ChatMediaPage(pairing, liveById[page.outgoing to page.id] ?: page, pager.settledPage == index, pager.isScrollInProgress,
-                onLoaded, close)
+            val stored = pages[index]
+            val page = liveById[stored.outgoing to stored.id] ?: stored
+            val active = pager.settledPage == index
+            ChatMediaPage(pairing, page, active, pager.isScrollInProgress, onLoaded, close)
         }
     }
 }
@@ -117,7 +137,9 @@ internal fun ChatMediaViewer(pairing: TogetherPairing, message: PairedMessage,
 internal fun ChatGroupedMediaViewer(pairing: TogetherPairing, group: List<PairedMessage>, close: () -> Unit) {
     val state = rememberLazyListState()
     var opened by remember { mutableStateOf<PairedMessage?>(null) }
-    val count = maxOf(group.size, group.maxOfOrNull { it.attachment?.albumCount ?: 0 } ?: 0)
+    var removed by remember { mutableStateOf(emptySet<Pair<Boolean, String>>()) }
+    val entries = group.filterNot { (it.outgoing to it.id) in removed || it.deleted }
+    val count = entries.size
     if (opened != null) {
         ChatMediaViewer(pairing, requireNotNull(opened)) { opened = null }
     } else Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
@@ -129,24 +151,21 @@ internal fun ChatGroupedMediaViewer(pairing: TogetherPairing, group: List<Paired
                 Text("$count media", color = Color.White)
             }
             LazyColumn(state = state, contentPadding = PaddingValues(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(count, key = { "album-slot-$it" }) { index ->
-                    val entry = if (group.any { it.attachment?.albumIndex != null })
-                        group.firstOrNull { it.attachment?.albumIndex == index } else group.getOrNull(index)
-                    if (entry == null) {
-                        Box(Modifier.fillMaxWidth().height(120.dp).background(Color(0xff202020)), contentAlignment = Alignment.Center) {
-                            Text("Waiting for media…", color = Color.White)
-                        }
-                        return@items
-                    }
+                items(entries, key = { it.outgoing to it.id }) { entry ->
                     val item = entry.attachment ?: return@items
                     val preview = remember(item) { item.previewBitmap() }
                     val aspect = item.preview?.let { it.width.toFloat() / it.height }
                         ?: preview?.let { it.width.toFloat() / it.height } ?: 1f
-                    Box(Modifier.fillMaxWidth().aspectRatio(aspect.coerceIn(.4f, 3f)).clickable { opened = entry },
+                    var actions by remember(entry.id) { mutableStateOf(false) }
+                    Box(Modifier.fillMaxWidth().aspectRatio(aspect.coerceIn(.4f, 3f))
+                        .testTag("Album media " + entry.id).mediaHold { actions = true }.clickable { opened = entry },
                         contentAlignment = Alignment.Center) {
                         ChatTilePreview(pairing, entry, Modifier.fillMaxSize(), scale = ContentScale.Fit)
-                        if (item.mime.startsWith("video/")) Icon(painterResource(R.drawable.ic_media_play), "Play video",
+                        if (!item.privateMedia && item.mime.startsWith("video/")) Icon(painterResource(R.drawable.ic_media_play), "Play video",
                             Modifier.size(36.dp), Color.White)
+                        MediaMessageActions(pairing, entry, actions, { actions = false }, Modifier.align(Alignment.TopEnd)) {
+                            removed = removed + (entry.outgoing to entry.id)
+                        }
                         ChatThumbnailTransferFooter(pairing, listOf(entry), true,
                             Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(8.dp))
                     }
@@ -160,6 +179,7 @@ internal fun ChatGroupedMediaViewer(pairing: TogetherPairing, group: List<Paired
 private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage, active: Boolean, scrolling: Boolean,
     onLoaded: (File) -> Unit, close: () -> Unit) {
     val item = activeMessage.attachment ?: return
+    var actions by remember(item.id) { mutableStateOf(false) }
     val pairingMediaContext = LocalContext.current
     val activity = LocalActivity.current
     val scope = rememberCoroutineScope()
@@ -172,13 +192,29 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
     val downloadState = downloadStates["${pairing.conversationId}:${item.id}"]
     val cached = remember(item.id, item.hash, downloadState) { pairing.cachedAttachment(activeMessage) }
     var outgoingFile by remember(item.id, item.hash) { mutableStateOf<File?>(null) }
+    var privateError by remember(item.id, item.hash) { mutableStateOf<String?>(null) }
+    var privateAttempt by remember(item.id, item.hash) { mutableIntStateOf(0) }
     val file = outgoingFile ?: cached
     var controls by remember(item.id) { mutableStateOf(true) }
     var playing by remember(item.id) { mutableStateOf(false) }
     var interaction by remember(item.id) { mutableIntStateOf(0) }
     fun showControls() { controls = true; interaction++ }
     fun toggleControls() { if (controls) controls = false else showControls() }
-    LaunchedEffect(item.id, item.hash, active, activeMessage.remoteTransferState) {
+    LaunchedEffect(item.id, item.hash, active, activeMessage.remoteTransferState, privateAttempt) {
+        if (item.privateMedia) {
+            outgoingFile = null
+            privateError = null
+            if (item.hash == "0".repeat(64)) {
+                privateError = "Private media is still preparing."
+            } else try {
+                pairing.withPrivateAttachment(activeMessage) { opened ->
+                    outgoingFile = opened
+                    kotlinx.coroutines.awaitCancellation()
+                }
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) { privateError = attachmentFailure(failure) }
+            return@LaunchedEffect
+        }
         if (active && file == null && item.hash != "0".repeat(64)) {
             if (!activeMessage.outgoing) pairing.downloadAttachment(activeMessage)
             else try { outgoingFile = pairing.openAttachment(activeMessage) }
@@ -186,7 +222,7 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
             catch (_: java.io.IOException) { }
         }
     }
-    LaunchedEffect(file, active) { if (active) file?.let(onLoaded) }
+    LaunchedEffect(file, active) { if (active && !item.privateMedia) file?.let(onLoaded) }
     LaunchedEffect(controls, interaction, file, playing) {
         if (controls && file != null && video && playing) {
             delay(4_000)
@@ -205,10 +241,11 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
     val dismissOffset = remember(item.id) { Animatable(0f) }
     var drag by remember(item.id) { mutableFloatStateOf(0f) }
     val offset = drag + dismissOffset.value
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    BoxWithConstraints(Modifier.fillMaxSize().mediaHold { actions = true }) {
         val height = with(androidx.compose.ui.platform.LocalDensity.current) { maxHeight.toPx() }.coerceAtLeast(1f)
         val progress = (offset / (height * .5f)).coerceIn(0f, 1f)
-        Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 1f - progress)))
+        if (item.sticker) ConversationBackdrop(pairing, Modifier.matchParentSize().graphicsLayer { alpha = 1f - progress })
+        else Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 1f - progress)))
         Box(Modifier.fillMaxSize().clipToBounds().pointerInput(item.id, active, scrolling) {
             if (!active || scrolling) return@pointerInput
             awaitEachGesture {
@@ -271,10 +308,20 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
                 }
             }
             val thumbnail = remember(item) { item.previewBitmap() }
-            if (source != null && !video) AsyncImage(
+            if (item.sticker) {
+                ChatStickerImage(source, Modifier.fillMaxSize().pointerInput(item.id, zoomEnabled) {
+                    if (zoomEnabled) detectTapGestures(onTap = { toggleControls() }, onDoubleTap = { focus ->
+                        zoomAnimation?.cancel()
+                        val viewport = size
+                        zoomAnimation = scope.launch { zoom.toggle(focus, viewport, photoSize) }
+                    })
+                }.then(zoom.imageLayer()), onSize = { photoSize = it })
+            } else if (source != null && !video) AsyncImage(
                 model = remember(source, pairingMediaContext) {
                     coil.request.ImageRequest.Builder(pairingMediaContext).data(source).size(4096)
-                        .diskCachePolicy(coil.request.CachePolicy.DISABLED).build()
+                        .diskCachePolicy(coil.request.CachePolicy.DISABLED)
+                        .memoryCachePolicy(if (item.privateMedia) coil.request.CachePolicy.DISABLED else coil.request.CachePolicy.ENABLED)
+                        .build()
                 },
                 contentDescription = "Photo",
                 modifier = Modifier.fillMaxSize().pointerInput(item.id, zoomEnabled) {
@@ -294,7 +341,15 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
                 Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
             else if (thumbnail != null) androidx.compose.foundation.Image(thumbnail.asImageBitmap(), if (video) "Video" else "Photo",
                 Modifier.fillMaxSize().blur(2.dp), contentScale = ContentScale.Fit)
-            if (source == null && active && !scrolling) {
+            if (source == null && item.privateMedia) {
+                val failure = privateError
+                if (failure == null) CircularProgressIndicator(Modifier.size(32.dp))
+                else Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(failure, color = Color.White, modifier = Modifier.padding(12.dp))
+                    TextButton({ privateAttempt++ }) { Text("Try again") }
+                }
+            }
+            if (source == null && active && !scrolling && !item.privateMedia) {
                 ChatThumbnailTransferFooter(pairing, listOf(activeMessage), true,
                     Modifier.align(Alignment.BottomCenter).navigationBarsPadding().widthIn(max = 240.dp)
                         .fillMaxWidth().padding(horizontal = 12.dp, vertical = 16.dp))
@@ -305,34 +360,111 @@ private fun ChatMediaPage(pairing: TogetherPairing, activeMessage: PairedMessage
                 IconButton(close) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Close media", tint = Color.White) }
                 Text(date, Modifier.weight(1f).padding(end = 8.dp), color = Color.White, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
-                IconButton({
-                    if (source != null) scope.launch {
-                        val label = try {
-                            saveChatGallery(pairingMediaContext, item, source)
-                            "Saved to gallery"
-                        } catch (cancel: CancellationException) { throw cancel }
-                        catch (_: Exception) { "Couldn’t save to gallery." }
-                        android.widget.Toast.makeText(pairingMediaContext, label, android.widget.Toast.LENGTH_SHORT).show()
+                MediaMessageActions(pairing, activeMessage, actions, { actions = false }, onRemoved = close)
+                if (!item.privateMedia) {
+                    IconButton({
+                        if (source != null) scope.launch {
+                            val label = try {
+                                saveChatGallery(pairingMediaContext, item, source)
+                                "Saved to gallery"
+                            } catch (cancel: CancellationException) { throw cancel }
+                            catch (_: Exception) { "Couldn’t save to gallery." }
+                            android.widget.Toast.makeText(pairingMediaContext, label, android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }, enabled = source != null) {
+                        Icon(painterResource(R.drawable.ic_nav_downloads), "Save to gallery",
+                            tint = Color.White.copy(alpha = if (source == null) .4f else 1f))
                     }
-                }, enabled = source != null) {
-                    Icon(painterResource(R.drawable.ic_nav_downloads), "Save to gallery",
-                        tint = Color.White.copy(alpha = if (source == null) .4f else 1f))
-                }
-                IconButton({
-                    val context = pairingMediaContext
-                    if (source == null) return@IconButton
-                    val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".pairedmedia", source)
-                    val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType(item.mime)
-                        .putExtra(android.content.Intent.EXTRA_STREAM, uri).addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    if (activity is TogetherActivity) activity.launchTogetherShare(send)
-                    else activity?.startActivity(android.content.Intent.createChooser(send, null))
-                }, enabled = source != null) {
-                    Icon(Icons.Outlined.Share, "Share", tint = Color.White.copy(alpha = if (source == null) .4f else 1f))
+                    IconButton({
+                        val context = pairingMediaContext
+                        if (source == null) return@IconButton
+                        val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".pairedmedia", source)
+                        val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType(item.mime)
+                            .putExtra(android.content.Intent.EXTRA_STREAM, uri).addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        if (activity is TogetherActivity) activity.launchTogetherShare(send)
+                        else activity?.startActivity(android.content.Intent.createChooser(send, null))
+                    }, enabled = source != null) {
+                        Icon(Icons.Outlined.Share, "Share", tint = Color.White.copy(alpha = if (source == null) .4f else 1f))
+                    }
                 }
             }
         }
     }
 }
+
+private fun Modifier.mediaHold(onHold: () -> Unit): Modifier = pointerInput(onHold) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        val held = withTimeoutOrNull(maxOf(550L, viewConfiguration.longPressTimeoutMillis)) {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull false
+                if (!change.pressed || event.changes.count { it.pressed } > 1 ||
+                    (change.position - down.position).getDistance() > viewConfiguration.touchSlop)
+                    return@withTimeoutOrNull false
+            }
+        }
+        if (held == null) {
+            onHold()
+            do {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                event.changes.forEach { it.consume() }
+            } while (event.changes.any { it.pressed })
+        }
+    }
+}
+
+@Composable
+private fun MediaMessageActions(pairing: TogetherPairing, message: PairedMessage,
+    menu: Boolean, dismiss: () -> Unit, modifier: Modifier = Modifier, onRemoved: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val live by pairing.chat.messages.collectAsState()
+    val item = live.firstOrNull { it.id == message.id && it.outgoing == message.outgoing } ?: message
+    if (item.deleted) return
+    var react by remember(item.id) { mutableStateOf(false) }
+    var delete by remember(item.id) { mutableStateOf(false) }
+    fun update(change: suspend () -> Boolean, onSuccess: () -> Unit = {}) {
+        scope.launch {
+            val success = try { change() }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { false }
+            if (success) onSuccess()
+            else android.widget.Toast.makeText(context, "Couldn’t update media.", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+    Box(modifier) {
+        DropdownMenu(expanded = menu, onDismissRequest = dismiss) {
+            DropdownMenuItem(text = { Text("React") }, onClick = { dismiss(); react = true })
+            DropdownMenuItem(text = { Text("Delete media") }, onClick = { dismiss(); delete = true })
+        }
+    }
+    val security = DialogProperties(securePolicy = if (item.attachment?.privateMedia == true)
+        androidx.compose.ui.window.SecureFlagPolicy.SecureOn else androidx.compose.ui.window.SecureFlagPolicy.Inherit)
+    if (react) AlertDialog(onDismissRequest = { react = false }, title = { Text("React") },
+        text = {
+            ChatReactionBar(item.ownReaction) { value ->
+                react = false
+                update({ pairing.messageAction(item, ChatAction.REACT, if (item.ownReaction == value) "" else value) })
+            }
+        }, confirmButton = { TextButton({ react = false }) { Text("Close") } }, properties = security)
+    if (delete) AlertDialog(onDismissRequest = { delete = false }, title = { Text("Delete media?") },
+        text = { Text("Remove this item from the conversation.") },
+        confirmButton = {
+            Column {
+                TextButton({
+                    delete = false
+                    update({ pairing.hideMessages(listOf(item)); true }, onRemoved)
+                }) { Text("Delete for me") }
+                if (item.outgoing) TextButton({
+                    delete = false
+                    update({ pairing.messageAction(item, ChatAction.DELETE) }, onRemoved)
+                }) { Text("Delete for everyone") }
+            }
+        }, dismissButton = { TextButton({ delete = false }) { Text("Cancel") } }, properties = security)
+}
+
+internal fun privateChatViewCache(context: android.content.Context) = File(context.cacheDir, "private-chat-view")
 
 @Composable
 private fun ShowMediaSystemBars() {
@@ -448,12 +580,13 @@ internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, 
             Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .then(if (padNavigationBars) Modifier.navigationBarsPadding() else Modifier)
                 .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .65f))))
-                .padding(horizontal = 18.dp, vertical = 6.dp).height(44.dp),
+                .padding(horizontal = 10.dp)
+                .padding(top = 6.dp, bottom = if (draftPreview) 6.dp else 19.dp).height(44.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 val fraction = scrub ?: if (selectedDuration > 0) ((position - start).toFloat() / selectedDuration).coerceIn(0f, 1f) else 0f
-                val sideWidth = 80.dp
+                val timeWidth = 42.dp
                 val timeStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp)
-                Box(Modifier.width(sideWidth), contentAlignment = Alignment.CenterEnd) {
+                Box(Modifier.width(timeWidth), contentAlignment = Alignment.CenterEnd) {
                     Text(chatMediaDuration((fraction * selectedDuration).toLong()), color = Color.White,
                         style = timeStyle, maxLines = 1)
                 }
@@ -474,7 +607,7 @@ internal fun ChatViewerVideo(uri: Uri, controls: Boolean, interact: () -> Unit, 
                         scrub = null
                         interact()
                     })
-                Row(Modifier.width(sideWidth), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.width(timeWidth + 38.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(chatMediaDuration(selectedDuration), Modifier.weight(1f), color = Color.White,
                         style = timeStyle, maxLines = 1)
                     IconButton({

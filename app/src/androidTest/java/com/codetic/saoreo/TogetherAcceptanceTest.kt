@@ -90,6 +90,21 @@ class TogetherAcceptanceTest {
             track.addSink(sink)
             try {
                 withTimeout(35_000) { while (frames.get() < 5) delay(100) }
+                if (args.getString("exerciseVideoPause") == "true") {
+                    withContext(Dispatchers.Main) { cb.setSharedVideoPaused(true) }
+                    withTimeout(10_000) { ca.state.first { it.videoPaused && !it.camera } }
+                    assertTrue(cb.state.value.videoPaused)
+                    assertEquals("Connected", ca.state.value.connection)
+                    assertEquals("Connected", cb.state.value.connection)
+                    val beforeResume = frames.get()
+                    withContext(Dispatchers.Main) { cb.setSharedVideoPaused(false) }
+                    withTimeout(15_000) {
+                        ca.state.first { !it.videoPaused && it.camera }
+                        while (frames.get() < beforeResume + 5) delay(100)
+                    }
+                    assertFalse(cb.state.value.camera)
+                    android.util.Log.i("SAOREO_TEST", "PASS shared pause and resume over authenticated signaling")
+                }
                 if (args.getString("exerciseRecovery") == "true") {
                     val count = frames.get()
                     withContext(Dispatchers.Main) { ca.retryConnection() }

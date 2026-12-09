@@ -41,12 +41,14 @@ internal data class PairedMessage(
     val reply: ChatReference? = null, val edited: Boolean = false, val deleted: Boolean = false,
     val reactions: List<String> = emptyList(), val ownReaction: String? = null, val seen: Boolean = true, val call: PairedCallEntry? = null, val played: Boolean = false,
     val callSession: String? = null, val remoteTransferState: String? = null,
+    val stickerSource: String? = null,
 )
 
 internal data class PairedPhotoChoices(val conversation: String, val partnerPhoto: String?, val myPhoto: String?,
     val partnerName: String?, val myName: String?)
 
 internal data class ChatReference(val id: String, val outgoing: Boolean, val preview: String)
+internal const val STICKER_LIBRARY_EVENT = "sticker_library"
 internal enum class SharedChatTab { Media, Files, Links, Voice }
 internal enum class ChatAction(val wire: String) { EDIT("edit"), DELETE("delete"), REACT("react") }
 internal val chatReactions = listOf("👍", "❤️", "😂", "😮", "😢", "🙏")
@@ -135,6 +137,7 @@ internal class PairedChat(private val context: Context, private val databaseName
     private val lock = Mutex()
     private val textOutbox = Mutex()
     private val preparationSlots = Semaphore(2)
+    private val stickerPreparation = Semaphore(1)
     private val downloads = ChatDownloads(kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO))
     val downloadStates get() = downloads.states
     private val preparing = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -329,14 +332,16 @@ internal class PairedChat(private val context: Context, private val databaseName
 
     /** Reserve the full group in one transaction before doing any expensive encryption. */
     suspend fun reserveAlbum(peer: ChatPeer, uris: List<Uri>, album: String?, reply: ChatReference?, caption: String, session: String?,
-        normalQuality: Boolean = false): List<String> {
+        normalQuality: Boolean = false, privateItems: Set<Uri> = emptySet(), sticker: Boolean = false, stickerPack: String? = null): List<String> {
         if (uris.isEmpty() || uris.size > 20) return emptyList()
         val drafts = withContext(Dispatchers.IO) {
             uris.mapIndexed { index, uri ->
                 if (uri.scheme == "content") runCatching {
                     context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                uri to attachments.placeholder(newId(), uri, album, index, uris.size)
+                val id = if (stickerPack == null) newId() else uri.lastPathSegment.orEmpty()
+                    .substringBeforeLast('.').replace("-", "").also { require(idPattern.matches(it)) }
+                uri to attachments.placeholder(id, uri, album, index, uris.size, uri in privateItems, sticker)
             }
         }
         return onDatabase {
@@ -346,16 +351,25 @@ internal class PairedChat(private val context: Context, private val databaseName
             try {
                 val now = System.currentTimeMillis()
                 drafts.forEachIndexed { index, (uri, item) ->
-                    val text = if (index == 0 && caption.isNotBlank()) caption else item.name
-                    db.insertOrThrow("message", null, ContentValues().apply {
+                    val text = when {
+                        stickerPack != null -> stickerPack
+                        sticker -> "Sticker"
+                        index == 0 && caption.isNotBlank() -> caption
+                        else -> item.name
+                    }
+                    db.insertWithOnConflict("message", null, ContentValues().apply {
                         put("conversation", peer.conversation); put("id", item.id); put("body", text)
                         put("outgoing", 1); put("time", now + index); put("status", -2)
                         put("attachment", item.json().toString()); put("source_uri", uri.toString())
                         put("compress_media", if (normalQuality) 1 else 0)
+                        if (stickerPack != null) {
+                            putEvent(JSONObject().put("type", STICKER_LIBRARY_EVENT).put("target", item.id)
+                                .put("own", true).put("revision", now), true)
+                        }
                         put("call_session", session?.takeIf(::validCallChatSession))
                         if (index == 0) reply?.let { put("reply", JSONObject().put("id", it.id)
                             .put("own", it.outgoing).put("preview", it.preview.take(120)).toString()) }
-                    })
+                    }, if (stickerPack == null) SQLiteDatabase.CONFLICT_ABORT else SQLiteDatabase.CONFLICT_IGNORE)
                 }
                 db.setTransactionSuccessful()
             } finally { db.endTransaction() }
@@ -364,7 +378,8 @@ internal class PairedChat(private val context: Context, private val databaseName
         }
     }
 
-    suspend fun prepareReserved(peer: ChatPeer, id: String): Boolean = preparationSlots.withPermit {
+    suspend fun prepareReserved(peer: ChatPeer, id: String, sticker: Boolean = false): Boolean =
+        (if (sticker) stickerPreparation else preparationSlots).withPermit {
         if (!preparing.add(id)) return@withPermit false
         val preparationKey = peer.conversation to id
         val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -374,9 +389,9 @@ internal class PairedChat(private val context: Context, private val databaseName
         try {
             val row = onDatabase {
                 if (peer != active) null else database.readableDatabase.rawQuery(
-                    "SELECT source_uri,attachment,body,reply,call_session,compress_media FROM message WHERE conversation=? AND id=? AND outgoing=1 AND status=-2",
+                    "SELECT source_uri,attachment,body,reply,call_session,compress_media,event,revision FROM message WHERE conversation=? AND id=? AND outgoing=1 AND status=-2",
                     arrayOf(peer.conversation, id)).use { cursor ->
-                    if (cursor.moveToFirst()) List(6) { cursor.getString(it) } else null
+                    if (cursor.moveToFirst()) List(8) { cursor.getString(it) } else null
                 }
             } ?: return@withPermit false
             val draft = ChatAttachment.parse(JSONObject(row[1])) ?: return@withPermit false
@@ -389,19 +404,22 @@ internal class PairedChat(private val context: Context, private val databaseName
             started = true
             attachments.discardOutgoing(peer, id)
             val item = attachments.stage(peer, withContext(Dispatchers.IO) { key(peer, peer.self, "attachment") },
-                id, source, draft.voice, draft.duration, draft.waveform, normalQuality = row[5] == "1") { !cancelled.get() }
+                id, source, draft.voice, draft.duration, draft.waveform, normalQuality = row[5] == "1", privateMedia = draft.privateMedia, sticker = draft.sticker) { !cancelled.get() }
                 .copy(album = draft.album, albumIndex = draft.albumIndex, albumCount = draft.albumCount)
             val descriptor = if (row[2].encodeToByteArray().size > 2700) item.copy(thumbnail = null) else item
             onDatabase {
                 if (peer != active) return@onDatabase
                 val text = if (row[2] == draft.name) item.name else row[2]
                 val clear = JSONObject().put("id", id).put("text", text).put("attachment", descriptor.json())
+                if (row[6] == STICKER_LIBRARY_EVENT) clear.put("event", JSONObject()
+                    .put("type", STICKER_LIBRARY_EVENT).put("target", id).put("own", true).put("revision", row[7].toLong()))
                 row[3]?.let { clear.put("reply", JSONObject(it)) }
                 row[4]?.let { clear.put("callSession", it) }
                 committed = database.writableDatabase.update("message", ContentValues().apply {
                     put("body", text); put("attachment", descriptor.json().toString())
                     put("envelope", encryptChatEnvelope(key(peer, peer.self), clear.toString()))
-                    put("status", 0); putNull("source_uri")
+                    put("status", 0)
+                    if (!item.sticker) putNull("source_uri")
                 }, "conversation=? AND id=? AND outgoing=1 AND status=-2", arrayOf(peer.conversation, id)) > 0
                 publish()
             }
@@ -424,9 +442,59 @@ internal class PairedChat(private val context: Context, private val databaseName
         }
     }
 
-    suspend fun pendingPreparation(peer: ChatPeer): List<String> = onDatabase {
-        ids(peer, "outgoing=1 AND status=-2 AND source_uri IS NOT NULL")
+    suspend fun pendingPreparation(peer: ChatPeer, sticker: Boolean = false): List<String> = onDatabase {
+        val stickerValue = if (sticker) 1 else 0
+        ids(peer, "outgoing=1 AND status=-2 AND source_uri IS NOT NULL AND coalesce(json_extract(attachment,'$.sticker'),0)=$stickerValue")
     }
+
+    private val mutableStickerLibrary = MutableStateFlow(emptyList<PairedMessage>())
+    val stickerLibrary = mutableStickerLibrary.asStateFlow()
+
+    suspend fun downloadStickerLibrary(peer: ChatPeer, known: Set<String>, transfer: suspend (AttachmentRequest) -> String,
+        onAvailable: suspend (PairedMessage, File) -> Unit) {
+        val incoming = onDatabase {
+            if (active != peer) emptyList() else mutableStickerLibrary.value.filter { !it.outgoing && it.id !in known }
+        }
+        for (message in incoming) {
+            try { onAvailable(message, openAttachment(peer, message, transfer = transfer)) }
+            catch (error: ChatHttpError) { if (error.code !in setOf(404, 410)) throw error }
+        }
+    }
+
+    suspend fun recoverCachedLibraryStickers(known: Set<String>): List<Pair<PairedMessage, File>> {
+        val records = onDatabase {
+            database.readableDatabase.rawQuery("""SELECT conversation,id,body,time,attachment FROM message
+                WHERE event=? AND outgoing=0 ORDER BY time DESC""", arrayOf(STICKER_LIBRARY_EVENT)).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getString(1)
+                        if (id in known) continue
+                        val item = ChatAttachment.parse(JSONObject(cursor.getString(4))) ?: continue
+                        add(cursor.getString(0) to PairedMessage(id, cursor.getString(2), false,
+                            cursor.getLong(3), 2, item))
+                    }
+                }
+            }
+        }
+        return withContext(Dispatchers.IO) {
+            records.mapNotNull { (conversation, message) ->
+                attachments.cachedLibrarySticker(conversation, checkNotNull(message.attachment))?.let { message to it }
+            }
+        }
+    }
+
+    suspend fun cancelSavedStickerShares(peer: ChatPeer, ids: Set<String>) = onDatabase {
+        val db = database.writableDatabase
+        for (id in ids) activeUploads[peer.conversation to id]?.set(true)
+        for (batch in ids.chunked(100)) {
+            val slots = batch.joinToString(",") { "?" }
+            db.execSQL("""UPDATE message SET status=-3 WHERE conversation=? AND event=?
+                AND outgoing=1 AND status IN (-2,0) AND id IN ($slots)""",
+                (listOf(peer.conversation, STICKER_LIBRARY_EVENT) + batch).toTypedArray())
+        }
+        publish()
+    }
+
     suspend fun pendingMediaEvents(peer: ChatPeer): Boolean = onDatabase {
         ids(peer, "outgoing=1 AND status=0 AND event='media_state'").isNotEmpty()
     }
@@ -441,8 +509,13 @@ internal class PairedChat(private val context: Context, private val databaseName
             prefs.edit().putStringSet(peer.conversation, hidden + callIds).apply()
             publishCalls()
         }
-        for (item in items.filter { it.call == null }) db.execSQL("UPDATE message SET hidden=1 WHERE conversation=? AND id=? AND outgoing=? AND event IS NULL",
-            arrayOf<Any>(peer.conversation, item.id, if (item.outgoing) 1 else 0))
+        for (item in items.filter { it.call == null }) {
+            if (item.outgoing && item.attachment != null) activeUploads[peer.conversation to item.id]?.set(true)
+            db.execSQL("""UPDATE message SET hidden=1,
+                status=CASE WHEN outgoing=1 AND attachment IS NOT NULL AND status IN (0,-2,-1) THEN -3 ELSE status END
+                WHERE conversation=? AND id=? AND outgoing=? AND event IS NULL""",
+                arrayOf<Any>(peer.conversation, item.id, if (item.outgoing) 1 else 0))
+        }
         publish()
     }
 
@@ -501,7 +574,7 @@ internal class PairedChat(private val context: Context, private val databaseName
         val candidates = recent.filter { message ->
             val item = message.attachment
             val downloadKey = item?.let { "${peer.conversation}:${it.id}" }
-            !message.outgoing && item != null && item.voice == voiceOnly &&
+            !message.outgoing && item != null && !item.privateMedia && item.voice == voiceOnly &&
                 message.remoteTransferState !in setOf("cancelled", "failed") &&
                 downloadKey !in pausedDownloads.value &&
                 (!voiceOnly || downloadStates.value[downloadKey] != ChatDownloads.State.Failed) &&
@@ -541,7 +614,7 @@ internal class PairedChat(private val context: Context, private val databaseName
                         val outgoing = cursor.getInt(2) == 1
                         val author = if (outgoing) peer.self else peer.partner
                         val item = cursor.getString(5)?.let { ChatAttachment.parse(JSONObject(it)) }
-                        val media = item != null && attachments.contains(peer, author, item)
+                        val media = item != null && !item.privateMedia && attachments.contains(peer, author, item)
                         output.writeByte(1)
                         output.writeUTF(row.put("media", media).toString())
                         if (media) attachments.exportMedia(peer, author, checkNotNull(item), if (outgoing) senderKey else recipientKey, output)
@@ -698,7 +771,8 @@ internal class PairedChat(private val context: Context, private val databaseName
             WHERE m.conversation=? AND m.hidden=0 AND m.event IS NULL
             AND NOT EXISTS (SELECT 1 FROM message e WHERE e.conversation=m.conversation AND e.target=m.id
                 AND e.target_outgoing=m.outgoing AND e.outgoing=m.outgoing AND e.status>=0 AND e.event='delete')
-            AND ((m.attachment IS NOT NULL AND json_extract(m.attachment,'$.voice')=0)
+            AND ((m.attachment IS NOT NULL AND json_extract(m.attachment,'$.voice')=0
+                AND json_extract(m.attachment,'$.mime')!='application/x-saoreo-private')
                 OR (m.attachment IS NULL AND ($body LIKE '%https://%' OR $body LIKE '%http://%' OR $body LIKE '%www.%')))""",
             arrayOf(peer.conversation)).use { cursor ->
             if (cursor.moveToFirst()) cursor.getLong(0) else 0L
@@ -720,12 +794,13 @@ internal class PairedChat(private val context: Context, private val databaseName
         }
     }
 
-    fun cachedAttachment(peer: ChatPeer, message: PairedMessage): File? = message.attachment?.let {
+    fun cachedAttachment(peer: ChatPeer, message: PairedMessage): File? = message.attachment?.takeUnless { it.privateMedia }?.let {
         attachments.cached(peer, if (message.outgoing) peer.self else peer.partner, it).takeIf(File::isFile)
     }
 
     fun startDownload(peer: ChatPeer, message: PairedMessage, transfer: suspend (AttachmentRequest) -> String): kotlinx.coroutines.Deferred<File> {
         val item = requireNotNull(message.attachment)
+        require(!item.privateMedia) { "Private media is view-only." }
         return downloads.start("${peer.conversation}:${item.id}") {
             var attempt = 0
             while (true) {
@@ -749,14 +824,18 @@ internal class PairedChat(private val context: Context, private val databaseName
         if (message.outgoing || preview) openAttachmentFile(peer, message, preview, transfer)
         else startDownload(peer, message, transfer).await()
 
+    suspend fun viewPrivateAttachment(peer: ChatPeer, message: PairedMessage, directory: File,
+        transfer: suspend (AttachmentRequest) -> String): File =
+        openAttachmentFile(peer, message, preview = false, transfer = transfer, privateView = directory)
+
     private suspend fun openAttachmentFile(peer: ChatPeer, message: PairedMessage, preview: Boolean,
-        transfer: suspend (AttachmentRequest) -> String): File {
+        transfer: suspend (AttachmentRequest) -> String, privateView: File? = null): File {
         val item = requireNotNull(message.attachment)
         if (item.hash == "0".repeat(64)) throw java.io.IOException("Attachment is still preparing")
         check(onDatabase { peer == active })
         val author = if (message.outgoing) peer.self else peer.partner
         val decryptionKey = withContext(Dispatchers.IO) { key(peer, author, "attachment") }
-        return attachments.open(peer, author, item, decryptionKey, preview, transfer)
+        return attachments.open(peer, author, item, decryptionKey, preview, privateView, transfer)
     }
 
     private fun newId() = UUID.randomUUID().toString().replace("-", "")
@@ -790,9 +869,9 @@ internal class PairedChat(private val context: Context, private val databaseName
 
     suspend fun retry(id: String) = onDatabase {
         val peer = active ?: return@onDatabase
-        val notify = database.readableDatabase.rawQuery("SELECT 1 FROM message WHERE conversation=? AND id=? AND outgoing=1 AND status IN (-1,-3) AND attachment IS NOT NULL AND envelope IS NOT NULL",
+        val notify = database.readableDatabase.rawQuery("SELECT 1 FROM message WHERE conversation=? AND id=? AND outgoing=1 AND hidden=0 AND status IN (-1,-3) AND attachment IS NOT NULL AND envelope IS NOT NULL",
             arrayOf(peer.conversation, id)).use { it.moveToFirst() }
-        database.writableDatabase.execSQL("UPDATE message SET status=CASE WHEN envelope IS NULL THEN -2 ELSE 0 END WHERE conversation=? AND id=? AND outgoing=1 AND status IN (-1,-3) AND (envelope IS NOT NULL OR source_uri IS NOT NULL)",
+        database.writableDatabase.execSQL("UPDATE message SET status=CASE WHEN envelope IS NULL THEN -2 ELSE 0 END WHERE conversation=? AND id=? AND outgoing=1 AND hidden=0 AND status IN (-1,-3) AND (envelope IS NOT NULL OR source_uri IS NOT NULL)",
             arrayOf<Any>(peer.conversation, id))
         if (notify) enqueueEvent(peer, "media_state", id, true, "resumed")
         publish()
@@ -888,10 +967,12 @@ internal class PairedChat(private val context: Context, private val databaseName
     }
 
     suspend fun sync(peer: ChatPeer, post: suspend (String, JSONObject) -> JSONObject,
-        transfer: suspend (AttachmentRequest) -> String, mediaOnly: Boolean? = null, reconcileReceipts: Boolean = true, onInboxPage: suspend () -> Unit = {}): Boolean {
-        if (mediaOnly != false) attachments.acknowledgeDownloads(peer, transfer)
+        transfer: suspend (AttachmentRequest) -> String, mediaOnly: Boolean? = null, reconcileReceipts: Boolean = true,
+        stickersOnly: Boolean = false, onInboxPage: suspend () -> Unit = {}): Boolean {
+        if (mediaOnly != false && !stickersOnly) attachments.acknowledgeDownloads(peer, transfer)
+        val stickerValue = if (stickersOnly) 1 else 0
         val pendingFilter = when (mediaOnly) {
-            true -> "AND attachment IS NOT NULL"
+            true -> "AND attachment IS NOT NULL AND coalesce(json_extract(attachment,'$.sticker'),0)=$stickerValue"
             false -> "AND attachment IS NULL"
             null -> ""
         }
@@ -919,13 +1000,14 @@ internal class PairedChat(private val context: Context, private val databaseName
                                 arrayOf(peer.conversation, id)).use { it.moveToFirst() && it.getInt(0) == 0 }
                         }
                         if (!stillPending || cancelled.get() || !attachments.upload(peer, item, transfer, onAvailable = {
-                            // Send immutable, authenticated metadata early on updated servers.
-                            // Older servers return 409; preserve compatibility by publishing on completion.
-                            try {
-                                post("chat-send", JSONObject().put("conversation", peer.conversation).put("id", id)
-                                    .put("envelope", envelope).put("attachment", true).put("progressive", true))
-                            } catch (error: ChatHttpError) {
-                                if (error.code != 409) throw error
+                            if (!item.sticker) {
+                                // Older servers return 409. Publish on completion in that case.
+                                try {
+                                    post("chat-send", JSONObject().put("conversation", peer.conversation).put("id", id)
+                                        .put("envelope", envelope).put("attachment", true).put("progressive", true))
+                                } catch (error: ChatHttpError) {
+                                    if (error.code != 409) throw error
+                                }
                             }
                         }) { !cancelled.get() }) return null
                     }
@@ -948,7 +1030,7 @@ internal class PairedChat(private val context: Context, private val databaseName
                 return null
             }
             if (mediaOnly == true) {
-                val laneCount = 2
+                val laneCount = if (stickersOnly) 1 else 2
                 val claim = Mutex()
                 val attempted = mutableSetOf<String>()
                 var activeCount = 0
@@ -1102,9 +1184,11 @@ internal class PairedChat(private val context: Context, private val databaseName
         val event = clear?.optJSONObject("event")
         val attachment = ChatAttachment.parse(clear?.optJSONObject("attachment"))
         val photoEvent = event?.optString("type") in photoEvents
+        val stickerEvent = event?.optString("type") == STICKER_LIBRARY_EVENT
+        if (stickerEvent && (attachment?.sticker != true || event?.optString("target") != id)) return -1
         if (clear == null || !photoEvent && body.length > 2000 || event == null && body.isBlank() ||
             clear.has("event") && !validEvent(event, body, peer.conversation) ||
-            clear.has("attachment") && (attachment?.id != id || attachment?.hash == "0".repeat(64) || event != null)) return -1
+            clear.has("attachment") && (attachment?.id != id || attachment?.hash == "0".repeat(64) || event != null && !stickerEvent)) return -1
         val reference = clear.optJSONObject("reply")?.takeIf {
             idPattern.matches(it.optString("id")) && it.opt("own") is Boolean &&
                 it.optString("preview").length <= 120
@@ -1154,7 +1238,7 @@ internal class PairedChat(private val context: Context, private val databaseName
             else -> 1
         }
         database.writableDatabase.execSQL(
-            "UPDATE message SET status=max(status, ?), time=CASE WHEN json_extract(attachment,'$.albumIndex') IS NOT NULL THEN time ELSE coalesce(?,time) END WHERE conversation=? AND outgoing=1 AND id=?" +
+            "UPDATE message SET status=max(status, ?), time=CASE WHEN json_extract(attachment,'$.albumIndex') IS NOT NULL OR json_extract(attachment,'$.sticker')=1 THEN time ELSE coalesce(?,time) END WHERE conversation=? AND outgoing=1 AND id=?" +
                 if (uploadComplete) " AND status=0" else " AND (attachment IS NULL OR status>0)",
             arrayOf<Any?>(status, ack.optLong("queued").takeIf { it > 0 }, peer.conversation, id))
     }
@@ -1168,6 +1252,7 @@ internal class PairedChat(private val context: Context, private val databaseName
         if (!idPattern.matches(event.optString("target")) || event.opt("own") !is Boolean ||
             event.optLong("revision") !in 1..Long.MAX_VALUE) return false
         return when (event.optString("type")) {
+            STICKER_LIBRARY_EVENT -> event.optBoolean("own") && body.isNotBlank() && validProfileName(body)
             "edit" -> event.optBoolean("own") && body.isNotBlank()
             "delete" -> event.optBoolean("own") && body.isEmpty()
             "react" -> body.isEmpty() || body in chatReactions
@@ -1198,6 +1283,19 @@ internal class PairedChat(private val context: Context, private val databaseName
 
     private fun publish() {
         mutable.value = active?.let { readMessages(it, limit) }.orEmpty()
+        mutableStickerLibrary.value = active?.let { peer ->
+            database.readableDatabase.rawQuery("""SELECT id,body,outgoing,time,status,attachment,source_uri FROM message
+                WHERE conversation=? AND event=? AND hidden=0 ORDER BY time DESC,id DESC""",
+                arrayOf(peer.conversation, STICKER_LIBRARY_EVENT)).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) {
+                        val item = ChatAttachment.parse(JSONObject(cursor.getString(5))) ?: continue
+                        if (item.sticker) add(PairedMessage(cursor.getString(0), cursor.getString(1), cursor.getInt(2) == 1,
+                            cursor.getLong(3), cursor.getInt(4), item, stickerSource = cursor.getString(6)))
+                    }
+                }
+            }
+        }.orEmpty()
         mutablePhotos.value = active?.let { peer ->
             fun choice(event: String, outgoing: String): String? = database.readableDatabase.rawQuery("""SELECT body FROM message
                 WHERE conversation=? AND event=? AND outgoing=? AND status>=0
@@ -1224,9 +1322,9 @@ internal class PairedChat(private val context: Context, private val databaseName
         val mediaState = "($actions AND e.event='media_state' AND e.outgoing=m.outgoing ORDER BY e.revision DESC LIMIT 1)"
         val search = if (query == null) "" else "AND NOT ($deleted) AND instr(lower(coalesce($edit, m.body)), lower(?))>0"
         val category = when (shared) {
-            SharedChatTab.Media -> "m.attachment IS NOT NULL AND (json_extract(m.attachment,'$.mime') LIKE 'image/%' OR json_extract(m.attachment,'$.mime') LIKE 'video/%')"
+            SharedChatTab.Media -> "m.attachment IS NOT NULL AND (json_extract(m.attachment,'$.mime') LIKE 'image/%' OR json_extract(m.attachment,'$.mime') LIKE 'video/%' )"
             SharedChatTab.Voice -> "json_extract(m.attachment,'$.voice')=1"
-            SharedChatTab.Files -> "m.attachment IS NOT NULL AND json_extract(m.attachment,'$.voice')=0 AND json_extract(m.attachment,'$.mime') NOT LIKE 'image/%' AND json_extract(m.attachment,'$.mime') NOT LIKE 'video/%'"
+            SharedChatTab.Files -> "m.attachment IS NOT NULL AND json_extract(m.attachment,'$.voice')=0 AND json_extract(m.attachment,'$.mime') NOT LIKE 'image/%' AND json_extract(m.attachment,'$.mime') NOT LIKE 'video/%' AND json_extract(m.attachment,'$.mime')!='application/x-saoreo-private'"
             SharedChatTab.Links -> "m.attachment IS NULL AND (coalesce($edit,m.body) LIKE '%https://%' OR coalesce($edit,m.body) LIKE '%http://%' OR coalesce($edit,m.body) LIKE '%www.%')"
             null -> ""
         }.let { if (it.isEmpty()) "" else "AND NOT ($deleted) AND ($it)" }
@@ -1251,7 +1349,8 @@ internal class PairedChat(private val context: Context, private val databaseName
             add(limit.toString())
         }.toTypedArray()
         return database.readableDatabase.rawQuery("""SELECT m.id,m.body,m.outgoing,m.time,m.status,m.attachment,m.reply,
-            $edit,$deleted,$selfReaction,$peerReaction,m.seen,$played,m.call_session,$mediaState FROM message m WHERE m.conversation=? AND m.hidden=0
+            $edit,$deleted,$selfReaction,$peerReaction,m.seen,$played,m.call_session,$mediaState,
+            CASE WHEN json_extract(m.attachment,'$.sticker')=1 THEN m.source_uri END FROM message m WHERE m.conversation=? AND m.hidden=0
             AND m.event IS NULL $search $category $target $sessionFilter $mediaFilter ORDER BY m.time $order,m.rowid $order LIMIT ?""", args).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
@@ -1268,7 +1367,8 @@ internal class PairedChat(private val context: Context, private val databaseName
                         if (deletedMessage) null else cursor.getString(5)?.let { ChatAttachment.parse(JSONObject(it)) },
                         reply.takeUnless { deletedMessage }, revised != null && !deletedMessage, deletedMessage,
                         if (deletedMessage) emptyList() else listOfNotNull(own, partner), own, cursor.getInt(11) == 1, played = cursor.getInt(12) == 1, callSession = cursor.getString(13),
-                        remoteTransferState = cursor.getString(14)))
+                        remoteTransferState = cursor.getString(14),
+                        stickerSource = cursor.getString(15)))
                 }
             }.let { if (newer) it else it.asReversed() }
         }
@@ -1348,6 +1448,8 @@ internal fun decryptChatEnvelope(decrypter: DirectDecrypter, envelope: String): 
 internal fun PairedMessage.previewLabel(): String {
     val media = attachment ?: return body
     return when {
+        media.privateMedia -> "Private media"
+        media.sticker -> "Sticker"
         media.voice -> "Voice note"
         media.mime.startsWith("image/") -> "Photo"
         media.mime.startsWith("video/") -> "Video"

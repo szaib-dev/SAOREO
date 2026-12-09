@@ -381,6 +381,9 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     val activity = LocalActivity.current as? TogetherActivity
     val call = session.callController
     val calling by call.state.collectAsStateWithLifecycle()
+    LaunchedEffect(paired.ring?.id, paired.requesting) {
+        if (paired.ring != null || paired.requesting != null) call.prewarmIdentity()
+    }
     val gameState by session.games.state.collectAsStateWithLifecycle()
     var partnerSettings by rememberSaveable { mutableStateOf(false) }
     var pairedPage by rememberSaveable { mutableStateOf<PairedPage?>(null) }
@@ -429,7 +432,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         }
     }
     val pairedRoom = room.pairKind != null
-    val atTogetherRoot = room.room.isEmpty() && initialInvite.isBlank() && activePairLink == null
+    val atTogetherRoot = (room.room.isEmpty() || room.warmingCall) && initialInvite.isBlank() && activePairLink == null
     val conversationPage = paired.partner != null && ((atTogetherRoot && !manualRoom && showConversation) ||
         (conversationDuringCall && pairedRoom && room.room.isNotEmpty()))
     val homePage = atTogetherRoot && !manualRoom && !showPairingSetup && !conversationPage
@@ -446,7 +449,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     val playback = remember(session) { TogetherPlayback(session) }
     var showLeave by remember { mutableStateOf(false) }
     var fullMovie by rememberSaveable { mutableStateOf(false) }
-    val standalone = room.pairKind == PairKind.AUDIO || room.pairKind == PairKind.VIDEO
+    val standalone = !room.warmingCall && (room.pairKind == PairKind.AUDIO || room.pairKind == PairKind.VIDEO)
     LaunchedEffect(conversationPage, activity?.floatingCall, pairedPage) {
         if (lifecycle.lifecycle.currentState == Lifecycle.State.RESUMED) {
             call.activity(if (conversationPage || activity?.floatingCall == true || pairedPage != null) "in_app" else "foreground")
@@ -527,6 +530,22 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         val terminal = paired.call?.takeIf { it.phase.terminal && it.id == room.pairedCallId }
         if (terminal != null) {
             call.revokePairedSession()
+        }
+    }
+    LaunchedEffect(paired.ring?.id, paired.ring?.warmTicket) {
+        val ring = paired.ring ?: return@LaunchedEffect
+        val ticket = ring.warmTicket ?: return@LaunchedEffect
+        val endpoint = pairing.server ?: return@LaunchedEffect
+        if (paired.launch == null && SystemClock.elapsedRealtime() < ring.until) {
+            session.prewarmCall(ring.id, endpoint, ring.kind, ticket)
+        }
+    }
+    LaunchedEffect(room.warmingCall, room.pairedCallId, paired.ring?.id, paired.launch?.id) {
+        val warming = room.pairedCallId?.takeIf { room.warmingCall } ?: return@LaunchedEffect
+        val ring = paired.ring?.takeIf { it.id == warming }
+        if (paired.launch?.id != warming) {
+            delay(if (ring != null) (ring.until - SystemClock.elapsedRealtime()).coerceAtLeast(0L) + 5_000 else 5_000)
+            session.discardWarmCall(warming)
         }
     }
     LaunchedEffect(paired.launch?.id) {
@@ -695,7 +714,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         } else permissions.launch(missing.toTypedArray())
     }
     fun toggleCallCamera() {
-        if (calling.camera) call.camera(false)
+        if (calling.videoPaused || calling.camera) call.setSharedVideoPaused(!calling.videoPaused)
         else if (room.pairKind == PairKind.AUDIO && !calling.videoUpgraded) call.requestVideoUpgrade()
         else {
             pendingCallRoom = session.state.value.room.takeIf { it.isNotEmpty() } ?: return
@@ -709,10 +728,10 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     var askUpgradeCamera by remember(room.room) { mutableStateOf(false) }
     LaunchedEffect(calling.videoUpgraded) { if (calling.videoUpgraded) askUpgradeCamera = true }
     val callLifecycle by lifecycle.lifecycle.currentStateFlow.collectAsState()
-    LaunchedEffect(room.room, standalone, room.connected, callLifecycle) {
+    LaunchedEffect(room.room, standalone, room.connected, room.warmingCall, callLifecycle) {
         if ((standalone || room.pairKind == PairKind.WATCH) && callLifecycle == Lifecycle.State.RESUMED &&
             !calling.active && session.requestCallStartup()) {
-            startCall(room.pairKind == PairKind.VIDEO)
+            startCall(room.pairKind == PairKind.VIDEO && !room.voiceOnly)
         }
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -805,7 +824,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         }
     }
     val videoStage = if (videoId == null || activePairLink != null) IncomingVideoStage.Finished else incomingVideoStage(
-        videoId, videoRing?.id, acceptingVideoId == videoId, room.pairedCallId, paired.failedIncomingVideo,
+        videoId, videoRing?.id, acceptingVideoId == videoId, room.pairedCallId.takeUnless { room.warmingCall }, paired.failedIncomingVideo,
         if (videoExpired) videoUntil else SystemClock.elapsedRealtime(), videoUntil,
     )
     LaunchedEffect(videoId, videoStage) {
@@ -817,11 +836,8 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     var revealCall by rememberSaveable(videoId) { mutableStateOf(false) }
     val connectingInCallView = videoStage == IncomingVideoStage.Connecting && room.pairedCallId == videoId &&
         calling.active && callView
-    LaunchedEffect(connectingInCallView, calling.connectedAtMs, peer?.camera) {
-        if (connectingInCallView && calling.connectedAtMs > 0L && !revealCall) {
-            delay(if (peer?.camera == true) 4000L else 500L)
-            revealCall = true
-        }
+    LaunchedEffect(connectingInCallView) {
+        if (connectingInCallView) revealCall = true
     }
     LaunchedEffect(acceptingVideoId, revealCall) {
         val id = acceptingVideoId ?: return@LaunchedEffect
@@ -837,11 +853,15 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     }
     val incomingVideoCoversCall = videoStage != IncomingVideoStage.Finished && !revealCall
     val visibleCall = callView && !incomingVideoCoversCall
-    val immersiveVideo = visibleCall && !callChat &&
+    val videoCall = visibleCall &&
         (room.pairKind != PairKind.AUDIO || calling.videoUpgraded || calling.sharing || calling.remoteSharing)
-    TogetherWindow(fullscreen && !incomingVideoCoversCall, visibleCall, immersiveVideo) { fullMovie = false }
+    val inlinePreview = !incomingVideoCoversCall && calling.active && (activity?.floatingCall == true ||
+        !conversationPage && !homePage && tab == "Queue") &&
+        (calling.camera || peer?.camera == true || calling.sharing || calling.remoteSharing)
+    TogetherWindow(fullscreen && !incomingVideoCoversCall, visibleCall, videoCall,
+        inlinePreview, videoCall && !callChat) { fullMovie = false }
     val previewAllowed = IncomingVideoPreviewAccess(videoId.takeIf {
-        !pipMode && videoStage != IncomingVideoStage.Finished
+        !pipMode && !room.warmingCall && videoStage != IncomingVideoStage.Finished
     }, call)
     val videoPreview = calling.localVideo.takeIf {
         previewAllowed && calling.camera && (calling.incomingPreviewReady || calling.active) && !calling.sharing
@@ -1110,14 +1130,18 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                         else -> Modifier.fillMaxWidth().height(((configuration.screenWidthDp - 32).dp * 9 / 16).coerceAtMost(230.dp))
                     }.then(if (fullscreen || callView) Modifier else Modifier.padding(horizontal = 16.dp).clip(RoundedCornerShape(12.dp)))
                     val showMovieCameras = fullscreen && calling.active &&
-                        (peer?.camera == true || calling.camera || calling.sharing)
-                    Box(stage.background(Color.Black).clipToBounds()) {
-                            TogetherVideo(context, room, session, playback, localSource, Modifier.matchParentSize())
+                        (peer?.camera == true || calling.camera || calling.sharing || calling.remoteSharing)
+                    WatchVideoStage(stage, showMovieCameras, cameras = {
+                        FullscreenWatchCameras(call, calling, peer, expandedCamera,
+                            onExpand = { expandedCamera = if (expandedCamera == it) null else it })
+                    }) {
+                            val playbackBounds = Modifier.matchParentSize()
+                            TogetherVideo(context, room, session, playback, localSource, playbackBounds)
                             if (!callView && media.kind == "youtube" && !playback.startedPlayback && !room.wanted) {
                                 coil.compose.AsyncImage(
                                     model = "https://i.ytimg.com/vi/${media.source}/hqdefault.jpg",
                                     contentDescription = "YouTube preview",
-                                    modifier = Modifier.matchParentSize().background(Color.Black),
+                                    modifier = playbackBounds.background(Color.Black),
                                     contentScale = androidx.compose.ui.layout.ContentScale.Fit,
                                 )
                             }
@@ -1131,31 +1155,11 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                             if (!callView) {
                                 TogetherVideoGestures(playback, session,
                                     canControl && !playback.live && (fullscreen || media.kind != "youtube"),
-                                    Modifier.matchParentSize(), onTap = {
+                                    playbackBounds, onTap = {
                                         expandedCamera = null
                                         movieControls = !movieControls
                                         movieControlsTouched = SystemClock.elapsedRealtime()
                                     })
-                            }
-                            if (showMovieCameras) {
-                                val panelWidth = (configuration.screenWidthDp.dp * .17f).coerceIn(72.dp, 122.dp)
-                                val colors = MaterialTheme.colorScheme
-                                Column(Modifier.align(Alignment.CenterStart)
-                                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Start))
-                                    .padding(start = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    fun preview(id: String): Modifier = Modifier
-                                        .width(if (expandedCamera == id) panelWidth * 1.25f else panelWidth)
-                                        .aspectRatio(4f / 3f)
-                                        .border(1.dp, if (expandedCamera == id) colors.primary else colors.outlineVariant, RoundedCornerShape(20.dp))
-                                        .pointerInput(id) {
-                                            detectTapGestures(onDoubleTap = { expandedCamera = if (expandedCamera == id) null else id })
-                                        }
-                                    CameraTile(peer?.name ?: "Partner", calling.remoteVideo, peer?.camera == true || calling.remoteSharing,
-                                        call, false, preview(peer?.id ?: "partner"), fill = false, clipVideo = true, showLabel = false)
-                                    CameraTile(if (calling.sharing) "Your screen" else "You", calling.localVideo,
-                                        calling.camera || calling.sharing, call, !calling.sharing, preview("self"),
-                                        fill = false, clipVideo = true, showLabel = false)
-                                }
                             }
                             if (!callView) TogetherChatPreviewStack(chatPreviews,
                                 Modifier.align(Alignment.TopCenter)
@@ -1297,9 +1301,10 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 val tile = Modifier.weight(1f).heightIn(max = 210.dp).aspectRatio(4f / 5f)
                                 CameraTile(peer?.name ?: "Partner", calling.remoteVideo, peer?.camera == true || calling.remoteSharing,
-                                    call, false, tile, fill = !calling.remoteSharing, clipVideo = true)
+                                    call, false, tile, fill = !calling.remoteSharing, clipVideo = true, showLabel = false)
                                 CameraTile(if (calling.sharing) "Your screen" else "You", calling.localVideo,
-                                    calling.camera || calling.sharing, call, !calling.sharing, tile, fill = !calling.sharing, clipVideo = true)
+                                    calling.camera || calling.sharing, call, !calling.sharing, tile, fill = !calling.sharing,
+                                    clipVideo = true, showLabel = false)
                             }
                         }
                         if (room.queue.isEmpty()) item { Text("Pick what comes next.", Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall) }
@@ -1378,10 +1383,10 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                     else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Connecting secure call chat…") }
                 }) else null,
                 partnerDisplayName = paired.partner, partnerPhoto = partnerPhoto, partnerPhotoRevision = partnerPhotoRevision,
-                onRemoteFrame = if (connectingInCallView) ({ revealCall = true }) else null,
+                onRemoteFrame = call::remoteFrameRendered,
             )
             AnimatedVisibility(connectingInCallView && !revealCall, Modifier.matchParentSize(),
-                enter = EnterTransition.None, exit = fadeOut(tween(230))) {
+                enter = EnterTransition.None, exit = ExitTransition.None) {
                 incomingVideoScreen(videoPresentation, connectingInCallView && !revealCall)
             }
             if (!callView && room.media == null) TogetherChatPreviewStack(chatPreviews,
@@ -1515,7 +1520,8 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
 }
 
 @Composable
-private fun TogetherWindow(fullscreen: Boolean, callView: Boolean, immersiveVideo: Boolean, exitFullscreen: () -> Unit) {
+internal fun TogetherWindow(fullscreen: Boolean, callView: Boolean, videoCall: Boolean, inlinePreview: Boolean,
+    immersiveVideo: Boolean, exitFullscreen: () -> Unit) {
     val activity = LocalActivity.current ?: return
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val exit by rememberUpdatedState(exitFullscreen)
@@ -1523,9 +1529,28 @@ private fun TogetherWindow(fullscreen: Boolean, callView: Boolean, immersiveVide
         val originalOrientation = activity.requestedOrientation
         onDispose { activity.requestedOrientation = originalOrientation }
     }
+    var reversePortrait by remember(activity) { mutableStateOf(false) }
+    DisposableEffect(activity, videoCall, inlinePreview, fullscreen) {
+        if (fullscreen || !(videoCall || inlinePreview)) return@DisposableEffect onDispose {}
+        val sensor = object : OrientationEventListener(activity.applicationContext) {
+            override fun onOrientationChanged(angle: Int) {
+                if (angle == ORIENTATION_UNKNOWN) return
+                if (angle in 155..205) reversePortrait = true
+                else if (angle <= 25 || angle >= 335) reversePortrait = false
+                val requested = if (reversePortrait) ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+                    else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                if (activity.requestedOrientation != requested) activity.requestedOrientation = requested
+            }
+        }
+        sensor.enable()
+        onDispose { sensor.disable() }
+    }
     SideEffect {
         val orientation = when {
             fullscreen -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            // Include reverse portrait even on devices whose default policy omits it.
+            videoCall || inlinePreview -> if (reversePortrait) ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+                else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             callView -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
@@ -1790,6 +1815,52 @@ private data class IncomingVideoPresentation(
     val decline: () -> Unit,
     val accept: () -> Unit,
 )
+
+@Composable
+internal fun WatchVideoStage(
+    modifier: Modifier,
+    showCameras: Boolean,
+    cameras: @Composable () -> Unit,
+    playback: @Composable BoxScope.() -> Unit,
+) {
+    val surround = if (showCameras) Modifier.windowInsetsPadding(WindowInsets.displayCutout).padding(4.dp) else Modifier
+    BoxWithConstraints(modifier.background(Color.Black).then(surround).clipToBounds()) {
+        val railWidth = minOf(maxWidth * .24f, maxHeight * .47f)
+        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(if (showCameras) 4.dp else 0.dp)) {
+            if (showCameras) Box(Modifier.width(railWidth).fillMaxHeight()) { cameras() }
+            val corners = if (showCameras) Modifier.clip(RoundedCornerShape(16.dp)) else Modifier.clipToBounds()
+            Box(Modifier.weight(1f).fillMaxHeight().then(corners).background(Color.Black), content = playback)
+        }
+    }
+}
+
+@Composable
+internal fun FullscreenWatchCameras(
+    call: TogetherCall,
+    state: TogetherCallState,
+    peer: TogetherMember?,
+    expanded: String?,
+    onExpand: (String) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val expand by rememberUpdatedState(onExpand)
+    Column(Modifier.fillMaxSize().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        fun tile(id: String, label: String): Modifier {
+            val selected = expanded == id
+            return Modifier.fillMaxWidth().weight(if (selected) 1.25f else 1f)
+                .then(if (selected) Modifier.border(1.dp, colors.primary, RoundedCornerShape(20.dp)) else Modifier)
+                .semantics { contentDescription = label }
+                .pointerInput(id) { detectTapGestures(onDoubleTap = { expand(id) }) }
+        }
+        val partnerId = peer?.id ?: "partner"
+        CameraTile(peer?.name ?: "Partner", state.remoteVideo, peer?.camera == true || state.remoteSharing,
+            call, false, tile(partnerId, if (state.remoteSharing) "Partner screen" else "Partner camera"),
+            fill = !state.remoteSharing, clipVideo = true, showLabel = false)
+        CameraTile(if (state.sharing) "Your screen" else "You", state.localVideo, state.camera || state.sharing,
+            call, !state.sharing, tile("self", if (state.sharing) "Your screen preview" else "Your camera preview"),
+            fill = !state.sharing, clipVideo = true, showLabel = false)
+    }
+}
 
 @Composable
 internal fun CameraTile(name: String, track: VideoTrack?, enabled: Boolean, call: TogetherCall, mirror: Boolean, modifier: Modifier,

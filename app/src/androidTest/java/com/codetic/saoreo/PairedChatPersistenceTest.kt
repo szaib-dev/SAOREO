@@ -29,6 +29,183 @@ class PairedChatPersistenceTest {
     private fun newChat() = PairedChat(context, databaseName) { _, sender, scope -> testKey(sender, scope) }
     private fun testKey(sender: String, scope: String) = MessageDigest.getInstance("SHA-256").digest("$sender/$scope".encodeToByteArray())
 
+    @Test fun privateMediaCanOnlyBeOpenedThroughTheViewerCache() = runBlocking {
+        val chat = newChat()
+        val input = File.createTempFile("private-photo", ".png", context.cacheDir)
+        val scratch = File(privateChatViewCache(context), randomId())
+        try {
+            val bitmap = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888)
+            input.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            bitmap.recycle()
+            val uri = Uri.fromFile(input)
+            chat.activate(peer)
+            val id = chat.reserveAlbum(peer, listOf(uri), null, null, "", null, privateItems = setOf(uri)).single()
+            assertTrue(chat.prepareReserved(peer, id))
+            val message = chat.messages.value.single()
+            assertTrue(checkNotNull(message.attachment).privateMedia)
+            assertTrue(chat.shared(SharedChatTab.Media, 10).isEmpty())
+            assertNull(chat.cachedAttachment(peer, message))
+            val external = runCatching { chat.openAttachment(peer, message) { error("Unexpected transfer") } }
+            assertTrue(external.isFailure)
+            val decoded = chat.viewPrivateAttachment(peer, message, scratch) { error("Unexpected transfer") }
+            assertEquals(scratch, decoded.parentFile)
+            assertArrayEquals(input.readBytes(), decoded.readBytes())
+            assertNull(chat.cachedAttachment(peer, message))
+
+            val incoming = checkNotNull(message.attachment).copy(id = randomId())
+            val payload = JSONObject().put("id", incoming.id).put("text", incoming.name)
+                .put("attachment", incoming.json())
+            chat.receiveLive(peer, JSONObject().put("sender", peer.partner).put("id", incoming.id)
+                .put("queued", System.currentTimeMillis()).put("envelope",
+                    encryptChatEnvelope(testKey(peer.partner, "chat"), payload.toString())))
+            assertTrue(chat.messages.value.any { it.id == incoming.id })
+            assertTrue(chat.shared(SharedChatTab.Media, 10).isEmpty())
+            chat.autoDownload(peer) { error("Private media must only fetch after opening the viewer") }
+        } finally {
+            scratch.deleteRecursively()
+            input.delete()
+            chat.activate(null)
+            context.deleteDatabase(databaseName)
+        }
+        Unit
+    }
+
+    @Test fun pendingStickerDoesNotBlockTextOrFilesAndLibrarySyncStaysOutOfChat() = runBlocking {
+        val input = File(context.cacheDir, randomId() + ".png")
+        android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888).let { bitmap ->
+            bitmap.setPixel(16, 16, android.graphics.Color.MAGENTA)
+            bitmap.setPixel(8, 8, android.graphics.Color.argb(127, 255, 0, 255))
+            input.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            bitmap.recycle()
+        }
+        val document = File.createTempFile("sticker-test", ".bin", context.cacheDir).apply { writeText("file") }
+        val partnerPeer = ChatPeer(peer.conversation, peer.partner, peer.self)
+        val partnerDatabase = "sticker-partner-$databaseName"
+        val chat = newChat()
+        val partnerStorage = File(context.cacheDir, partnerDatabase).apply { mkdirs() }
+        val partnerContext = object : android.content.ContextWrapper(context) {
+            override fun getFilesDir() = File(partnerStorage, "files").apply { mkdirs() }
+            override fun getCacheDir() = File(partnerStorage, "cache").apply { mkdirs() }
+        }
+        val partner = PairedChat(partnerContext, partnerDatabase) { _, sender, scope -> testKey(sender, scope) }
+        try {
+            chat.activate(peer)
+            partner.activate(partnerPeer)
+            val stickerId = chat.reserveAlbum(peer, listOf(Uri.fromFile(input)), null, null, "", null,
+                sticker = true).single()
+            val queued = chat.messages.value.single()
+            assertEquals(-2, queued.status)
+            assertEquals(input, queued.stickerLocalSource())
+            assertTrue(chat.prepareReserved(peer, stickerId, sticker = true))
+            assertTrue(chat.enqueue(peer, "After sticker"))
+            assertTrue(chat.enqueueAttachment(peer, Uri.fromFile(document), 0, emptyList()))
+            val documentId = chat.messages.value.single { it.attachment != null && it.attachment.sticker == false }.id
+
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val post: suspend (String, JSONObject) -> JSONObject = { route, payload ->
+                if (route == "chat-send") partner.receiveLive(partnerPeer,
+                    JSONObject(payload.toString()).put("sender", peer.self).put("queued", System.currentTimeMillis()))
+                JSONObject()
+            }
+            val sendingSticker = async {
+                chat.sync(peer, post, { request ->
+                    when (request.method) {
+                        "HEAD" -> "0"
+                        "PUT" -> { started.complete(Unit); release.await(); "" }
+                        else -> error(request.method)
+                    }
+                }, mediaOnly = true, stickersOnly = true)
+            }
+            try {
+                withTimeout(5_000) {
+                    started.await()
+                    chat.flushText(peer, post)
+                    chat.sync(peer, post, { request ->
+                        assertEquals(documentId, request.id)
+                        if (request.method == "HEAD") "0" else ""
+                    }, mediaOnly = true)
+                    assertEquals(0, chat.messages.value.single { it.id == stickerId }.status)
+                    assertFalse(chat.transferProgress.value.containsKey(stickerId))
+                    assertTrue(partner.messages.value.any { it.body == "After sticker" })
+                    assertTrue(partner.messages.value.any { it.id == documentId })
+                    assertTrue(partner.messages.value.none { it.id == stickerId })
+                }
+            } finally { release.complete(Unit) }
+            assertTrue(sendingSticker.await())
+            assertTrue(partner.messages.value.single { it.id == stickerId }.attachment?.sticker == true)
+
+            val libraryId = chat.reserveAlbum(peer, listOf(Uri.fromFile(input)), null, null, "", null,
+                normalQuality = true, sticker = true, stickerPack = "Imported").single()
+            assertTrue(chat.prepareReserved(peer, libraryId, sticker = true))
+            val parts = mutableMapOf<Int, String>()
+            assertTrue(chat.sync(peer, post, { request ->
+                if (request.method == "HEAD") "0" else {
+                    parts[request.part] = requireNotNull(request.envelope)
+                    ""
+                }
+            }, mediaOnly = true, stickersOnly = true))
+            assertEquals(libraryId, partner.stickerLibrary.value.single().id)
+            assertEquals("Imported", partner.stickerLibrary.value.single().body)
+            assertTrue(chat.messages.value.none { it.id == libraryId })
+            assertTrue(partner.messages.value.none { it.id == libraryId })
+            val received = partner.openAttachment(partnerPeer, partner.stickerLibrary.value.single()) { request ->
+                if (request.method == "GET") parts.getValue(request.part) else ""
+            }
+            assertArrayEquals(input.readBytes(), received.readBytes())
+            val receivedSticker = partner.stickerLibrary.value.single()
+            val saved = SavedChatStickers(partnerContext)
+            saved.refresh()
+            saved.keep(receivedSticker, received)
+            partner.activate(null)
+            assertTrue(partner.stickerLibrary.value.isEmpty())
+            val newPeer = ChatPeer(randomId(), peer.partner, "c".repeat(64))
+            partner.activate(newPeer)
+            val restored = SavedChatStickers(partnerContext).refresh().pickerItems(partner.stickerLibrary.value).single()
+            assertEquals(libraryId, restored.id)
+            val restoredFile = checkNotNull(restored.stickerLocalSource())
+            assertArrayEquals(input.readBytes(), restoredFile.readBytes())
+            assertEquals(libraryId, partner.reserveAlbum(newPeer, listOf(Uri.fromFile(restoredFile)), null, null,
+                "", null, sticker = true, stickerPack = restored.body).single())
+            assertTrue(partner.prepareReserved(newPeer, libraryId, sticker = true))
+            val newRecipient = ChatPeer(newPeer.conversation, newPeer.partner, newPeer.self)
+            chat.activate(newRecipient)
+            partner.sync(newPeer, { _, payload ->
+                chat.receiveLive(newRecipient, JSONObject(payload.toString())
+                    .put("sender", newPeer.self).put("queued", System.currentTimeMillis()))
+                JSONObject()
+            }, { request -> if (request.method == "HEAD") "0" else "" },
+                mediaOnly = true, stickersOnly = true)
+            assertEquals(libraryId, chat.stickerLibrary.value.single().id)
+            assertTrue(chat.messages.value.isEmpty())
+            try {
+                saved.remove(setOf(libraryId))
+                saved.keep(receivedSticker, received)
+                assertTrue(SavedChatStickers(partnerContext).refresh().pickerItems(partner.stickerLibrary.value).isEmpty())
+            } finally {
+                context.getSharedPreferences("saved-chat-stickers", Context.MODE_PRIVATE).let { preferences ->
+                    preferences.edit().putStringSet("removed", preferences.getStringSet("removed", emptySet())
+                        .orEmpty() - libraryId).commit()
+                }
+            }
+            val decoded = checkNotNull(android.graphics.BitmapFactory.decodeFile(received.path))
+            try {
+                assertEquals(0, android.graphics.Color.alpha(decoded.getPixel(0, 0)))
+                assertEquals(127, android.graphics.Color.alpha(decoded.getPixel(8, 8)))
+                assertEquals(255, android.graphics.Color.alpha(decoded.getPixel(16, 16)))
+            } finally { decoded.recycle() }
+        } finally {
+            chat.activate(null)
+            partner.activate(null)
+            context.deleteDatabase(databaseName)
+            context.deleteDatabase(partnerDatabase)
+            partnerStorage.deleteRecursively()
+            input.delete()
+            document.delete()
+        }
+        Unit
+    }
+
     @Test fun callSessionPersistsAcrossRepositoryReopenWithoutRemovingMainHistory() = runBlocking {
         val session = "a".repeat(16)
         val first = newChat()

@@ -12,7 +12,7 @@ internal object BulkTransferBudget {
         if (active) watchSessions.incrementAndGet() else watchSessions.decrementAndGet()
     }
     fun realtime(): Boolean = TogetherActiveCallService.inCall.value || watchSessions.get() > 0
-    suspend fun beforePart() {
-        if (realtime()) pace.withLock { if (realtime()) delay(350) }
+    suspend fun beforePart(bytes: Int) {
+        if (realtime()) pace.withLock { if (realtime()) delay(350L * bytes / (48 * 1024)) }
     }
 }

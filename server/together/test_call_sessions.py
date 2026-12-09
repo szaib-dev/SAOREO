@@ -30,6 +30,44 @@ class CallSessionTests(unittest.IsolatedAsyncioTestCase):
                          ('roomAttached', ticket['member'], attempt))
         return socket
 
+    async def test_ringing_room_reuses_sockets_after_crossed_dial(self):
+        await self.pair()
+        identifier = secrets.token_hex(8)
+        status, reply = await self.command(self.a, identifier, 'ring', kind='video', warmCall=True)
+        self.assertEqual(200, status)
+        first = reply['ring']['warmTicket']
+        status, crossed = await self.command(self.b, secrets.token_hex(8), 'ring', kind='audio', warmCall=True)
+        self.assertEqual(200, status)
+        self.assertEqual(identifier, crossed['ring']['id'])
+        self.assertTrue(crossed['ring']['incoming'])
+        second = crossed['ring']['warmTicket']
+        self.assertEqual(first['room'], second['room'])
+        self.assertNotEqual(first['token'], second['token'])
+        sockets = []
+        try:
+            for ticket in (first, second):
+                socket = await self.client.ws_connect('/together/ws')
+                sockets.append(socket)
+                await socket.send_json(dict(room=ticket['room'], token=ticket['token'], protocol=3))
+                await self.event(socket, 'state')
+                await socket.send_json(dict(type='call', active=True, mic=True, camera=True))
+            left, right = sockets
+            state = await self.event(left, 'state', lambda s: all(m['call'] for m in s['members']))
+            self.assertTrue(all(not m['mic'] and not m['camera'] for m in state['members']))
+            await left.send_json(dict(type='signal', payload=dict(type='authHello', nonce='probe')))
+            await self.event(right, 'signal', lambda s: s['payload']['nonce'] == 'probe')
+            status, accepted = await self.command(self.b, identifier, 'answer', accepted=True, recoverable=True)
+            self.assertEqual(200, status)
+            self.assertEqual(second['token'], accepted['call']['launch']['ticket']['token'])
+            self.assertEqual(first['room'], accepted['call']['launch']['ticket']['room'])
+            for device in (self.a, self.b):
+                self.assertEqual(200, (await self.command(device, identifier, 'progress', stage='verified'))[0])
+            await left.send_json(dict(type='call', active=True, mic=True, camera=True))
+            await self.event(right, 'state', lambda s: any(m['camera'] and m['mic'] for m in s['members']))
+        finally:
+            for socket in sockets:
+                await socket.close()
+
     async def test_accept_offline_retry_attach_and_recover_after_server_restart(self):
         await self.pair()
         attempt = secrets.token_hex(8)

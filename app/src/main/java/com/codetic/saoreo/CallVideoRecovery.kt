@@ -1,6 +1,6 @@
 package com.codetic.saoreo
 
-internal enum class VideoStall { ENCODER, DECODER, INBOUND_SILENCE, TRACK_DELIVERY }
+internal enum class VideoStall { ENCODER, OUTBOUND_SILENCE, DECODER, INBOUND_SILENCE, TRACK_DELIVERY }
 
 internal data class VideoFlowSample(
     val encodedFrames: Double? = null, val decodedFrames: Double? = null,
@@ -18,7 +18,9 @@ internal class VideoFlowWatchdog {
         val observed = booleanArrayOf(
             healthyTransport && sending && captureFresh && (bandwidth == null || bandwidth >= 180_000) &&
                 flow.encodedFrames == 0.0,
-            healthyTransport && incoming && (flow.receivedBytes ?: 0.0) > 0 && flow.decodedFrames == 0.0,
+            healthyTransport && sending && (flow.encodedFrames ?: 0.0) > 0 && flow.sentBytes == 0.0,
+            healthyTransport && incoming && (flow.receivedBytes ?: 0.0) > 0 &&
+                (flow.decodedFrames == 0.0 || flow.decodedFrames == null && !trackFresh),
             healthyTransport && incoming && !trackFresh &&
                 (flow.receivedBytes ?: 0.0) == 0.0 && (flow.decodedFrames ?: 0.0) == 0.0,
             healthyTransport && incoming && !trackFresh && (flow.decodedFrames ?: 0.0) > 0,
@@ -26,8 +28,8 @@ internal class VideoFlowWatchdog {
         return buildList {
             VideoStall.entries.forEachIndexed { index, reason ->
                 consecutive[index] = if (observed[index]) (consecutive[index] + 1).coerceAtMost(5) else 0
-                val threshold = if (reason == VideoStall.INBOUND_SILENCE) 5 else 3
-                if (consecutive[index] >= threshold && now - lastRecovery[index] >= 12_000) {
+                val threshold = 2
+                if (consecutive[index] >= threshold && now - lastRecovery[index] >= 6_000) {
                     lastRecovery[index] = now
                     consecutive[index] = 0
                     add(reason)
@@ -37,6 +39,29 @@ internal class VideoFlowWatchdog {
     }
 
     fun reset() { consecutive.fill(0) }
+}
+
+internal class RemoteVideoRecovery {
+    private var requestedAt: Long? = null
+    private var restartAt: Long? = null
+
+    fun update(now: Long, lastFrame: Long, expected: Boolean, stalled: Boolean, send: (Boolean) -> Boolean) {
+        val request = requestedAt
+        if (!expected || request != null && lastFrame > request) reset()
+        if (!expected) return
+        val restart = restartAt
+        if (requestedAt == null) {
+            if (stalled && send(false)) requestedAt = now
+        } else if (now - checkNotNull(requestedAt) >= 4_000 &&
+            (restart == null || now - restart >= 30_000) && send(true)) {
+            restartAt = now
+        }
+    }
+
+    fun reset() {
+        requestedAt = null
+        restartAt = null
+    }
 }
 
 internal object CameraRecoveryPolicy {

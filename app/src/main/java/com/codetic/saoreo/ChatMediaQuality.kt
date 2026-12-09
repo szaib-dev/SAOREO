@@ -14,7 +14,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlin.math.roundToInt
 
-internal const val CHAT_ATTACHMENT_MAX = 24L * 1024 * 1024
+internal const val LEGACY_CHAT_ATTACHMENT_MAX = 24L * 1024 * 1024
+internal const val CHAT_ATTACHMENT_MAX = 2_000_000_000L
+internal const val CHAT_HD_VIDEO_MAX = 1_000_000_000L
 private const val PHOTO_ORIGINAL_LIMIT = 2_000_000L
 internal const val CHAT_VIDEO_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,ogg,flv,asf"
 
@@ -87,7 +89,7 @@ internal suspend fun prepareNormalChatMedia(context: Context, uri: Uri, mime: St
     if (!resize && (projectedSize ?: 0) <= CHAT_ATTACHMENT_MAX &&
         (details.bitrate ?: 0) <= (videoBudget + audioReserve) * 5 / 4) return null
     val sizeBudget = CHAT_ATTACHMENT_MAX * 7600 / details.duration - audioReserve
-    if (sizeBudget < 220_000) throw IOException("This video is too long for the 24 MB attachment limit.")
+    if (sizeBudget < 220_000) throw IOException("This video is too long for the 2 GB attachment limit.")
     val bitrate = minOf(videoBudget, sizeBudget)
     val (output, _) = chatDraftFile(context, ".mp4")
     var keep = false
@@ -107,7 +109,7 @@ internal suspend fun prepareNormalChatMedia(context: Context, uri: Uri, mime: St
             verifyDownloadedMedia(output, "video/mp4", requireAudio = audio != null)
         }
         if (!resize && size != null && size <= CHAT_ATTACHMENT_MAX && output.length() >= size) return null
-        if (output.length() > CHAT_ATTACHMENT_MAX) throw IOException("The video exceeds the 24 MB attachment limit.")
+        if (output.length() > CHAT_ATTACHMENT_MAX) throw IOException("The video exceeds the 2 GB attachment limit.")
         keep = true
         return output
     } finally { if (!keep) output.delete() }

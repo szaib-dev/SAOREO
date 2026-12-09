@@ -52,6 +52,12 @@ internal fun TogetherCallOptionsPanel(
     toggleMicrophone: () -> Unit,
     modifier: Modifier = Modifier,
     audioOnly: Boolean = false,
+    frontFlash: Boolean = false,
+    flashCoverage: Float = 0f,
+    changeFlashCoverage: (Float) -> Unit = {},
+    toggleFrontFlash: () -> Unit = {},
+    canFixPartnerVideo: Boolean = false,
+    fixPartnerVideo: () -> Unit = {},
 ) {
     CallPanel(modifier) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -69,12 +75,20 @@ internal fun TogetherCallOptionsPanel(
                 Modifier.weight(1f), calling.active, checked = !calling.mic, onClick = toggleMicrophone)
             OptionTile(if (previewHidden) "Show self-view" else "Hide self-view", R.drawable.ic_call_hide_preview,
                 Modifier.weight(1f), hasSelfVideo, checked = previewHidden, onClick = togglePreview)
-            OptionTile("Flashlight", R.drawable.ic_call_torch, Modifier.weight(1f),
+            if (calling.camera && calling.frontCamera) OptionTile("Front flash", R.drawable.ic_call_torch,
+                Modifier.weight(1f), calling.active, checked = frontFlash, onClick = toggleFrontFlash)
+            else OptionTile("Flashlight", R.drawable.ic_call_torch, Modifier.weight(1f),
                 calling.active && calling.hasTorch, checked = calling.torch, onClick = toggleTorch)
         }
         if (!audioOnly) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OptionTile("Video quality", R.drawable.ic_camera, Modifier.weight(1f), calling.active, onClick = showVideo)
-            Spacer(Modifier.weight(2f))
+            OptionTile("Fix partner video", R.drawable.ic_camera, Modifier.weight(1f),
+                canFixPartnerVideo, onClick = fixPartnerVideo)
+            Spacer(Modifier.weight(1f))
+        }
+        if (!audioOnly && calling.camera && calling.frontCamera && frontFlash) {
+            Text("Front flash coverage", style = MaterialTheme.typography.labelLarge)
+            Slider(flashCoverage, changeFlashCoverage)
         }
     }
 }

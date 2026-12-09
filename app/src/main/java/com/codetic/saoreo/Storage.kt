@@ -282,6 +282,7 @@ class SaoreoApp : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         screenCaptureProtection = ScreenCaptureProtection(this)
+        privateChatViewCache(this).deleteRecursively()
         TogetherMessagingService.resumePairing(this)
         lyrics.start()
         converter.recover

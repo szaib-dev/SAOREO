@@ -42,6 +42,8 @@ internal class CallIdentity(context: Context, private val alias: String = "saore
     private val trustKey = "$alias:paired-partner"
     private val pairingAlias = "$alias:pairing-key"
 
+    fun warmUp() { pair }
+
     fun exchange(room: String, me: String, peer: String, roomSecret: String? = null): CallAuthentication? {
         val key = if (roomSecret == null) keyStore().getKey(pairingAlias, null) as? SecretKey
             else callPairingKey(roomSecret)

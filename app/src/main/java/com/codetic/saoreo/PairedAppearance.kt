@@ -52,13 +52,14 @@ private val vibrantBubble = Color(0xff30492f)
 private val vibrantBackground = Color(0xff0c0f14)
 private val vibrantIncoming = Color(0xff272a2f)
 internal val chatCharcoal = Color(0xff111214)
+private val lavenderBubble = Color(0xffd5bbff)
 private val themeAccents = listOf("Lime" to vibrantBubble, "Sky" to Color(0xff94d9eb),
-    "Lavender" to Color(0xffd5bbff), "Peach" to Color(0xfff9b88d), "Rose" to Color(0xfff0acc7))
+    "Lavender" to lavenderBubble, "Peach" to Color(0xfff9b88d), "Rose" to Color(0xfff0acc7))
 private val wallpaperColors = listOf(chatCharcoal, Color(0xff202e22), Color(0xff202f42), Color(0xff36213a), Color(0xff483328))
 
 internal enum class ChatMode { System, Light, Dark }
 internal enum class BubbleStyle(val radius: Int) { Rounded(18), Compact(8), Pill(26) }
-internal data class ChatThemeOption(val mode: ChatMode = ChatMode.Dark, val bubble: Int = vibrantBubble.toArgb(),
+internal data class ChatThemeOption(val mode: ChatMode = ChatMode.Dark, val bubble: Int = lavenderBubble.toArgb(),
     val shape: BubbleStyle = BubbleStyle.Rounded) {
     val isVibrant get() = bubble == vibrantBubble.toArgb()
     val accent get() = if (isVibrant) vibrantAccent.toArgb() else bubble
@@ -70,7 +71,7 @@ internal class PairedAppearance(private val context: Context) {
     private val settings = context.getSharedPreferences("paired-chat-appearance", Context.MODE_PRIVATE)
     private val themeState = MutableStateFlow(ChatThemeOption(
         ChatMode.entries.firstOrNull { it.name == settings.getString("mode", null) } ?: ChatMode.Dark,
-        settings.getInt("bubble", vibrantBubble.toArgb()).let { saved ->
+        settings.getInt("bubble", ChatThemeOption().bubble).let { saved ->
             if (saved == legacyLimeBubble.toArgb() && !settings.getBoolean("vibrantPaletteUpdated", false))
                 vibrantBubble.toArgb() else saved
         },

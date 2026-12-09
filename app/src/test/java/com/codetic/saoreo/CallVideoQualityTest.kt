@@ -8,7 +8,7 @@ class CallVideoQualityTest {
         CallNetworkStats(90.0, loss, 55.0, bps, cpu, if (cpu) "cpu" else null, "")
 
     @Test fun fullHdLowersFrameRateBeforeResolutionAndRecovers() {
-        val quality = CallVideoQuality(CallQualityMode.SMART, 1080)
+        val quality = CallVideoQuality(CallQualityMode.AUTOMATIC, 1080)
         repeat(12) { quality.update(sample(5_000_000.0)) }
         assertEquals(CallVideoProfile(1080, 30), quality.profile)
         repeat(2) { quality.update(sample(2_100_000.0)) }
@@ -22,8 +22,8 @@ class CallVideoQualityTest {
     }
 
     @Test fun weakUploadDoesNotChangePartnersOutgoingProfile() {
-        val weak = CallVideoQuality(CallQualityMode.MAXIMUM, 1080)
-        val strong = CallVideoQuality(CallQualityMode.MAXIMUM, 1080)
+        val weak = CallVideoQuality(CallQualityMode.FHD, 1080)
+        val strong = CallVideoQuality(CallQualityMode.FHD, 1080)
         repeat(12) {
             weak.update(sample(450_000.0))
             strong.update(sample(6_000_000.0))
@@ -35,14 +35,25 @@ class CallVideoQualityTest {
         repeat(2) { weak.update(sample(100_000.0)) }
         assertEquals(CallVideoProfile(0, 0), weak.profile)
         repeat(4) { weak.update(sample(6_000_000.0, loss = .2)) }
-        assertEquals(CallVideoProfile(360, 8), weak.profile)
-        repeat(20) { weak.update(sample(6_000_000.0)) }
+        assertEquals(CallVideoProfile(240, 8), weak.profile)
+        repeat(24) { weak.update(sample(6_000_000.0)) }
         assertEquals(CallVideoProfile(1080, 30), weak.profile)
-        assertEquals(8_000_000, CallQualityMode.MAXIMUM.bitrateCap)
+        assertEquals(5_000_000, CallQualityMode.FHD.bitrateCap)
+    }
+
+    @Test fun sustainedHighLossAndRttDropTo360pEvenWithAnOptimisticBandwidthEstimate() {
+        val quality = CallVideoQuality(CallQualityMode.AUTOMATIC, 1080)
+        repeat(12) { quality.update(sample(5_000_000.0)) }
+        val congested = sample(5_000_000.0, loss = .18).copy(rttMs = 500.0)
+        repeat(2) { quality.update(congested) }
+        assertEquals(CallVideoProfile(360, 8), quality.profile)
+        repeat(3) { quality.update(sample(5_000_000.0)) }
+        assertEquals(CallVideoProfile(360, 8), quality.profile)
+        assertEquals(CallVideoProfile(480, 12), quality.update(sample(5_000_000.0)))
     }
 
     @Test fun alternatingSamplesDoNotCauseFlappingAndMissingEstimateDoesNotStrandVideo() {
-        val quality = CallVideoQuality(CallQualityMode.SMART, 1080)
+        val quality = CallVideoQuality(CallQualityMode.AUTOMATIC, 1080)
         repeat(10) {
             quality.update(sample(100_000.0, .15))
             quality.update(sample(5_000_000.0))
@@ -50,11 +61,11 @@ class CallVideoQualityTest {
         assertEquals(CallVideoProfile(720, 18), quality.profile)
         repeat(2) { quality.update(sample(100_000.0)) }
         repeat(5) { quality.update(sample(null)) }
-        assertEquals(CallVideoProfile(360, 8), quality.profile)
+        assertEquals(CallVideoProfile(240, 8), quality.profile)
     }
 
     @Test fun cameraAndManualCeilingsAreRespectedAndCpuCanDegrade() {
-        val limitedCamera = CallVideoQuality(CallQualityMode.MAXIMUM, 720)
+        val limitedCamera = CallVideoQuality(CallQualityMode.FHD, 720)
         val manual = CallVideoQuality(CallQualityMode.SD, 1080)
         repeat(20) {
             limitedCamera.update(sample(6_000_000.0))
@@ -66,53 +77,46 @@ class CallVideoQualityTest {
         assertEquals(360, manual.profile.height)
     }
 
-    @Test fun qhdNeedsMaximumModeNativeCaptureAndEnoughBandwidth() {
-        val maximum = CallVideoQuality(CallQualityMode.MAXIMUM, 1440)
-        val fullHdCamera = CallVideoQuality(CallQualityMode.MAXIMUM, 1080)
-        val smart = CallVideoQuality(CallQualityMode.SMART, 1440)
-        repeat(20) {
-            maximum.update(sample(7_500_000.0))
-            fullHdCamera.update(sample(7_500_000.0))
-            smart.update(sample(7_500_000.0))
+    @Test fun automaticAndFixedQualityRespectEveryResolutionCeiling() {
+        for (mode in CallQualityMode.entries) {
+            val quality = CallVideoQuality(mode, 2160)
+            repeat(28) { quality.update(sample(20_000_000.0)) }
+            assertEquals(mode.maxHeight, quality.profile.height)
         }
-        assertEquals(CallVideoProfile(1440, 24), maximum.profile)
-        assertEquals(CallVideoProfile(1080, 30), fullHdCamera.profile)
-        assertEquals(CallVideoProfile(1080, 30), smart.profile)
-        repeat(2) { maximum.update(sample(4_500_000.0)) }
-        assertEquals(CallVideoProfile(1080, 30), maximum.profile)
+        assertEquals(listOf(1080, 240, 360, 480, 720, 1080), CallQualityMode.entries.map { it.maxHeight })
     }
 
     @Test fun pausedVideoPeriodicallyProbesWithoutForcingHighBitrate() {
-        val quality = CallVideoQuality(CallQualityMode.MAXIMUM, 1440)
+        val quality = CallVideoQuality(CallQualityMode.FHD, 2160)
         repeat(2) { quality.update(sample(100_000.0)) }
         assertEquals(0, quality.profile.height)
         repeat(10) { quality.update(sample(100_000.0)) }
-        assertEquals(CallVideoProfile(360, 8), quality.profile)
+        assertEquals(CallVideoProfile(240, 8), quality.profile)
     }
 
     @Test fun captureSizeChangePreservesFeasibleAdaptiveTier() {
-        val original = CallVideoQuality(CallQualityMode.MAXIMUM, 1440)
+        val original = CallVideoQuality(CallQualityMode.FHD, 2160)
         repeat(20) { original.update(sample(7_500_000.0)) }
-        assertEquals(CallVideoProfile(1440, 24), original.profile)
-        assertEquals(CallVideoProfile(1080, 30), CallVideoQuality(CallQualityMode.MAXIMUM, 1080, original.profile).profile)
+        assertEquals(CallVideoProfile(1080, 30), original.profile)
+        assertEquals(CallVideoProfile(720, 18), CallVideoQuality(CallQualityMode.FHD, 720, original.profile).profile)
     }
 
     @Test fun staleVideoFeedbackDoesNotPreventProbeAfterAudioRecovers() {
-        val quality = CallVideoQuality(CallQualityMode.SMART, 1080)
+        val quality = CallVideoQuality(CallQualityMode.AUTOMATIC, 1080)
         val weak = sample(100_000.0, loss = .2).copy(rttMs = 600.0)
         repeat(2) { quality.update(weak) }
         repeat(20) { quality.update(weak.copy(audioImpaired = true)) }
         assertEquals(0, quality.profile.height)
         repeat(9) { quality.update(weak) }
         assertEquals(0, quality.profile.height)
-        assertEquals(CallVideoProfile(360, 8), quality.update(weak.copy(rttMs = null)))
+        assertEquals(CallVideoProfile(240, 8), quality.update(weak.copy(rttMs = null)))
     }
 
     @Test fun pausedVideoCanResumeAtTheLowestTiersBandwidth() {
-        val quality = CallVideoQuality(CallQualityMode.SMART, 1080)
+        val quality = CallVideoQuality(CallQualityMode.AUTOMATIC, 1080)
         repeat(2) { quality.update(sample(100_000.0)) }
         assertEquals(0, quality.profile.height)
         repeat(4) { quality.update(sample(180_000.0)) }
-        assertEquals(CallVideoProfile(360, 8), quality.profile)
+        assertEquals(CallVideoProfile(240, 8), quality.profile)
     }
 }

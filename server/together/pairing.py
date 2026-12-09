@@ -10,6 +10,7 @@ import html
 import re
 import secrets
 import sqlite3
+import shutil
 import time
 from contextlib import closing
 from dataclasses import dataclass
@@ -21,6 +22,12 @@ from fcm import FcmSender, PushResult, PushStatus
 from socket_output import SocketOutput
 from vanish import VanishSessions
 
+
+ATTACHMENT_PART_BYTES = 512 * 1024
+ATTACHMENT_MAX_BYTES = 2_000_000_000
+ATTACHMENT_MAX_PARTS = (ATTACHMENT_MAX_BYTES + ATTACHMENT_PART_BYTES - 1) // ATTACHMENT_PART_BYTES
+ATTACHMENT_MAX_ENVELOPE = 940_000
+ATTACHMENT_DISK_RESERVE = 512 * 1024 * 1024
 
 CHAT_RETENTION = 14 * 24 * 60 * 60 * 1000
 INVITE_LIFETIME = 10 * 60 * 1000
@@ -65,6 +72,7 @@ class Pairing:
         self.service = service
         self.database = database
         self.sockets = {}
+        self.warm_rooms = {}
         self.socket_chat = set()
         self.socket_inbox = set()
         self.rings = {}
@@ -85,8 +93,8 @@ class Pairing:
         self.stopping = False
         self.missed_call_wakes = set()
         self.chat_pending_limit = min(1024, max(1, int(os.environ.get('TOGETHER_CHAT_PER_DEVICE', '256'))))
-        self.chat_attachment_device_bytes = max(100000, int(os.environ.get('TOGETHER_ATTACHMENT_PER_DEVICE_BYTES', '67108864')))
-        self.chat_attachment_bytes = max(100000, int(os.environ.get('TOGETHER_ATTACHMENT_QUEUE_BYTES', '134217728')))
+        self.chat_attachment_device_bytes = max(100000, int(os.environ.get('TOGETHER_ATTACHMENT_PER_DEVICE_BYTES', str(4 * 1024**3))))
+        self.chat_attachment_bytes = max(100000, int(os.environ.get('TOGETHER_ATTACHMENT_QUEUE_BYTES', str(8 * 1024**3))))
         self.chat_queue_bytes = max(16384, int(os.environ.get('TOGETHER_CHAT_QUEUE_BYTES', '33554432')))
 
     async def run(self, app):
@@ -117,6 +125,7 @@ class Pairing:
                     id TEXT NOT NULL, parts INTEGER NOT NULL, expires INTEGER NOT NULL,
                     stored INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
                     delivered INTEGER NOT NULL DEFAULT 0,
+                    part_bytes INTEGER NOT NULL DEFAULT 49152,
                     PRIMARY KEY(conversation, sender, id)
                 );
                 CREATE INDEX IF NOT EXISTS chat_attachment_expiry ON chat_attachment(expires);
@@ -151,6 +160,8 @@ class Pairing:
                 self.db.execute('UPDATE invite SET expires=min(expires, ?) WHERE accepted IS NULL', (timestamp() + INVITE_LIFETIME,))
                 if 'rejected' not in {row[1] for row in self.db.execute('PRAGMA table_info(chat_delivery)')}:
                     self.db.execute('ALTER TABLE chat_delivery ADD COLUMN rejected INTEGER')
+                if 'part_bytes' not in {row[1] for row in self.db.execute('PRAGMA table_info(chat_attachment)')}:
+                    self.db.execute('ALTER TABLE chat_attachment ADD COLUMN part_bytes INTEGER NOT NULL DEFAULT 49152')
                 for a, b in self.db.execute("""SELECT a.id, b.id FROM device a JOIN device b
                         ON a.peer=b.id AND b.peer=a.id WHERE a.id<b.id AND a.id NOT IN (SELECT device FROM conversation)""").fetchall():
                     self.create_conversation(a, b)
@@ -215,7 +226,7 @@ class Pairing:
         if not re.fullmatch('[a-f0-9]{32}', attachment):
             raise web.HTTPBadRequest(text='Invalid attachment ID')
         part_text = request.match_info['part']
-        if not re.fullmatch('[0-9]{1,3}', part_text):
+        if not re.fullmatch('[0-9]{1,4}', part_text):
             raise web.HTTPBadRequest(text='Invalid attachment part')
         part = int(part_text)
         self.service.limit(('chat-attachment', device), 2048, 60)
@@ -230,22 +241,30 @@ class Pairing:
             return web.Response(headers={'X-Parts-Stored': str(row[0] if row else 0),
                                          'Cache-Control': 'no-store'})
         if upload:
-            request = request.clone(client_max_size=100000)
-            envelope = await request.text()
+            chunk_size = request.headers.get('X-Part-Bytes')
+            if chunk_size not in (None, str(ATTACHMENT_PART_BYTES)):
+                raise web.HTTPBadRequest(text='Invalid attachment chunk size')
+            large = chunk_size is not None
+            maximum = ATTACHMENT_MAX_ENVELOPE if large else 99_000
             total_text = request.headers.get('X-Part-Count', '')
-            if not re.fullmatch('[0-9]{1,3}', total_text):
+            if not re.fullmatch('[0-9]{1,4}', total_text):
                 raise web.HTTPBadRequest(text='Invalid part count')
             total = int(total_text)
-            if not 0 <= part < total <= 512 or not valid_chat_envelope(envelope, 99000):
+            if not 0 <= part < total <= (ATTACHMENT_MAX_PARTS if large else 512):
+                raise web.HTTPBadRequest(text='Invalid attachment part index')
+            envelope = await request.clone(client_max_size=maximum + 1).text()
+            if not valid_chat_envelope(envelope, maximum):
                 raise web.HTTPBadRequest(text='Invalid encrypted attachment part')
             # Recheck after reading the request body, which may have suspended.
             if self.device(device) != current or self.conversation(device) != conversation:
                 raise web.HTTPForbidden(text='Pairing changed')
             with self.db:
                 self.expire_attachments()
-                record = self.db.execute('SELECT parts,stored FROM chat_attachment WHERE conversation=? AND sender=? AND id=?', key).fetchone()
-                if record and record[0] != total:
-                    raise web.HTTPConflict(text='Part count changed')
+                part_bytes = ATTACHMENT_PART_BYTES if large else 48 * 1024
+                record = self.db.execute('SELECT parts,stored,part_bytes FROM chat_attachment WHERE conversation=? AND sender=? AND id=?',
+                                         key).fetchone()
+                if record and (record[0] != total or record[2] != part_bytes):
+                    raise web.HTTPConflict(text='Attachment layout changed')
                 prior = self.db.execute('SELECT envelope FROM chat_attachment_part WHERE conversation=? AND sender=? AND id=? AND part=?',
                                         (*key, part)).fetchone()
                 if prior:
@@ -254,14 +273,31 @@ class Pairing:
                     return web.json_response(dict(stored=True))
                 if part != (record[1] if record else 0):
                     raise web.HTTPConflict(text='Upload preceding parts first')
-                used, device_used = self.db.execute('''SELECT coalesce(sum(bytes),0),
-                    coalesce(sum(CASE WHEN sender=? THEN bytes ELSE 0 END),0) FROM chat_attachment''', (device,)).fetchone()
-                if (used + len(envelope) > self.chat_attachment_bytes or
-                        device_used + len(envelope) > self.chat_attachment_device_bytes):
-                    raise web.HTTPTooManyRequests(text='Attachment delivery queue is full')
+                if not (large and record):
+                    extra = total * maximum if large else len(envelope)
+                    used, device_used, reserved = self.db.execute('''
+                        SELECT coalesce(sum(bytes + remaining),0),
+                               coalesce(sum(CASE WHEN sender=? THEN bytes + remaining ELSE 0 END),0),
+                               coalesce(sum(remaining),0)
+                        FROM (SELECT sender,bytes, CASE WHEN part_bytes=? AND delivered=0 AND stored<parts
+                              THEN max(0,parts * ? - bytes) ELSE 0 END AS remaining FROM chat_attachment)
+                        ''', (device, ATTACHMENT_PART_BYTES, ATTACHMENT_MAX_ENVELOPE)).fetchone()
+                    if (used + extra > self.chat_attachment_bytes or
+                            device_used + extra > self.chat_attachment_device_bytes):
+                        raise web.HTTPTooManyRequests(text='Attachment delivery queue is full')
+                    if large:
+                        location = os.path.dirname(os.path.abspath(self.database))
+                        page_size = self.db.execute('PRAGMA page_size').fetchone()[0]
+                        free_pages = self.db.execute('PRAGMA freelist_count').fetchone()[0]
+                        if shutil.disk_usage(location).free + free_pages * page_size < ATTACHMENT_DISK_RESERVE + reserved + extra:
+                            raise web.HTTPInsufficientStorage(text='Attachment storage is temporarily full')
+                if large:
+                    location = os.path.dirname(os.path.abspath(self.database))
+                    if shutil.disk_usage(location).free < ATTACHMENT_DISK_RESERVE + len(envelope) * 3:
+                        raise web.HTTPInsufficientStorage(text='Attachment storage is temporarily full')
                 if not record:
-                    self.db.execute('INSERT INTO chat_attachment(conversation,sender,recipient,id,parts,expires) VALUES (?,?,?,?,?,?)',
-                                    (conversation, sender, current[1], attachment, total, timestamp() + 7 * 86400000))
+                    self.db.execute('INSERT INTO chat_attachment(conversation,sender,recipient,id,parts,expires,part_bytes) VALUES (?,?,?,?,?,?,?)',
+                                    (conversation, sender, current[1], attachment, total, timestamp() + 7 * 86400000, part_bytes))
                 self.db.execute('INSERT INTO chat_attachment_part VALUES (?,?,?,?,?)', (*key, part, envelope))
                 self.db.execute('UPDATE chat_attachment SET stored=stored+1, bytes=bytes+? WHERE conversation=? AND sender=? AND id=?',
                                 (len(envelope), *key))
@@ -663,6 +699,12 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         ring = self.rings.get(identifier)
         if ring and ring.expires <= timestamp():
             ring = None
+        warm_room = self.warm_rooms.get(ring.id) if ring else None
+        warm_ticket = None
+        if warm_room:
+            ordinal = 1 if identifier == ring.recipient else 0
+            member = next(m for m in warm_room.members.values() if m.ordinal == ordinal)
+            warm_ticket = self.service.ticket(warm_room, member)
         call = self.calls.for_device(identifier)
         conversation = self.conversation(identifier)
         vanish = self.vanish.room(conversation)
@@ -671,7 +713,7 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
                 'SELECT 1 FROM chat_push_token WHERE device=?', (peer,)).fetchone()),
             socketChat=True, conversation=conversation, peer=peer, ring=dict(id=ring.id, kind=ring.kind, incoming=ring.recipient == identifier,
                 delivered=ring.id in self.received, started=ring.expires - 30_000,
-                remaining=max(0, ring.expires - timestamp())) if ring else None)
+                remaining=max(0, ring.expires - timestamp()), warmTicket=warm_ticket) if ring else None)
 
     async def send_status(self, identifier):
         if self.device(identifier):
@@ -777,6 +819,8 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         pending = self.pending_launch(device, identifier)
         if op == 'ring':
             current = self.rings.get(device)
+            if current and current.recipient == device and current.kind != 'watch' and data.get('kind') in ('audio','video','audio_silent','video_silent'):
+                return web.json_response(self.status(device))
             if current and (current.id != identifier or current.sender != device):
                 raise web.HTTPConflict(text='Another call is ringing')
             if not call and not pending:
@@ -936,6 +980,11 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
         participants = (ring.sender, ring.recipient)
         for member in participants:
             self.rings.pop(member, None)
+        warm_room = self.warm_rooms.pop(ring.id, None)
+        if warm_room and warm_room.preparing_call:
+            self.service.rooms.pop(warm_room.id, None)
+            await asyncio.gather(*(m.ws.close(code=1000) for m in warm_room.members.values() if m.ws is not None),
+                                 return_exceptions=True)
         task = self.timers.pop(ring.id, None)
         if task and task is not asyncio.current_task():
             task.cancel()
@@ -1017,6 +1066,9 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
             current_ring = self.rings.get(identifier)
             if current_ring and current_ring.id == call_id and current_ring.sender == identifier:
                 return
+            if current_ring and current_ring.recipient == identifier and current_ring.kind != 'watch' and kind != 'watch':
+                await self.send_status(identifier)
+                return
             started = timestamp()
             conversation = self.conversation(identifier)
             if identifier in self.rings or partner in self.rings or self.calls.for_device(identifier) or self.calls.for_device(partner):
@@ -1041,6 +1093,13 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
                 with self.db:
                     self.db.execute("INSERT INTO paired_call VALUES (?,?,?,?,?,NULL,NULL)",
                         (ring.id, conversation, identifier, kind, started))
+            if ring.recoverable and data.get('warmCall') is True:
+                try:
+                    warm_room = self.calls.reserve_room(ring.id, (ring.sender, ring.recipient))
+                    warm_room.preparing_call = True
+                    self.warm_rooms[ring.id] = warm_room
+                except web.HTTPServiceUnavailable:
+                    pass
             self.rings[identifier] = self.rings[partner] = ring
             self.timers[ring.id] = asyncio.create_task(self.expire(ring))
             delivery_log.info('event=call_created call_id=%s kind=%s', ring.id, kind)
@@ -1060,6 +1119,9 @@ if (/^[A-Za-z0-9_-]{{43}}$/.test(key)) {{
                     raise ValueError('Pairing changed')
                 if ring.recoverable and data.get('recoverable') is True:
                     call = self.calls.accept(ring, self.conversation(identifier))
+                    warm_room = self.warm_rooms.get(ring.id)
+                    if warm_room and self.service.rooms.get(warm_room.id) is warm_room:
+                        self.calls.prepare(call, warm_room)
                     await self.resolve(ring, 'accepted', durable=True)
                     if self.online(ring.sender) and self.calls.active.get(call['id']) is call:
                         await self.prepare_call(call)

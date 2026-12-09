@@ -2,9 +2,11 @@ package com.codetic.saoreo
 
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
@@ -24,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
@@ -64,6 +67,21 @@ internal fun TogetherCallView(
     var previewHidden by rememberSaveable(room.room) { mutableStateOf(false) }
     var localFocused by rememberSaveable(room.room) { mutableStateOf(false) }
     var panel by remember { mutableStateOf<CallPanelContent?>(null) }
+    var frontFlash by remember { mutableStateOf(false) }
+    var flashCoverage by rememberSaveable { mutableFloatStateOf(0f) }
+    val canFlash = calling.active && calling.camera && calling.frontCamera && !calling.sharing
+    val flashOn = frontFlash && canFlash
+    val window = LocalActivity.current?.window
+    val context = LocalContext.current
+    LaunchedEffect(canFlash) { if (!canFlash) frontFlash = false }
+    DisposableEffect(window, flashOn) {
+        val previous = window?.attributes?.screenBrightness
+        if (flashOn && window != null) window.attributes = window.attributes.apply { screenBrightness = 1f }
+        onDispose {
+            if (flashOn && window != null && previous != null)
+                window.attributes = window.attributes.apply { screenBrightness = previous }
+        }
+    }
     BackHandler(enabled = panel != null) {
         panel = if (panel != CallPanelContent.OPTIONS) CallPanelContent.OPTIONS else null
     }
@@ -126,7 +144,8 @@ internal fun TogetherCallView(
                 if (localMain) calling.localVideo else calling.remoteVideo,
                 if (localMain) localVideoOn else peerVideoOn, call, localMain && !calling.sharing,
                 Modifier.fillMaxSize(), rounded = false, showLabel = false, overlay = false, clipVideo = true,
-                fill = !chatOpen && if (localMain) !calling.sharing else !calling.remoteSharing,
+                fill = !chatOpen && maxWidth <= maxHeight &&
+                    (if (localMain) !calling.sharing else !calling.remoteSharing),
                 onFrameRendered = if (localMain) null else onRemoteFrame,
             )
             Box(Modifier.matchParentSize().clickable(
@@ -156,6 +175,19 @@ internal fun TogetherCallView(
                     showLabel = false,
                     clipVideo = true,
                 )
+            }
+            if (flashOn) {
+                val halfShortSide = minOf(maxWidth, maxHeight) / 2
+                val minimum = minOf(24.dp, halfShortSide)
+                val width = minimum + (halfShortSide - minimum) * flashCoverage
+                val illumination = if (flashCoverage >= 1f) Modifier.background(Color.White)
+                    else Modifier.border(width, Color.White, RoundedCornerShape(24.dp))
+                Box(Modifier.matchParentSize().zIndex(1f).then(illumination))
+            }
+            if (calling.videoPaused && !calling.sharing && !calling.remoteSharing) {
+                Surface(Modifier.align(Alignment.Center).zIndex(1f), shape = CircleShape, color = CallGlass) {
+                    Text("Video paused", Modifier.padding(horizontal = 16.dp, vertical = 8.dp), color = Color.White)
+                }
             }
             Column(
                 Modifier.align(Alignment.TopCenter).zIndex(2f)
@@ -203,7 +235,11 @@ internal fun TogetherCallView(
                             selected = calling.active && calling.remoteMuted, overVideo = cameraVisible)
                         if (standaloneKind != PairKind.AUDIO) CallAction(
                             if (calling.camera) R.drawable.ic_camera else R.drawable.ic_camera_off,
-                            if (calling.camera) "Turn camera off" else "Turn camera on", toggleCamera, enabled = calling.active, overVideo = cameraVisible)
+                            when {
+                                calling.videoPaused -> "Resume video for both"
+                                calling.camera -> "Pause video for both"
+                                else -> "Turn camera on"
+                            }, toggleCamera, enabled = calling.active, overVideo = cameraVisible)
                         if (standaloneKind != PairKind.AUDIO || calling.videoUpgraded) CallAction(R.drawable.ic_camera_flip, "Switch camera", {
                             touchedAt = SystemClock.elapsedRealtime()
                             call.flip()
@@ -253,6 +289,17 @@ internal fun TogetherCallView(
                     shareScreen = { panel = null; toggleScreenShare() },
                     toggleTorch = { call.torch(!calling.torch) },
                     toggleMicrophone = { call.microphone(!calling.mic) },
+                    frontFlash = flashOn,
+                    flashCoverage = flashCoverage,
+                    changeFlashCoverage = { flashCoverage = it },
+                    toggleFrontFlash = { frontFlash = !frontFlash },
+                    canFixPartnerVideo = calling.active && peer?.camera == true && !calling.remoteSharing && !calling.videoPaused,
+                    fixPartnerVideo = {
+                        if (call.fixPartnerVideo()) {
+                            panel = null
+                            android.widget.Toast.makeText(context, "Asked partner’s camera to recover", android.widget.Toast.LENGTH_SHORT).show()
+                        } else android.widget.Toast.makeText(context, "Camera recovery unavailable. Try again shortly.", android.widget.Toast.LENGTH_SHORT).show()
+                    },
                     modifier = panelModifier,
                     audioOnly = standaloneKind == PairKind.AUDIO && !calling.videoUpgraded && !calling.sharing && !calling.remoteSharing,
                 )

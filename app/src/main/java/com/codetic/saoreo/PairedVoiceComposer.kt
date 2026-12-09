@@ -61,7 +61,7 @@ internal fun ChatVoiceControls(
     var discardDirection by remember { mutableIntStateOf(0) }
     var dropFrom by remember { mutableStateOf(Offset.Zero) }
     val drop = remember { Animatable(0f) }
-    val holdScale by animateFloatAsState(if (stage == VoiceStage.Held) 1.25f else 1f,
+    val holdScale by animateFloatAsState(if (stage == VoiceStage.Held) 1.65f else 1f,
         tween(145), label = "Recording button scale")
     LaunchedEffect(discardDirection) {
         if (discardDirection != 0) {

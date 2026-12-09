@@ -93,7 +93,7 @@ data class MediaLink(val url: String, val source: Source) {
 
 enum class Quality(val label: String, val cap: Int? = null) {
     ASK("Always Ask"), BEST("Best Available"), P2160("2160p", 2160),
-    P1440("1440p", 1440), P1080("1080p", 1080), P720("720p", 720),
+    P1080("1080p", 1080), P720("720p", 720),
     P480("480p", 480), P360("360p", 360), AUDIO("Audio Only")
 }
 

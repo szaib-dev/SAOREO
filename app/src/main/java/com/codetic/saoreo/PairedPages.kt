@@ -517,6 +517,14 @@ internal fun SharedContentPage(pairing: TogetherPairing, back: () -> Unit) {
 @Composable
 private fun SharedThumbnail(pairing: TogetherPairing, message: PairedMessage) {
     val item = message.attachment ?: return
+    if (item.privateMedia) {
+        PrivateMediaCover(Modifier.fillMaxSize())
+        return
+    }
+    if (item.sticker) {
+        ChatTilePreview(pairing, message, Modifier.fillMaxSize(), scale = ContentScale.Fit)
+        return
+    }
     val file = pairing.cachedAttachment(message)
     val preview = remember(item) { item.previewBitmap() }
     val video by produceState<Pair<Bitmap?, Long>?>(null, file, item.id) {
@@ -599,6 +607,7 @@ private fun openSharedFile(context: Context, item: ChatAttachment, file: File, s
 }
 
 internal suspend fun saveChatGallery(context: Context, item: ChatAttachment, file: File) = withContext(Dispatchers.IO) {
+    require(!item.privateMedia) { "Private media is view-only." }
     val video = item.mime.startsWith("video/")
     val collection = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
     val resolver = context.contentResolver

@@ -40,7 +40,8 @@ internal data class TogetherState(val connected: Boolean = false, val connecting
     val pairKind: PairKind? = null, val pairedCallId: String? = null, val connectionSlow: Boolean? = null,
     val memberConnections: Map<String, Boolean> = emptyMap(), val autoAdvanceQueue: Boolean = false,
     val partnerChoosingStream: Boolean = false, val callViewSelected: Boolean = false,
-    val seekRevision: Long? = null, val transportEpoch: Int = 0)
+    val seekRevision: Long? = null, val transportEpoch: Int = 0,
+    val warmingCall: Boolean = false, val voiceOnly: Boolean = false)
 
 internal val TogetherState.canStartPlayback: Boolean
     get() = connected && media != null && members.size == 2 &&
@@ -188,7 +189,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
     private var setupDeadline: kotlinx.coroutines.Job? = null
 
     fun requestCallStartup(): Boolean {
-        if (startupRequested || !state.value.connected) return false
+        if (startupRequested || !state.value.connected || state.value.warmingCall) return false
         startupRequested = true
         return true
     }
@@ -202,19 +203,43 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
 
     fun reportCallProgress(stage: String) {
         if (stage == "connected") setupDeadline?.cancel()
-        pairing.reportCallProgress(state.value.pairedCallId, stage)
+        if (!state.value.warmingCall) pairing.reportCallProgress(state.value.pairedCallId, stage)
+    }
+
+    fun prewarmCall(id: String, base: String, kind: PairKind, ticket: JSONObject): Boolean {
+        if (state.value.room.isNotEmpty()) return false
+        if (listOf("room", "member", "token", "invite").any { ticket.optString(it).isBlank() }) return false
+        callController.updateIncomingPreview(null)
+        callController.previewBeforeCall(false)
+        roomCallSecret = null
+        attach(base, ticket, kind, id, warming = true)
+        return true
+    }
+
+    fun discardWarmCall(id: String) {
+        if (state.value.warmingCall && state.value.pairedCallId == id) {
+            leave(notify = false)
+            callController.stop()
+        }
     }
 
     fun enterPair(launch: PairLaunch) {
         roomCallSecret = null
         if (state.value.room == launch.ticket.getString("room") && endpoint == launch.server) {
-            if (state.value.connected) pairing.joined(launch)
+            if (state.value.warmingCall) {
+                joiningCall = launch
+                mutable.value = mutable.value.copy(warmingCall = false, voiceOnly = launch.voiceOnly)
+            }
+            if (state.value.connected) {
+                joiningCall = null
+                pairing.joined(launch)
+            }
             return
         }
         enterRequest?.cancel()
         if (state.value.room.isNotEmpty()) leave()
         joiningCall = launch
-        attach(launch.server, launch.ticket, launch.kind, launch.id.takeUnless { launch.kind == PairKind.WATCH })
+        attach(launch.server, launch.ticket, launch.kind, launch.id.takeUnless { launch.kind == PairKind.WATCH }, voiceOnly = launch.voiceOnly)
         if (launch.kind != PairKind.WATCH) {
             setupDeadline?.cancel()
             setupDeadline = viewModelScope.launch {
@@ -229,7 +254,8 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
     fun watchRoomFor(server: String?): JSONObject? = state.value.takeIf { it.connected && it.room.isNotEmpty() && endpoint == server }
         ?.let { JSONObject().put("room", it.room).put("roomToken", token) }
 
-    private fun attach(base: String, ticket: JSONObject, kind: PairKind?, callId: String? = null) {
+    private fun attach(base: String, ticket: JSONObject, kind: PairKind?, callId: String? = null,
+        warming: Boolean = false, voiceOnly: Boolean = false) {
         endedMediaId = null
         startupRequested = false
         attachTime = SystemClock.elapsedRealtime()
@@ -244,7 +270,7 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
         bestRtt = Long.MAX_VALUE
         leaving = false
         mutable.value = TogetherState(connecting = true, room = ticket.getString("room"),
-            member = ticket.getString("member"), invite = ticket.getString("invite"), pairKind = kind, pairedCallId = callId)
+            member = ticket.getString("member"), invite = ticket.getString("invite"), pairKind = kind, pairedCallId = callId, warmingCall = warming, voiceOnly = voiceOnly)
         connect()
     }
 
