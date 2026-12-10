@@ -55,7 +55,7 @@ class CallCaptureFormatsTest {
     @Test fun widescreenSelectionUsesLongMathInsteadOfOverflowingInt() {
         val large = CallCaptureSize(80000, 45000)
         assertEquals(large, preferredCallCaptureSize(
-            listOf(CallCaptureSize(40000, 30000), large), 48000, 27000,
+            listOf(CallCaptureSize(40000, 30000), large), 80000, 45000,
         ))
     }
 }
