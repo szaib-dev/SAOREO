@@ -215,6 +215,7 @@ internal class TogetherCall(private val context: Context, private val session: T
     private var lastVideoHealth: Boolean? = null
     private var lastVideoHealthAt = 0L
     private val remoteVideoRecovery = RemoteVideoRecovery()
+    private val remoteVideoStartupGuard = RemoteVideoStartupGuard()
     private var lastRequestedCameraRestart = -30_000L
     private var lastRefresh = -30_000L
     private var senderRecoveryDeadline = 0L
@@ -440,9 +441,11 @@ internal class TogetherCall(private val context: Context, private val session: T
                 val remote = session.state.value.members.firstOrNull { it.id != session.state.value.member }
                 val remotePaused = remoteVideoSending == false && now - remoteVideoHealthAt < 24_000
                 val expectsRemoteVideo = remote?.camera == true || mutable.value.remoteSharing
+                val monitorRemoteVideo = remoteVideoStartupGuard.shouldMonitor(now,
+                    mediaConnected() && !remotePaused && expectsRemoteVideo, lastRemoteFrame)
                 val stalls = videoWatchdog.sample(now, mediaConnected(), sending, now - lastCaptureFrame < 3000,
-                    !remotePaused && expectsRemoteVideo, now - lastRemoteFrame < 4000, stats.availableVideoBps, stats.flow)
-                remoteVideoRecovery.update(now, lastRemoteFrame, mediaConnected() && !remotePaused && expectsRemoteVideo,
+                    monitorRemoteVideo, now - lastRemoteFrame < 4000, stats.availableVideoBps, stats.flow)
+                remoteVideoRecovery.update(now, lastRemoteFrame, monitorRemoteVideo,
                     VideoStall.DECODER in stalls || VideoStall.INBOUND_SILENCE in stalls) { restart ->
                     sendAuthenticated(JSONObject().put("type", "videoRefreshRequest").put("restartCamera", restart)).also { sent ->
                         if (sent) record(if (restart) "REMOTE_CAMERA_RESTART_REQUESTED" else "REMOTE_VIDEO_REFRESH_REQUESTED")
@@ -1688,6 +1691,7 @@ internal class TogetherCall(private val context: Context, private val session: T
         mutable.value.remoteVideo?.let { runCatching { it.removeSink(remoteFrameSink) } }
         videoWatchdog.reset()
         remoteVideoRecovery.reset()
+        remoteVideoStartupGuard.reset()
         lastRemoteFrame = 0L
         lastRequestedCameraRestart = -30_000L
         remoteVideoSending = null

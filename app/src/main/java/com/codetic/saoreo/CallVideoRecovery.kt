@@ -41,6 +41,22 @@ internal class VideoFlowWatchdog {
     fun reset() { consecutive.fill(0) }
 }
 
+/** Do not mistake a partner's slow initial camera startup for a frozen stream. */
+internal class RemoteVideoStartupGuard(private val graceMillis: Long = 6_000L) {
+    private var expectingSince: Long? = null
+
+    fun shouldMonitor(now: Long, expected: Boolean, lastFrame: Long): Boolean {
+        if (!expected) {
+            reset()
+            return false
+        }
+        val since = expectingSince ?: now.also { expectingSince = it }
+        return lastFrame > since || now - since >= graceMillis
+    }
+
+    fun reset() { expectingSince = null }
+}
+
 internal class RemoteVideoRecovery {
     private var requestedAt: Long? = null
     private var restartAt: Long? = null

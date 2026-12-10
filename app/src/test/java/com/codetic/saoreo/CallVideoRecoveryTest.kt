@@ -4,6 +4,45 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CallVideoRecoveryTest {
+    @Test fun slowRemoteCameraStartupIsNotTreatedAsAnImmediateRtpStall() {
+        val startup = RemoteVideoStartupGuard()
+        val watchdog = VideoFlowWatchdog()
+        val recovery = RemoteVideoRecovery()
+        val requests = mutableListOf<Boolean>()
+        fun sample(now: Long, lastFrame: Long = 0, expected: Boolean = true) {
+            val monitor = startup.shouldMonitor(now, expected, lastFrame)
+            val stalled = watchdog.sample(now, true, false, false, monitor,
+                lastFrame > 0 && now - lastFrame < 4_000, null, VideoFlowSample())
+            recovery.update(now, lastFrame, monitor, VideoStall.INBOUND_SILENCE in stalled) {
+                requests += it
+                true
+            }
+        }
+        for (time in listOf(0L, 2_000L, 4_000L, 6_000L)) {
+            sample(time)
+            assertTrue("Camera was restarted before startup grace elapsed: $time", requests.isEmpty())
+        }
+        sample(8_000)
+        assertEquals(listOf(false), requests)
+        sample(12_000)
+        assertEquals(listOf(false, true), requests)
+        sample(14_000, lastFrame = 13_000)
+        sample(18_000)
+        assertEquals(listOf(false, true), requests)
+    }
+
+    @Test fun startupGraceResetsAfterCameraTurnsOffAndDoesNotReuseOldFrames() {
+        val guard = RemoteVideoStartupGuard()
+        assertFalse(guard.shouldMonitor(10_000, true, 0))
+        assertTrue(guard.shouldMonitor(10_500, true, 10_100))
+        assertFalse(guard.shouldMonitor(12_000, false, 10_100))
+        assertFalse(guard.shouldMonitor(14_000, true, 10_100))
+        assertFalse(guard.shouldMonitor(18_000, true, 10_100))
+        assertTrue(guard.shouldMonitor(20_000, true, 10_100))
+        guard.reset()
+        assertFalse(guard.shouldMonitor(22_000, true, 10_100))
+    }
+
     @Test fun pausedRemoteCancelsPendingRecoveryAndRestartsAreRateLimited() {
         val recovery = RemoteVideoRecovery()
         val requests = mutableListOf<Boolean>()
