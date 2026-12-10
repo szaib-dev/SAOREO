@@ -1,5 +1,8 @@
 package org.webrtc
 
+import kotlin.math.abs
+import kotlin.math.min
+
 /** Camera2 normally exposes landscape sensor buffers even when the call is portrait. */
 internal data class CallCaptureSize(val width: Int, val height: Int)
 
@@ -20,8 +23,6 @@ internal fun preferredCallCaptureSize(
         ?: CallCaptureSize(requestedWidth, requestedHeight)
 }
 
-import kotlin.math.abs
-import kotlin.math.min
 
 /** A camera frame's crop in sensor-buffer coordinates, before WebRTC applies its rotation. */
 internal data class PortraitFrameCrop(val x: Int, val y: Int, val width: Int, val height: Int)
