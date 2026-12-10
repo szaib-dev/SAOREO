@@ -64,12 +64,19 @@ internal class TorchCamera2Capturer(
         helper: SurfaceTextureHelper, name: String, width: Int, height: Int, fps: Int,
     ) {
         // Select from the active lens on every open, including Camera2's built-in switch path.
-        val format = Camera2Enumerator(context).getSupportedFormats(name).orEmpty()
-            .filter { it.width * 9 == it.height * 16 && it.height <= height && it.framerate.max >= 15_000 }
-            .maxByOrNull { it.height }
-        val captureWidth = format?.width ?: minOf(width, 1280)
-        val captureHeight = format?.height ?: minOf(height, 720)
-        val captureFps = minOf(fps, (format?.framerate?.max ?: 30_000) / 1000)
+        val formats = Camera2Enumerator(context).getSupportedFormats(name).orEmpty()
+        val eligible = formats.filter { it.framerate.max >= 15_000 }
+        val captureSize = preferredCallCaptureSize(
+            eligible.map { CallCaptureSize(it.width, it.height) }, width, height,
+        )
+        val nativeFormat = eligible.firstOrNull {
+            it.width == captureSize.width && it.height == captureSize.height
+        }
+        // Do not reject landscape 16:9 sensor buffers: frame rotation/cropping happens later.
+        // If no eligible format fits, let Camera2 select the closest supported native size.
+        val captureWidth = captureSize.width
+        val captureHeight = captureSize.height
+        val captureFps = minOf(fps, (nativeFormat?.framerate?.max ?: 30_000) / 1000)
         val manager = context.getSystemService(CameraManager::class.java)
         val characteristics = runCatching { manager.getCameraCharacteristics(name) }.getOrNull()
         // Both Camera2 session types retain WebRTC's texture and front-camera transform.
