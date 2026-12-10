@@ -1,5 +1,6 @@
 package com.codetic.saoreo
 
+import android.content.res.Configuration
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
@@ -26,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -73,6 +75,7 @@ internal fun TogetherCallView(
     val flashOn = frontFlash && canFlash
     val window = LocalActivity.current?.window
     val context = LocalContext.current
+    val portraitWindow = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
     LaunchedEffect(canFlash) { if (!canFlash) frontFlash = false }
     DisposableEffect(window, flashOn) {
         val previous = window?.attributes?.screenBrightness
@@ -144,8 +147,8 @@ internal fun TogetherCallView(
                 if (localMain) calling.localVideo else calling.remoteVideo,
                 if (localMain) localVideoOn else peerVideoOn, call, localMain && !calling.sharing,
                 Modifier.fillMaxSize(), rounded = false, showLabel = false, overlay = false, clipVideo = true,
-                fill = !chatOpen && maxWidth <= maxHeight &&
-                    (if (localMain) !calling.sharing else !calling.remoteSharing),
+                fill = mainCallVideoFill(portraitWindow,
+                    if (localMain) calling.sharing else calling.remoteSharing),
                 onFrameRendered = if (localMain) null else onRemoteFrame,
             )
             Box(Modifier.matchParentSize().clickable(
