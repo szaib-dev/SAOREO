@@ -1,5 +1,9 @@
 package com.codetic.saoreo
 
+/** Call chat must not change the camera's aspect-fit/fill policy. */
+internal fun mainCallVideoFill(portraitWindow: Boolean, screenSharing: Boolean): Boolean =
+    portraitWindow && !screenSharing
+
 internal data class CallViewport(val renderAspect: Float, val scaleX: Float, val scaleY: Float)
 
 /** Resolution-independent viewport geometry; dimensions are already rotation-adjusted. */
