@@ -11,7 +11,8 @@ class CallVideoRecoveryTest {
         val requests = mutableListOf<Boolean>()
         fun sample(now: Long, lastFrame: Long = 0, expected: Boolean = true) {
             val monitor = startup.shouldMonitor(now, expected, lastFrame)
-            val stalled = watchdog.sample(now, true, false, false, monitor, false, null, VideoFlowSample())
+            val stalled = watchdog.sample(now, true, false, false, monitor,
+                lastFrame > 0 && now - lastFrame < 4_000, null, VideoFlowSample())
             recovery.update(now, lastFrame, monitor, VideoStall.INBOUND_SILENCE in stalled) {
                 requests += it
                 true
