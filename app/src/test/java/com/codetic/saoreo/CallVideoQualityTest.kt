@@ -4,6 +4,27 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class CallVideoQualityTest {
+    private val sampleTimes = java.util.IdentityHashMap<CallVideoQuality, Long>()
+    private fun CallVideoQuality.update(stats: CallNetworkStats): CallVideoProfile {
+        val time = (sampleTimes[this] ?: -2_000L) + 2_000L
+        sampleTimes[this] = time
+        return update(stats, time)
+    }
+
+    @Test fun fastAudioPollingDoesNotAccelerateVideoAdaptationOrPauseVideo() {
+        val quality = CallVideoQuality(CallQualityMode.AUTOMATIC, 1080)
+        quality.update(sample(100_000.0), 0)
+        repeat(9) { quality.update(sample(100_000.0), (it + 1) * 200L) }
+        assertEquals(CallVideoProfile(720, 18), quality.profile)
+        quality.update(sample(5_000_000.0), 2_000)
+        assertEquals(CallVideoProfile(720, 18), quality.profile)
+        quality.update(sample(100_000.0), 4_000)
+        quality.update(sample(100_000.0), 6_000)
+        assertEquals(0, quality.profile.height)
+        repeat(9) { quality.update(sample(100_000.0), 6_000 + (it + 1) * 200L) }
+        assertEquals(0, quality.profile.height)
+    }
+
     private fun sample(bps: Double?, loss: Double = 0.0, cpu: Boolean = false) =
         CallNetworkStats(90.0, loss, 55.0, bps, cpu, if (cpu) "cpu" else null, "")
 

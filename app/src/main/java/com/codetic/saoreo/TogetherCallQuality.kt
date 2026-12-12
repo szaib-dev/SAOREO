@@ -30,9 +30,13 @@ internal class CallVideoQuality(private val mode: CallQualityMode, maxCaptureHei
     private var good = 0
     private var bad = 0
     private var pausedSamples = 0
+    private var lastUpdateMs: Long? = null
     val profile get() = tiers[level]
 
-    fun update(stats: CallNetworkStats): CallVideoProfile {
+    fun update(stats: CallNetworkStats, nowMs: Long): CallVideoProfile {
+        // Fast audio-startup polling must not accelerate video downgrades, upgrades or probes.
+        if (lastUpdateMs?.let { nowMs - it < 2_000 } == true) return profile
+        lastUpdateMs = nowMs
         val audioStressed = stats.audioImpaired || (stats.audio.loss ?: 0.0) >= .07 ||
             (stats.audio.jitterMs ?: 0.0) >= 100
         val estimate = stats.availableVideoBps

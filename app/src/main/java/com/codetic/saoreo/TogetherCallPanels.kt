@@ -1,6 +1,8 @@
 package com.codetic.saoreo
 
 import android.media.AudioDeviceInfo
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -126,6 +129,15 @@ internal fun TogetherCallVideoPanel(
         }
         if (showDiagnostics) {
             val diagnostics by call.videoDiagnostics.collectAsState()
+            val context = LocalContext.current
+            TextButton(onClick = {
+                diagnostics?.let {
+                    context.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newPlainText("SAOREO call diagnostics", it))
+                }
+            }, enabled = !diagnostics.isNullOrBlank()) {
+                Text("Copy diagnostics", color = PanelAccent)
+            }
             Text(diagnostics ?: "Waiting for media statistics", color = PanelMuted,
                 style = MaterialTheme.typography.bodySmall)
         }

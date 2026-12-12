@@ -182,6 +182,8 @@ internal class TogetherCall(private val context: Context, private val session: T
     private val videoWatchdog = VideoFlowWatchdog()
     private val journal = CallDiagnosticJournal()
     private val diagnosticPrefs = context.getSharedPreferences("saoreo_call_diagnostics", Context.MODE_PRIVATE)
+    private var lastNetworkDiagnostics: String? = null
+    private var lastDiagnosticsSavedAt = 0L
     private var diagnosticStart = SystemClock.elapsedRealtime()
     private data class Acceptance(val id: String, val time: Long, val estimated: Boolean)
     private var pendingAcceptance: Acceptance? = null
@@ -233,8 +235,10 @@ internal class TogetherCall(private val context: Context, private val session: T
     }
     private fun record(event: String, details: String = "") {
         journal.record(SystemClock.elapsedRealtime() - diagnosticStart, event, details)
-        diagnosticPrefs.edit().putString("recent", journal.recent()).apply()
+        diagnosticPrefs.edit().putString("recent", diagnosticReport()).apply()
     }
+    private fun diagnosticReport(): String = lastNetworkDiagnostics?.let { "$it\n\nRecent events:\n${journal.recent()}" }
+        ?: journal.recent()
     private val restartCamera = Runnable {
         if (closed || !cameraRequested || !mutable.value.active || mutable.value.sharing) return@Runnable
         if (cameraTeardown) return@Runnable
@@ -331,7 +335,7 @@ internal class TogetherCall(private val context: Context, private val session: T
     private var captureHeight = 720
     private var videoQuality = CallVideoQuality(initialQuality, captureHeight)
     private var appliedProfile: CallVideoProfile? = null
-    private var warningSamples = 0
+    private val warningFilter = CallWarningFilter()
 
     fun selectVideoQuality(mode: CallQualityMode) {
         if (mode == mutable.value.qualityMode) return
@@ -388,7 +392,7 @@ internal class TogetherCall(private val context: Context, private val session: T
                             resetVideoEnvelope(preserve = true)
                         }
                     }
-                    videoQuality.update(stats.copy(audioImpaired = audioWatchdog.impaired))
+                    videoQuality.update(stats.copy(audioImpaired = audioWatchdog.impaired), SystemClock.elapsedRealtime())
                     if (videoQuality.profile != appliedProfile) configureVideoSender()
                 }
                 val warning = when {
@@ -400,8 +404,7 @@ internal class TogetherCall(private val context: Context, private val session: T
                         "Limited bandwidth for outgoing video"
                     else -> null
                 }
-                warningSamples = if (warning == null) 0 else (warningSamples + 1).coerceAtMost(2)
-                val visibleWarning = warning.takeIf { warningSamples >= 2 }
+                val visibleWarning = warningFilter.update(warning, SystemClock.elapsedRealtime())
                 if (mutable.value.mediaWarning != visibleWarning) {
                     mutable.value = mutable.value.copy(mediaWarning = visibleWarning)
                 }
@@ -411,7 +414,7 @@ internal class TogetherCall(private val context: Context, private val session: T
                     !mutable.value.camera -> "Camera off"
                     else -> appliedProfile?.label ?: "Awaiting sender settings"
                 }
-                val qualityEvent = "$profileLabel / ${stats.limitation ?: "none"}"
+                val qualityEvent = "$profileLabel / ${stats.limitation ?: "none"} / ${stats.flow.route}"
                 if (qualityEvent != lastQualityEvent) {
                     lastQualityEvent = qualityEvent
                     record("VIDEO_QUALITY", "$qualityEvent; bps=${stats.availableVideoBps?.toLong()}; rttMs=${stats.rttMs?.toLong()}; loss=${stats.loss}; route=${stats.flow.route}; ${stats.diagnostic.lineSequence().take(2).joinToString("; ")}")
@@ -440,9 +443,11 @@ internal class TogetherCall(private val context: Context, private val session: T
                 val remote = session.state.value.members.firstOrNull { it.id != session.state.value.member }
                 val remotePaused = remoteVideoSending == false && now - remoteVideoHealthAt < 24_000
                 val expectsRemoteVideo = remote?.camera == true || mutable.value.remoteSharing
+                val mediaReady = firstMediaTick > 0L
                 val stalls = videoWatchdog.sample(now, mediaConnected(), sending, now - lastCaptureFrame < 3000,
-                    !remotePaused && expectsRemoteVideo, now - lastRemoteFrame < 4000, stats.availableVideoBps, stats.flow)
-                remoteVideoRecovery.update(now, lastRemoteFrame, mediaConnected() && !remotePaused && expectsRemoteVideo,
+                    !remotePaused && expectsRemoteVideo, now - lastRemoteFrame < 4000, stats.availableVideoBps, stats.flow,
+                    mediaReady = mediaReady)
+                remoteVideoRecovery.update(now, lastRemoteFrame, mediaReady && mediaConnected() && !remotePaused && expectsRemoteVideo,
                     VideoStall.DECODER in stalls || VideoStall.INBOUND_SILENCE in stalls) { restart ->
                     sendAuthenticated(JSONObject().put("type", "videoRefreshRequest").put("restartCamera", restart)).also { sent ->
                         if (sent) record(if (restart) "REMOTE_CAMERA_RESTART_REQUESTED" else "REMOTE_VIDEO_REFRESH_REQUESTED")
@@ -463,7 +468,12 @@ internal class TogetherCall(private val context: Context, private val session: T
                         }
                     }
                 }
-                diagnosticsState.value = "Camera capture: $capture\nOutgoing profile: $profileLabel\n${stats.diagnostic}\n\nRecent events:\n${journal.recent()}"
+                lastNetworkDiagnostics = "Camera capture: $capture\nOutgoing profile: $profileLabel\n${stats.diagnostic}"
+                diagnosticsState.value = diagnosticReport()
+                if (now - lastDiagnosticsSavedAt >= 10_000) {
+                    lastDiagnosticsSavedAt = now
+                    diagnosticPrefs.edit().putString("recent", diagnosticsState.value).apply()
+                }
             } }
             val activityNow = SystemClock.elapsedRealtime()
             if (activityNow - lastActivityAnnouncementAt >= 8_000) announceActivity()
@@ -549,6 +559,8 @@ internal class TogetherCall(private val context: Context, private val session: T
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         mutable.value = mutable.value.copy(active = true, mic = microphoneEnabled, connection = CALL_ESTABLISHING, error = null)
         diagnosticStart = SystemClock.elapsedRealtime()
+        lastNetworkDiagnostics = null
+        lastDiagnosticsSavedAt = 0L
         journal.clear()
         relayTransport = false
         peerRebuilt = false
@@ -1701,9 +1713,9 @@ internal class TogetherCall(private val context: Context, private val session: T
         peerRestartRequested = false
         lastPeerRestart = -30_000L
         statsSampler = CallStatsSampler()
-        diagnosticsState.value = journal.recent().takeIf { it.isNotBlank() } ?: diagnosticPrefs.getString("recent", null)
+        diagnosticsState.value = diagnosticReport().takeIf { it.isNotBlank() } ?: diagnosticPrefs.getString("recent", null)
         appliedProfile = null
-        warningSamples = 0
+        warningFilter.reset()
         mutable.value = mutable.value.copy(remoteVideo = null, remoteSharing = false, retryAvailable = false,
             connectedAtMs = firstMediaTick.takeIf { mutable.value.active } ?: 0L, mediaWarning = null)
     }

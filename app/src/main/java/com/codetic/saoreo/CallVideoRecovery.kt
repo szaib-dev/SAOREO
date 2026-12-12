@@ -11,25 +11,33 @@ internal data class VideoFlowSample(
 /** Use track freshness as a fallback when an expected inbound RTP stream disappears. */
 internal class VideoFlowWatchdog {
     private val consecutive = IntArray(VideoStall.entries.size)
+    private val observedSince = LongArray(VideoStall.entries.size) { -1L }
     private val lastRecovery = LongArray(VideoStall.entries.size) { -30_000L }
 
     fun sample(now: Long, healthyTransport: Boolean, sending: Boolean, captureFresh: Boolean,
-        incoming: Boolean, trackFresh: Boolean, bandwidth: Double?, flow: VideoFlowSample): List<VideoStall> {
+        incoming: Boolean, trackFresh: Boolean, bandwidth: Double?, flow: VideoFlowSample,
+        mediaReady: Boolean = true): List<VideoStall> {
+        // ICE connectivity alone does not mean the initial RTP media path is established.
+        val healthyMedia = healthyTransport && mediaReady
         val observed = booleanArrayOf(
-            healthyTransport && sending && captureFresh && (bandwidth == null || bandwidth >= 180_000) &&
+            healthyMedia && sending && captureFresh && (bandwidth == null || bandwidth >= 180_000) &&
                 flow.encodedFrames == 0.0,
-            healthyTransport && sending && (flow.encodedFrames ?: 0.0) > 0 && flow.sentBytes == 0.0,
-            healthyTransport && incoming && (flow.receivedBytes ?: 0.0) > 0 &&
+            healthyMedia && sending && (flow.encodedFrames ?: 0.0) > 0 && flow.sentBytes == 0.0,
+            healthyMedia && incoming && (flow.receivedBytes ?: 0.0) > 0 &&
                 (flow.decodedFrames == 0.0 || flow.decodedFrames == null && !trackFresh),
-            healthyTransport && incoming && !trackFresh &&
+            healthyMedia && incoming && !trackFresh &&
                 (flow.receivedBytes ?: 0.0) == 0.0 && (flow.decodedFrames ?: 0.0) == 0.0,
-            healthyTransport && incoming && !trackFresh && (flow.decodedFrames ?: 0.0) > 0,
+            healthyMedia && incoming && !trackFresh && (flow.decodedFrames ?: 0.0) > 0,
         )
         return buildList {
             VideoStall.entries.forEachIndexed { index, reason ->
                 consecutive[index] = if (observed[index]) (consecutive[index] + 1).coerceAtMost(5) else 0
+                if (!observed[index]) observedSince[index] = -1L
+                else if (observedSince[index] < 0) observedSince[index] = now
                 val threshold = 2
-                if (consecutive[index] >= threshold && now - lastRecovery[index] >= 6_000) {
+                // Audio startup polls every 200ms; two such samples are not a video stall.
+                if (consecutive[index] >= threshold && now - observedSince[index] >= 2_000 &&
+                    now - lastRecovery[index] >= 6_000) {
                     lastRecovery[index] = now
                     consecutive[index] = 0
                     add(reason)
@@ -38,7 +46,7 @@ internal class VideoFlowWatchdog {
         }
     }
 
-    fun reset() { consecutive.fill(0) }
+    fun reset() { consecutive.fill(0); observedSince.fill(-1L) }
 }
 
 internal class RemoteVideoRecovery {
@@ -69,6 +77,17 @@ internal object CameraRecoveryPolicy {
     fun stalled(requested: Boolean, now: Long, lastFrame: Long): Boolean =
         requested && lastFrame > 0 && now - lastFrame >= stallMillis
     fun backoff(attempt: Int): Long = longArrayOf(750, 1500, 3000, 6000, 12_000, 20_000)[attempt.coerceIn(0, 5)]
+}
+
+/** Warning timing must remain the same during fast audio-startup and normal polling. */
+internal class CallWarningFilter {
+    private var pending: String? = null
+    private var since = 0L
+    fun update(warning: String?, now: Long): String? {
+        if (warning != pending) { pending = warning; since = now }
+        return warning?.takeIf { now - since >= 2_000 }
+    }
+    fun reset() { pending = null; since = 0L }
 }
 
 /** Only locally generated event codes and coarse numeric/context data are recorded. */

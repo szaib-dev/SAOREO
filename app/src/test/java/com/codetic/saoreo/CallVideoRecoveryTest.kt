@@ -4,6 +4,43 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CallVideoRecoveryTest {
+    @Test fun iceConnectivityWithoutInitialMediaDoesNotStartVideoRecovery() {
+        val watch = VideoFlowWatchdog()
+        val empty = VideoFlowSample(encodedFrames = 0.0, decodedFrames = 0.0, sentBytes = 0.0, receivedBytes = 0.0)
+        repeat(15) {
+            assertTrue(watch.sample(it * 2_000L, true, true, true, true, false,
+                300_000.0, empty, mediaReady = false).isEmpty())
+        }
+        assertTrue(watch.sample(30_000, true, true, true, true, false, 300_000.0, empty).isEmpty())
+        assertEquals(setOf(VideoStall.ENCODER, VideoStall.INBOUND_SILENCE),
+            watch.sample(32_000, true, true, true, true, false, 300_000.0, empty).toSet())
+    }
+
+    @Test fun bandwidthWarningRequiresRealElapsedTimeAndCannotBorrowAnotherWarningsSamples() {
+        val filter = CallWarningFilter()
+        repeat(10) { assertNull(filter.update("bandwidth", it * 200L)) }
+        assertEquals("bandwidth", filter.update("bandwidth", 2_000))
+        assertNull(filter.update("device", 2_200))
+        assertNull(filter.update(null, 4_500))
+        assertNull(filter.update("bandwidth", 4_700))
+        assertEquals("bandwidth", filter.update("bandwidth", 6_700))
+        filter.reset()
+        assertNull(filter.update("bandwidth", 7_000))
+    }
+
+    @Test fun fastStartupPollingCannotTriggerPrematureEncoderOrReceiveRecovery() {
+        val watch = VideoFlowWatchdog()
+        val empty = VideoFlowSample(encodedFrames = 0.0, decodedFrames = 0.0, sentBytes = 0.0, receivedBytes = 0.0)
+        repeat(10) {
+            assertTrue(watch.sample(it * 200L, true, true, true, true, false, 300_000.0, empty).isEmpty())
+        }
+        val flowing = VideoFlowSample(2.0, 2.0, 3000.0, 3000.0)
+        assertTrue(watch.sample(2_000, true, true, true, true, true, 300_000.0, flowing).isEmpty())
+        assertTrue(watch.sample(4_000, true, true, true, true, false, 300_000.0, empty).isEmpty())
+        assertEquals(setOf(VideoStall.ENCODER, VideoStall.INBOUND_SILENCE),
+            watch.sample(6_000, true, true, true, true, false, 300_000.0, empty).toSet())
+    }
+
     @Test fun pausedRemoteCancelsPendingRecoveryAndRestartsAreRateLimited() {
         val recovery = RemoteVideoRecovery()
         val requests = mutableListOf<Boolean>()

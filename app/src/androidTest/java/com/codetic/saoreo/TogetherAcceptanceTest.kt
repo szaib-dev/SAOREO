@@ -90,6 +90,22 @@ class TogetherAcceptanceTest {
             track.addSink(sink)
             try {
                 withTimeout(35_000) { while (frames.get() < 5) delay(100) }
+                args.getString("expectedRoute")?.let { route ->
+                    withTimeout(15_000) { ca.videoDiagnostics.first { it?.contains("Route: $route") == true } }
+                }
+                if (args.getString("exerciseBandwidth") == "true") {
+                    // The host driver changes only the emulator network at these markers.
+                    for ((stage, duration) in listOf("HEALTHY" to 20_000L, "WEAK" to 35_000L,
+                        "LOSS" to 20_000L, "RECOVERED" to 60_000L)) {
+                        android.util.Log.i("SAOREO_TEST", "BANDWIDTH_STAGE $stage")
+                        val before = frames.get()
+                        delay(duration)
+                        assertEquals("Connected", ca.state.value.connection)
+                        assertEquals("Connected", cb.state.value.connection)
+                        assertTrue("Video must flow during $stage", frames.get() > before)
+                        android.util.Log.i("SAOREO_TEST", "BANDWIDTH_PASS $stage frames=${frames.get() - before}")
+                    }
+                }
                 if (args.getString("exerciseVideoPause") == "true") {
                     withContext(Dispatchers.Main) { cb.setSharedVideoPaused(true) }
                     withTimeout(10_000) { ca.state.first { it.videoPaused && !it.camera } }
@@ -146,7 +162,7 @@ class TogetherAcceptanceTest {
                     android.util.Log.i("SAOREO_TEST", "PASS decoded video throughout the ${watchMs / 1000}-second call hold")
                 }
             } finally { track.removeSink(sink) }
-            assertTrue("Native camera frames must arrive over forced TURN", frames.get() >= 5)
+            assertTrue("Native camera frames must arrive over the selected ICE route", frames.get() >= 5)
             withContext(Dispatchers.Main) {
                 ca.microphone(false)
                 assertFalse(ca.state.value.mic)
