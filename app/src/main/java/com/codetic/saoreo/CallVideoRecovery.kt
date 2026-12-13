@@ -2,6 +2,26 @@ package com.codetic.saoreo
 
 internal enum class VideoStall { ENCODER, OUTBOUND_SILENCE, DECODER, INBOUND_SILENCE, TRACK_DELIVERY }
 
+internal enum class PeerVideoRepair { DeferForNetwork, RefreshSender, RestartCamera }
+
+/** A remote decoder cannot establish that our camera capture has failed. */
+internal fun peerVideoRepair(captureStalled: Boolean, networkLimited: Boolean, manual: Boolean): PeerVideoRepair = when {
+    captureStalled -> PeerVideoRepair.RestartCamera
+    manual || !networkLimited -> PeerVideoRepair.RefreshSender
+    else -> PeerVideoRepair.DeferForNetwork
+}
+
+/** Start the initial ICE timeout after verification, not while waiting for the signed handshake. */
+internal class InitialMediaTimeout {
+    private var armed = false
+    fun arm(now: Long, active: Boolean, authenticated: Boolean, connected: Boolean): Long? {
+        if (!active || !authenticated || connected || armed) return null
+        armed = true
+        return now + 15_000
+    }
+    fun reset() { armed = false }
+}
+
 internal data class VideoFlowSample(
     val encodedFrames: Double? = null, val decodedFrames: Double? = null,
     val sentBytes: Double? = null, val receivedBytes: Double? = null,
@@ -16,11 +36,11 @@ internal class VideoFlowWatchdog {
 
     fun sample(now: Long, healthyTransport: Boolean, sending: Boolean, captureFresh: Boolean,
         incoming: Boolean, trackFresh: Boolean, bandwidth: Double?, flow: VideoFlowSample,
-        mediaReady: Boolean = true): List<VideoStall> {
+        mediaReady: Boolean = true, encoderNetworkLimited: Boolean = false): List<VideoStall> {
         // ICE connectivity alone does not mean the initial RTP media path is established.
         val healthyMedia = healthyTransport && mediaReady
         val observed = booleanArrayOf(
-            healthyMedia && sending && captureFresh && (bandwidth == null || bandwidth >= 180_000) &&
+            healthyMedia && sending && captureFresh && !encoderNetworkLimited && (bandwidth == null || bandwidth >= 180_000) &&
                 flow.encodedFrames == 0.0,
             healthyMedia && sending && (flow.encodedFrames ?: 0.0) > 0 && flow.sentBytes == 0.0,
             healthyMedia && incoming && (flow.receivedBytes ?: 0.0) > 0 &&

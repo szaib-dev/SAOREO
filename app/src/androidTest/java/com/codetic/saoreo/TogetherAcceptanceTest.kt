@@ -70,6 +70,15 @@ class TogetherAcceptanceTest {
             withContext(Dispatchers.Main) {
                 ca = TogetherCall(app, a, forceRelay = args.getString("directCall") != "true", identity = CallIdentity(app, aKey))
                 cb = TogetherCall(app, b, forceRelay = args.getString("directCall") != "true", identity = CallIdentity(app, bKey))
+                val delayedAuth = args.getString("delayAuthMs")?.toLongOrNull()?.coerceIn(0, 25_000) ?: 0
+                if (delayedAuth > 0) {
+                    val deliver = b.onSignal
+                    b.onSignal = { payload ->
+                        if (payload.optString("type") in setOf("authHello", "authReady"))
+                            main.launch { delay(delayedAuth); deliver?.invoke(payload) }
+                        else deliver?.invoke(payload)
+                    }
+                }
                 callsReady = true
                 left = main.launch { a.state.collect { ca.members(it) } }
                 right = main.launch { b.state.collect { cb.members(it) } }

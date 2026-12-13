@@ -16,55 +16,53 @@ internal data class CallVideoProfile(val height: Int, val fps: Int) {
     val label get() = if (height == 0) "Audio priority · video paused" else "${height}p · up to $fps fps"
 }
 
+/** Ceilings leave headroom to discover the next tier; they never impose a minimum bitrate. */
+internal fun callVideoBitrateCap(profile: CallVideoProfile): Int = when (profile.height) {
+    144 -> 200_000
+    240 -> 300_000
+    360 -> 650_000
+    480 -> 1_300_000
+    720 -> 2_800_000
+    else -> 5_000_000
+}
+
 /** An outgoing-only envelope. WebRTC still chooses the actual encoder bitrate below the cap. */
 internal class CallVideoQuality(private val mode: CallQualityMode, maxCaptureHeight: Int, previousProfile: CallVideoProfile? = null) {
     private val tiers = listOf(
-        CallVideoProfile(0, 0), CallVideoProfile(240, 8), CallVideoProfile(360, 8), CallVideoProfile(480, 12),
+        CallVideoProfile(144, 5), CallVideoProfile(240, 8), CallVideoProfile(360, 8), CallVideoProfile(480, 12),
         CallVideoProfile(720, 18), CallVideoProfile(1080, 15),
         CallVideoProfile(1080, 24), CallVideoProfile(1080, 30),
     )
-    private val bandwidth = listOf(0, 140_000, 230_000, 400_000, 850_000, 1_650_000, 2_800_000, 4_000_000)
+    private val bandwidth = listOf(55_000, 140_000, 230_000, 400_000, 850_000, 1_650_000, 2_800_000, 4_000_000)
     private val ceiling = tiers.indexOfLast { it.height <= minOf(mode.maxHeight, maxCaptureHeight) }.coerceAtLeast(1)
     private var level = previousProfile?.let { tiers.indexOf(it).takeIf { index -> index >= 0 }?.coerceAtMost(ceiling) }
         ?: minOf(4, ceiling)
     private var good = 0
     private var bad = 0
-    private var pausedSamples = 0
     private var lastUpdateMs: Long? = null
     val profile get() = tiers[level]
 
     fun update(stats: CallNetworkStats, nowMs: Long): CallVideoProfile {
         // Fast audio-startup polling must not accelerate video downgrades, upgrades or probes.
-        if (lastUpdateMs?.let { nowMs - it < 2_000 } == true) return profile
+        // Allow normal callback jitter around the 2s stats cadence, while rejecting 200ms polls.
+        if (lastUpdateMs?.let { nowMs - it < 1_800 } == true) return profile
         lastUpdateMs = nowMs
         val audioStressed = stats.audioImpaired || (stats.audio.loss ?: 0.0) >= .07 ||
             (stats.audio.jitterMs ?: 0.0) >= 100
         val estimate = stats.availableVideoBps
-        if (level == 0 && (audioStressed || estimate == null || estimate < bandwidth[1])) {
-            // Video-only loss and RTT can be stale while the encoder is disabled.
-            // Probe at the lowest tier once audio is healthy.
-            if (audioStressed) pausedSamples = 0
-            else if (++pausedSamples >= if (estimate == null) 5 else 10) {
-                level = 1
-                pausedSamples = 0
-                good = 0
-                bad = 0
-            }
-            return profile
-        }
-        pausedSamples = 0
-        val currentLoss = if (level == 0) 0.0 else stats.loss ?: 0.0
-        val stressed = level > 0 && (stats.encoderLimited || currentLoss >= .08 || audioStressed ||
-            (stats.rttMs ?: 0.0) >= 450 && currentLoss >= .03)
-        val floor = if (estimate != null && estimate < bandwidth[1]) 0 else 1
+        // Do not disable the RTP encoding to enforce a guessed minimum usable bitrate.
+        // That stopped useful low-rate video and repeatedly starved WebRTC's bandwidth probes.
+        // Keep a small envelope alive; WebRTC still controls actual bitrate and frame suspension.
+        val currentLoss = stats.loss ?: 0.0
+        val stressed = stats.encoderLimited || currentLoss >= .08 || audioStressed ||
+            (stats.rttMs ?: 0.0) >= 450 && currentLoss >= .03
         val target = when {
             estimate == null -> level
-            level == 0 -> 1
-            estimate < bandwidth[level] -> bandwidth.indexOfLast { estimate >= it }.coerceAtMost(ceiling)
+            estimate < bandwidth[level] -> bandwidth.indexOfLast { estimate >= it }.coerceIn(0, ceiling)
             else -> bandwidth.indexOfLast { estimate >= it * 1.18 }.coerceIn(level, ceiling)
         }
         val congested = currentLoss >= .15 && (stats.rttMs ?: 0.0) >= 350
-        val desired = if (stressed) minOf(target, (level - 1).coerceAtLeast(floor),
+        val desired = if (stressed) minOf(target, (level - 1).coerceAtLeast(0),
             if (congested || audioStressed) 2 else level) else target
         when {
             desired < level -> {

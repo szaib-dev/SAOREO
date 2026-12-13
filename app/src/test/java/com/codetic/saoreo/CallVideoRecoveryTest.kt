@@ -4,6 +4,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CallVideoRecoveryTest {
+    @Test fun congestionControllersIntentionalFrameSuspensionIsNotAnEncoderFailure() {
+        val watch = VideoFlowWatchdog()
+        repeat(20) { i ->
+            assertTrue(watch.sample(i * 2_000L, true, true, true, false, true, 521_800.0,
+                VideoFlowSample(encodedFrames = 0.0), encoderNetworkLimited = true).isEmpty())
+        }
+        assertTrue(watch.sample(40_000, true, true, true, false, true, 521_800.0, VideoFlowSample(encodedFrames = 0.0)).isEmpty())
+        assertEquals(listOf(VideoStall.ENCODER), watch.sample(42_000, true, true, true, false, true,
+            521_800.0, VideoFlowSample(encodedFrames = 0.0)))
+    }
+
+    @Test fun lowBandwidthCannotBeMisdiagnosedAsACameraCaptureFailure() {
+        assertEquals(PeerVideoRepair.DeferForNetwork, peerVideoRepair(false, true, false))
+        assertEquals(PeerVideoRepair.RefreshSender, peerVideoRepair(false, true, true))
+        assertEquals(PeerVideoRepair.RefreshSender, peerVideoRepair(false, false, false))
+        assertEquals(PeerVideoRepair.RestartCamera, peerVideoRepair(true, true, false))
+    }
+
+    @Test fun slowIdentityHandshakeCannotConsumeTheInitialIceTimeout() {
+        val timeout = InitialMediaTimeout()
+        assertNull(timeout.arm(0, active = true, authenticated = false, connected = false))
+        assertNull(timeout.arm(15_000, active = true, authenticated = false, connected = false))
+        assertEquals(40_000L, timeout.arm(25_000, active = true, authenticated = true, connected = false))
+        assertNull(timeout.arm(26_000, active = true, authenticated = true, connected = false))
+        timeout.reset()
+        assertNull(timeout.arm(50_000, active = false, authenticated = true, connected = false))
+        assertEquals(66_000L, timeout.arm(51_000, active = true, authenticated = true, connected = false))
+    }
+
     @Test fun iceConnectivityWithoutInitialMediaDoesNotStartVideoRecovery() {
         val watch = VideoFlowWatchdog()
         val empty = VideoFlowSample(encodedFrames = 0.0, decodedFrames = 0.0, sentBytes = 0.0, receivedBytes = 0.0)
