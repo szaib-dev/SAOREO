@@ -1,3 +1,4 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="clipboard" path="transcript-clipboard/" />
+    <cache-path name="call-reports" path="call-report-exports/" />
 </paths>

@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material3.*
@@ -36,6 +37,7 @@ internal fun TogetherHome(
     back: () -> Unit, openSearch: () -> Unit, openChat: () -> Unit, openCalls: () -> Unit,
     openActivities: () -> Unit, openProfile: () -> Unit, openPairing: () -> Unit,
     audioCall: () -> Unit, videoCall: () -> Unit, modifier: Modifier = Modifier,
+    openCallReports: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(modifier.fillMaxSize(), color = colors.background, contentColor = colors.onBackground) {
@@ -44,6 +46,7 @@ internal fun TogetherHome(
                 verticalAlignment = Alignment.CenterVertically) {
                 IconButton(back) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.size(24.dp)) }
                 Text("Together", Modifier.weight(1f).padding(start = 8.dp), style = MaterialTheme.typography.headlineSmall)
+                IconButton(openCallReports) { Icon(Icons.Outlined.Info, "Saved call reports") }
                 IconButton(openSearch, enabled = partner != null) {
                     Icon(painterResource(R.drawable.ic_ui_search), "Search conversation", Modifier.size(25.dp))
                 }

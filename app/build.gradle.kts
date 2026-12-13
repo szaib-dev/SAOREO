@@ -31,8 +31,8 @@ android {
         manifestPlaceholders["saoreoLabel"] = "SAOREO"
         minSdk = 33
         targetSdk = 36
-        versionCode = 45
-        versionName = "2.10.25"
+        versionCode = 46
+        versionName = "2.10.26"
         buildConfigField("String", "SOURCE_COMMIT", "\"$sourceCommit\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += packagedAbis }

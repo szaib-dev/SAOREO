@@ -296,6 +296,8 @@ private enum class CallFilter { All, Missed, Incoming, Outgoing }
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 internal fun CallHistoryPage(pairing: TogetherPairing, name: String, back: () -> Unit, canCall: Boolean) {
+    var showReports by rememberSaveable { mutableStateOf(false) }
+    if (showReports) SavedCallReportsSheet { showReports = false }
     var filter by rememberSaveable { mutableStateOf(CallFilter.All) }
     val history by pairing.chat.calls.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -316,6 +318,7 @@ internal fun CallHistoryPage(pairing: TogetherPairing, name: String, back: () ->
     LaunchedEffect(filter) { if (visible.isNotEmpty()) listState.scrollToItem(0) }
     Column(Modifier.fillMaxSize().navigationBarsPadding().background(MaterialTheme.colorScheme.background)) {
         TogetherDetailsHeader("Calls", back)
+        TextButton({ showReports = true }, Modifier.padding(horizontal = 12.dp)) { Text("Saved call reports") }
         CallHistoryFilters(filter.name) { selected -> filter = CallFilter.valueOf(selected) }
         if (visible.isEmpty()) Text("No calls", Modifier.padding(20.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
         LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),

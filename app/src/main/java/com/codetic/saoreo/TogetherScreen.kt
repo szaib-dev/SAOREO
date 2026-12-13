@@ -386,6 +386,8 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     }
     val gameState by session.games.state.collectAsStateWithLifecycle()
     var partnerSettings by rememberSaveable { mutableStateOf(false) }
+    var showSavedCallReports by rememberSaveable { mutableStateOf(false) }
+    if (showSavedCallReports) SavedCallReportsSheet { showSavedCallReports = false }
     var pairedPage by rememberSaveable { mutableStateOf<PairedPage?>(null) }
     var returnPage by rememberSaveable { mutableStateOf<PairedPage?>(null) }
     val chatTheme by pairing.appearance.theme.collectAsStateWithLifecycle()
@@ -1070,6 +1072,9 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
+                IconButton({ showSavedCallReports = true }) {
+                    Icon(Icons.Outlined.Info, "Saved call reports")
+                }
                 if (room.room.isNotEmpty()) {
                     IconButton({ showGames = true }) {
                         BadgedBox(badge = { if (gameState.liveGame()) Badge() }) {
@@ -1104,6 +1109,7 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
                     openProfile = { navigatePaired(PairedPage.Info) }, openPairing = { showPairingSetup = true },
                     audioCall = { pairing.ring(PairKind.AUDIO) }, videoCall = { pairing.ring(PairKind.VIDEO) },
                     modifier = togetherPageEntrance(),
+                    openCallReports = { showSavedCallReports = true },
                 )
             } else if (conversationPage) Column(togetherPageEntrance().fillMaxSize().navigationBarsPadding()) {
                 if (outgoingMinimized && outgoingKind != null) TextButton({ outgoingMinimized = false },

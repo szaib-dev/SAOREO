@@ -184,6 +184,9 @@ internal class TogetherCall(private val context: Context, private val session: T
     private val diagnosticPrefs = context.getSharedPreferences("saoreo_call_diagnostics", Context.MODE_PRIVATE)
     private var lastNetworkDiagnostics: String? = null
     private var lastDiagnosticsSavedAt = 0L
+    private val savedCallReports = CallDiagnosticReports.get(context)
+    private var activeDiagnosticReport: ActiveCallDiagnosticReport? = null
+    private var lastReportCheckpointAt = 0L
     private var diagnosticStart = SystemClock.elapsedRealtime()
     private data class Acceptance(val id: String, val time: Long, val estimated: Boolean)
     private var pendingAcceptance: Acceptance? = null
@@ -234,8 +237,19 @@ internal class TogetherCall(private val context: Context, private val session: T
         }
     }
     private fun record(event: String, details: String = "") {
-        journal.record(SystemClock.elapsedRealtime() - diagnosticStart, event, details)
+        val elapsed = SystemClock.elapsedRealtime() - diagnosticStart
+        journal.record(elapsed, event, details)
+        activeDiagnosticReport?.timeline?.event(elapsed, event, details)
         diagnosticPrefs.edit().putString("recent", diagnosticReport()).apply()
+        checkpointCallReport()
+    }
+    private fun checkpointCallReport(force: Boolean = false, ended: Boolean = false) {
+        val report = activeDiagnosticReport ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (force || lastReportCheckpointAt == 0L || now - lastReportCheckpointAt >= 10_000) {
+            savedCallReports.save(report.checkpoint(now - diagnosticStart, ended))
+            lastReportCheckpointAt = now
+        }
     }
     private fun diagnosticReport(): String = lastNetworkDiagnostics?.let { "$it\n\nRecent events:\n${journal.recent()}" }
         ?: journal.recent()
@@ -473,6 +487,8 @@ internal class TogetherCall(private val context: Context, private val session: T
                 if (now - lastDiagnosticsSavedAt >= 10_000) {
                     lastDiagnosticsSavedAt = now
                     diagnosticPrefs.edit().putString("recent", diagnosticsState.value).apply()
+                    activeDiagnosticReport?.timeline?.sample(now - diagnosticStart, requireNotNull(lastNetworkDiagnostics))
+                    checkpointCallReport(force = true)
                 }
             } }
             val activityNow = SystemClock.elapsedRealtime()
@@ -559,6 +575,8 @@ internal class TogetherCall(private val context: Context, private val session: T
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         mutable.value = mutable.value.copy(active = true, mic = microphoneEnabled, connection = CALL_ESTABLISHING, error = null)
         diagnosticStart = SystemClock.elapsedRealtime()
+        activeDiagnosticReport = ActiveCallDiagnosticReport()
+        lastReportCheckpointAt = 0L
         lastNetworkDiagnostics = null
         lastDiagnosticsSavedAt = 0L
         journal.clear()
@@ -1744,6 +1762,10 @@ internal class TogetherCall(private val context: Context, private val session: T
         val wasActive = mutable.value.active
         if (mutable.value.active) TogetherVibration.callEnded(context)
         if (mutable.value.active) record(if (notifyPartner) "LOCAL_CALL_END" else "REMOTE_OR_REVOKED_CALL_END")
+        if (wasActive) {
+            checkpointCallReport(force = true, ended = true)
+            activeDiagnosticReport = null
+        }
         main.removeCallbacks(cameraWatch)
         main.removeCallbacks(restartCamera)
         if (mutable.value.active) session.state.value.pairedCallId?.let { id ->
