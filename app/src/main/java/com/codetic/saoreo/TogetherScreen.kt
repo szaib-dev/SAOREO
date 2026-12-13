@@ -381,9 +381,6 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
     val activity = LocalActivity.current as? TogetherActivity
     val call = session.callController
     val calling by call.state.collectAsStateWithLifecycle()
-    LaunchedEffect(paired.ring?.id, paired.requesting) {
-        if (paired.ring != null || paired.requesting != null) call.prewarmIdentity()
-    }
     val gameState by session.games.state.collectAsStateWithLifecycle()
     var partnerSettings by rememberSaveable { mutableStateOf(false) }
     var showSavedCallReports by rememberSaveable { mutableStateOf(false) }
@@ -532,22 +529,6 @@ internal fun TogetherScreen(session: TogetherSession, initialInvite: String, fin
         val terminal = paired.call?.takeIf { it.phase.terminal && it.id == room.pairedCallId }
         if (terminal != null) {
             call.revokePairedSession()
-        }
-    }
-    LaunchedEffect(paired.ring?.id, paired.ring?.warmTicket) {
-        val ring = paired.ring ?: return@LaunchedEffect
-        val ticket = ring.warmTicket ?: return@LaunchedEffect
-        val endpoint = pairing.server ?: return@LaunchedEffect
-        if (paired.launch == null && SystemClock.elapsedRealtime() < ring.until) {
-            session.prewarmCall(ring.id, endpoint, ring.kind, ticket)
-        }
-    }
-    LaunchedEffect(room.warmingCall, room.pairedCallId, paired.ring?.id, paired.launch?.id) {
-        val warming = room.pairedCallId?.takeIf { room.warmingCall } ?: return@LaunchedEffect
-        val ring = paired.ring?.takeIf { it.id == warming }
-        if (paired.launch?.id != warming) {
-            delay(if (ring != null) (ring.until - SystemClock.elapsedRealtime()).coerceAtLeast(0L) + 5_000 else 5_000)
-            session.discardWarmCall(warming)
         }
     }
     LaunchedEffect(paired.launch?.id) {

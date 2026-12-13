@@ -11,6 +11,10 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -187,6 +191,32 @@ internal class TogetherSession(application: Application) : AndroidViewModel(appl
     private var joiningCall: PairLaunch? = null
     private var startupRequested = false
     private var setupDeadline: kotlinx.coroutines.Job? = null
+
+    init {
+        // Preparation must keep running while the activity is paused. Neither observer
+        // accepts a call or enables capture; the existing local-consent path still does that.
+        viewModelScope.launch {
+            pairing.state.collect { paired ->
+                if (paired.ring != null || paired.requesting != null) callController.prewarmIdentity()
+                val ring = paired.ring ?: return@collect
+                val ticket = ring.warmTicket ?: return@collect
+                val base = pairing.server ?: return@collect
+                if (paired.launch == null && SystemClock.elapsedRealtime() < ring.until) {
+                    prewarmCall(ring.id, base, ring.kind, ticket)
+                }
+            }
+        }
+        viewModelScope.launch {
+            combine(pairing.state, state) { paired, room ->
+                CallPreparationLease(room.pairedCallId.takeIf { room.warmingCall },
+                    paired.ring?.id, paired.ring?.until ?: 0L, paired.launch?.id)
+            }.distinctUntilChanged().collectLatest { lease ->
+                val wait = lease.cleanupDelay(SystemClock.elapsedRealtime()) ?: return@collectLatest
+                delay(wait)
+                lease.warmingId?.let(::discardWarmCall)
+            }
+        }
+    }
 
     fun requestCallStartup(): Boolean {
         if (startupRequested || !state.value.connected || state.value.warmingCall) return false
